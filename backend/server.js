@@ -9,6 +9,7 @@ const { execSync, exec, spawn } = require('child_process');
 const { createProxyMiddleware } = require('http-proxy-middleware');
 const { detectOpenPorts, isValidPort, isBlockedPort } = require('./utils/port-detection');
 const SessionStore = require('./utils/session-store');
+const { createAuth, isOriginAllowed, rejectUpgrade } = require('./utils/auth');
 
 // Agent SDK — lazy-loaded since it's an optional ESM module
 let claudeQuery = null;
@@ -969,10 +970,13 @@ async function reconcileSweep() {
 }
 
 // HTTP Basic Authentication (Optional)
+// The same credentials also guard every WebSocket upgrade (see the upgrade
+// handler below) -- Express middleware never sees those.
 const AUTH_USERNAME = process.env.AUTH_USERNAME;
 const AUTH_PASSWORD = process.env.AUTH_PASSWORD;
+const auth = createAuth({ username: AUTH_USERNAME, password: AUTH_PASSWORD });
 
-if (AUTH_USERNAME && AUTH_PASSWORD) {
+if (auth.enabled) {
   console.log('HTTP Basic Authentication enabled');
   app.use(basicAuth({
     users: { [AUTH_USERNAME]: AUTH_PASSWORD },
@@ -982,6 +986,9 @@ if (AUTH_USERNAME && AUTH_PASSWORD) {
       return 'Unauthorized. Please provide valid credentials.';
     }
   }));
+  // Authenticated from here on: issue the cookie that lets browsers which
+  // don't replay Basic credentials on WebSocket handshakes still connect.
+  app.use(auth.issueCookie);
 } else {
   console.log('HTTP Basic Authentication disabled (no AUTH_USERNAME/AUTH_PASSWORD set)');
 }
@@ -1466,34 +1473,6 @@ process.on('SIGTERM', () => {
   server.close(() => process.exit(0));
 });
 
-// WebSocket upgrade handler for preview proxy (HMR support)
-server.on('upgrade', (req, socket, head) => {
-  const url = req.url;
-
-  if (url.startsWith('/preview/')) {
-    const match = url.match(/^\/preview\/(\d+)/);
-    if (match) {
-      const port = parseInt(match[1]);
-      if (isValidPort(port) && !isBlockedPort(port)) {
-        const proxy = createProxyMiddleware({
-          target: `http://localhost:${port}`,
-          ws: true,
-          changeOrigin: true
-        });
-        try {
-          proxy.upgrade(req, socket, head);
-        } catch (error) {
-          socket.destroy();
-        }
-        return;
-      } else {
-        socket.destroy();
-        return;
-      }
-    }
-  }
-});
-
 // ==================== Agent SDK Chat Handler ====================
 
 async function handleChatMessage(ws, clientId, msg) {
@@ -1594,26 +1573,49 @@ async function handleChatMessage(ws, clientId, msg) {
   }
 }
 
-// WebSocket server for terminal connections
-const wss = new WebSocket.Server({ server, perMessageDeflate: false, clientTracking: true });
+// WebSocket server for terminal connections. noServer: the single upgrade
+// handler below decides who gets a socket at all. (Attaching it with
+// `{ server }` made ws answer EVERY upgrade itself -- unauthenticated, and
+// racing the preview proxy for /preview/* sockets.)
+const wss = new WebSocket.Server({ noServer: true, perMessageDeflate: false, clientTracking: true });
 
 const ALLOWED_ORIGINS = process.env.ALLOWED_ORIGINS
   ? process.env.ALLOWED_ORIGINS.split(',').map((s) => s.trim()).filter(Boolean)
   : null;
 
+// The only entry point for WebSocket upgrades: authenticate, check origin,
+// then route to the preview proxy (dev-server HMR) or the terminal.
+server.on('upgrade', (req, socket, head) => {
+  socket.on('error', () => {});
+  if (!auth.isAuthorized(req)) return rejectUpgrade(socket, 401, 'Unauthorized');
+  if (!isOriginAllowed(req, ALLOWED_ORIGINS)) return rejectUpgrade(socket, 403, 'Forbidden');
+
+  const url = req.url || '/';
+  if (url.startsWith('/preview/')) {
+    const match = url.match(/^\/preview\/(\d+)/);
+    const port = match ? parseInt(match[1]) : NaN;
+    if (!match || !isValidPort(port) || isBlockedPort(port)) return rejectUpgrade(socket, 400, 'Bad Request');
+    const proxy = createProxyMiddleware({
+      target: `http://localhost:${port}`,
+      ws: true,
+      changeOrigin: true
+    });
+    try {
+      proxy.upgrade(req, socket, head);
+    } catch (error) {
+      socket.destroy();
+    }
+    return;
+  }
+
+  wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
+});
+
 const connections = new Map();
 let activeClientId = null;
 
 wss.on('connection', (ws, req) => {
-  const origin = (req && req.headers && req.headers.origin) || '';
-
-  if (ALLOWED_ORIGINS && ALLOWED_ORIGINS.length > 0 && !ALLOWED_ORIGINS.includes('*')) {
-    if (!ALLOWED_ORIGINS.includes(origin)) {
-      try { ws.close(1008, 'Origin not allowed'); } catch (_) {}
-      return;
-    }
-  }
-
+  // Auth + origin were already enforced in the upgrade handler.
   const clientId = Math.random().toString(36).substring(7);
   console.log(`Client ${clientId} connected`);
 
