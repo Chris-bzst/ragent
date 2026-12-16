@@ -1,0 +1,256 @@
+// End-to-end: the real server, a mock GitHub API, a local bare repo as the
+// remote, and a stub `claude` (test/fixtures/claude-stub.js). Walks one
+// conversation through issue → PR → follow-ups, plus restart and recovery.
+const test = require('node:test');
+const assert = require('node:assert');
+const { spawn, execFileSync } = require('child_process');
+const crypto = require('crypto');
+const fs = require('fs');
+const os = require('os');
+const net = require('net');
+const path = require('path');
+const http = require('http');
+
+const REPO = 'o/r';
+const SECRET = 'whsec';
+const PROBE_SECRET = 'probesec';
+const STUB = path.join(__dirname, 'fixtures', 'claude-stub.js');
+
+function freePort() {
+  return new Promise((resolve) => {
+    const s = net.createServer().listen(0, () => { const { port } = s.address(); s.close(() => resolve(port)); });
+  });
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function waitFor(fn, what, timeout = 15000) {
+  const end = Date.now() + timeout;
+  for (;;) {
+    const v = await fn();
+    if (v) return v;
+    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+    await sleep(100);
+  }
+}
+
+// ── mock GitHub ─────────────────────────────────────────────────────────
+function mockGithub() {
+  const state = { comments: {}, reactions: [], pulls: {}, nextPr: 100, nextComment: 1, issues: [] };
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => (body += c));
+    req.on('end', () => {
+      const send = (code, obj) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(obj)); };
+      const u = new URL(req.url, 'http://x');
+      const p = u.pathname;
+      const j = body ? JSON.parse(body) : {};
+      let m;
+      if (req.method === 'GET' && p === `/repos/${REPO}`) return send(200, { default_branch: 'main' });
+      if ((m = p.match(/^\/repos\/o\/r\/issues\/(\d+)\/comments$/))) {
+        const n = Number(m[1]);
+        if (req.method === 'GET') return send(200, state.comments[n] || []);
+        const c = { id: state.nextComment++, user: { login: 'ragent-bot' }, body: j.body, created_at: new Date().toISOString() };
+        (state.comments[n] = state.comments[n] || []).push(c);
+        return send(201, c);
+      }
+      if (req.method === 'POST' && /\/reactions$/.test(p)) { state.reactions.push(p); return send(201, {}); }
+      if (p === `/repos/${REPO}/pulls` && req.method === 'POST') {
+        if (Object.values(state.pulls).some((x) => x.head.ref === j.head && x.state === 'open')) return send(422, { message: 'exists' });
+        const n = state.nextPr++;
+        state.pulls[n] = { number: n, title: j.title, state: 'open', head: { ref: j.head, repo: { full_name: REPO } }, base: { ref: j.base } };
+        return send(201, state.pulls[n]);
+      }
+      if (p === `/repos/${REPO}/pulls` && req.method === 'GET') {
+        const head = (u.searchParams.get('head') || '').split(':')[1];
+        return send(200, Object.values(state.pulls).filter((x) => x.head.ref === head && x.state === 'open'));
+      }
+      if ((m = p.match(/^\/repos\/o\/r\/pulls\/(\d+)$/))) {
+        const pr = state.pulls[Number(m[1])];
+        return pr ? send(200, pr) : send(404, {});
+      }
+      if (p === `/repos/${REPO}/issues` && req.method === 'POST') { state.issues.push(j); return send(201, { number: 500 + state.issues.length }); }
+      return send(404, { message: 'not mocked' });
+    });
+  });
+  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({ server, state, port: server.address().port })));
+}
+
+// ── world: remote repo + workspace + server ─────────────────────────────
+function makeWorld() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ragent-e2e-'));
+  const remotes = path.join(root, 'remotes');
+  const bare = path.join(remotes, 'o', 'r.git');
+  fs.mkdirSync(bare, { recursive: true });
+  execFileSync('git', ['init', '-q', '--bare', '-b', 'main', bare], { stdio: 'ignore' });
+  const seed = path.join(root, 'seed');
+  execFileSync('git', ['init', '-q', '-b', 'main', seed], { stdio: 'ignore' });
+  fs.writeFileSync(path.join(seed, 'README.md'), 'hello\n');
+  const g = (...a) => execFileSync('git', ['-C', seed, '-c', 'user.name=t', '-c', 'user.email=t@t', ...a], { stdio: 'ignore' });
+  g('add', '.'); g('commit', '-q', '-m', 'init'); g('push', '-q', bare, 'main');
+  g('checkout', '-q', '-b', 'feature-x'); fs.writeFileSync(path.join(seed, 'f.txt'), 'f\n'); g('add', '.'); g('commit', '-q', '-m', 'f'); g('push', '-q', bare, 'feature-x');
+  const ws = path.join(root, 'ws');
+  const home = path.join(root, 'home');
+  fs.mkdirSync(ws); fs.mkdirSync(home);
+  return { root, bare, ws, home };
+}
+
+function remoteFile(world, branch, file) {
+  try { return execFileSync('git', ['-C', world.bare, 'show', `${branch}:${file}`], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }); }
+  catch (_) { return null; }
+}
+
+async function bootServer(world, gh) {
+  const port = await freePort();
+  const env = {
+    PATH: process.env.PATH, PORT: String(port), HOME: world.home, WORKSPACE_DIR: world.ws,
+    SESSION_STORE_PATH: path.join(world.ws, 'sessions'), RAGENT_RECONCILE: '0',
+    GITHUB_WEBHOOK_SECRET: SECRET, PROBE_DISPATCH_SECRET: PROBE_SECRET, DISPATCH_GITHUB_TOKEN: 'tok',
+    GITHUB_API_URL: `http://127.0.0.1:${gh.port}`,
+    RAGENT_GIT_BASE_URL: `file://${path.join(world.root, 'remotes')}/`,
+    RAGENT_CLAUDE_BIN: STUB,
+  };
+  const proc = spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], { env, stdio: ['ignore', 'ignore', 'pipe'] });
+  let log = '';
+  proc.stderr.on('data', (d) => { log += d; });
+  await waitFor(() => new Promise((r) => http.get(`http://127.0.0.1:${port}/health`, (res) => { res.resume(); r(res.statusCode === 200); }).on('error', () => r(false))), 'server up');
+  return { port, proc, log: () => log, kill: () => new Promise((r) => { proc.once('exit', r); proc.kill('SIGKILL'); }) };
+}
+
+function post(port, urlPath, headers, payload) {
+  return new Promise((resolve, reject) => {
+    const data = JSON.stringify(payload);
+    const req = http.request({ host: '127.0.0.1', port, path: urlPath, method: 'POST', headers: { 'content-type': 'application/json', ...headers } }, (res) => {
+      let b = ''; res.on('data', (c) => (b += c)); res.on('end', () => resolve({ status: res.statusCode, body: b }));
+    });
+    req.on('error', reject); req.end(data);
+  });
+}
+const sign = (secret, payload) => 'sha256=' + crypto.createHmac('sha256', secret).update(JSON.stringify(payload)).digest('hex');
+function webhook(port, event, payload) {
+  return post(port, '/webhooks/github', { 'x-github-event': event, 'x-hub-signature-256': sign(SECRET, payload) }, payload);
+}
+const repository = { full_name: REPO, default_branch: 'main' };
+const labeled = (n, body) => ({ action: 'labeled', label: { name: 'agent' }, repository, issue: { number: n, title: `Issue ${n}`, body, user: { login: 'chris' }, labels: [{ name: 'agent' }] } });
+let commentSeq = 9000;
+const ragentComment = (n, text, { pr = false, assoc = 'OWNER' } = {}) => ({
+  action: 'created', repository,
+  issue: { number: n, title: `Thing ${n}`, body: '', user: { login: 'chris' }, ...(pr ? { pull_request: {} } : {}) },
+  comment: { id: commentSeq++, body: `/ragent ${text}`, author_association: assoc, user: { login: 'chris' } },
+});
+
+function stubCalls(world) {
+  try { return fs.readFileSync(path.join(world.home, 'stub-calls.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)); }
+  catch (_) { return []; }
+}
+const repliesOn = (gh, n) => (gh.state.comments[n] || []).filter((c) => /🤖 Ragent/.test(c.body));
+const index = (world) => JSON.parse(fs.readFileSync(path.join(world.ws, 'conversations', 'index.json'), 'utf8'));
+const meta = (world, id) => JSON.parse(fs.readFileSync(path.join(world.ws, 'conversations', id, 'meta.json'), 'utf8'));
+
+test('a conversation from issue to PR and beyond', async (t) => {
+  const gh = await mockGithub();
+  const world = makeWorld();
+  let srv = await bootServer(world, gh);
+  t.after(async () => { await srv.kill(); gh.server.close(); });
+
+  let convId;
+  await t.test('labeled issue → 👀, new session, commit pushed, PR opened, reply posted', async () => {
+    await webhook(srv.port, 'issues', labeled(1, 'Please add it. MAKE_COMMIT:hello.txt'));
+    await waitFor(() => repliesOn(gh, 1).length === 1, 'reply on #1');
+    assert.ok(gh.state.reactions.includes(`/repos/${REPO}/issues/1/reactions`), '👀 on the issue');
+    const calls = stubCalls(world);
+    assert.strictEqual(calls.length, 1);
+    convId = index(world)[`issue:${REPO}#1`];
+    assert.deepStrictEqual(calls[0].args.slice(-2), ['--session-id', convId]);
+    assert.ok(calls[0].cwd.endsWith(`conv-${convId}`), 'fixed per-conversation working path');
+    assert.match(calls[0].prompt, /Please add it/);
+    assert.strictEqual(remoteFile(world, 'probe/issue-1', 'hello.txt'), 'content of hello.txt\n');
+    assert.strictEqual(gh.state.pulls[100].head.ref, 'probe/issue-1');
+    assert.match(repliesOn(gh, 1)[0].body, /committed hello\.txt[\s\S]*Opened PR #100/);
+    assert.strictEqual(index(world)[`pr:${REPO}#100`], convId, 'the PR is linked to the conversation');
+  });
+
+  await t.test('duplicate labeled event does not start a second conversation', async () => {
+    await webhook(srv.port, 'issues', labeled(1, 'again'));
+    await sleep(800);
+    assert.strictEqual(stubCalls(world).length, 1);
+  });
+
+  await t.test('/ragent on the issue resumes the same session with only the new message', async () => {
+    await webhook(srv.port, 'issue_comment', ragentComment(1, 'how does it work?'));
+    await waitFor(() => repliesOn(gh, 1).length === 2, 'second reply on #1');
+    const call = stubCalls(world)[1];
+    assert.deepStrictEqual(call.args.slice(-2), ['--resume', convId]);
+    assert.match(call.prompt, /how does it work\?/);
+    assert.doesNotMatch(call.prompt, /CONVERSATION SO FAR/, 'a resumed session is not re-fed the history');
+    assert.strictEqual(Object.keys(gh.state.pulls).length, 1, 'no new PR for a question');
+  });
+
+  await t.test('/ragent on the PR lands in the same conversation; reply goes to the PR', async () => {
+    await webhook(srv.port, 'issue_comment', ragentComment(100, 'also MAKE_COMMIT:second.txt', { pr: true }));
+    await waitFor(() => repliesOn(gh, 100).length === 1, 'reply on PR #100');
+    const call = stubCalls(world)[2];
+    assert.deepStrictEqual(call.args.slice(-2), ['--resume', convId]);
+    assert.strictEqual(remoteFile(world, 'probe/issue-1', 'second.txt'), 'content of second.txt\n');
+    assert.strictEqual(remoteFile(world, 'probe/issue-1', 'hello.txt'), 'content of hello.txt\n', 'builds on the earlier commit');
+    assert.strictEqual(Object.keys(gh.state.pulls).length, 1, 'still one PR');
+  });
+
+  await t.test('/ragent from a non-collaborator is ignored', async () => {
+    await webhook(srv.port, 'issue_comment', ragentComment(1, 'do evil', { assoc: 'NONE' }));
+    await sleep(800);
+    assert.strictEqual(stubCalls(world).length, 3);
+  });
+
+  await t.test('Probe findings on the PR reach the same conversation', async () => {
+    const payload = { kind: 'fix', repo: REPO, pr_number: 100, branch: 'probe/issue-1', summary: 'broken', findings: [{ severity: 'high', title: 'Button hidden' }] };
+    const r = await post(srv.port, '/api/dispatch', { 'x-probe-signature-256': sign(PROBE_SECRET, payload) }, payload);
+    assert.strictEqual(r.status, 202);
+    assert.strictEqual(JSON.parse(r.body).conversation, convId);
+    await waitFor(() => repliesOn(gh, 100).length === 2, 'second reply on PR #100');
+    assert.match(stubCalls(world)[3].prompt, /Button hidden/);
+  });
+
+  await t.test('uncommitted work survives to the next turn', async () => {
+    await webhook(srv.port, 'issue_comment', ragentComment(1, 'LEAVE_DIRTY:wip.txt'));
+    await waitFor(() => repliesOn(gh, 1).length === 3, 'third reply on #1');
+    await webhook(srv.port, 'issue_comment', ragentComment(1, 'CHECK_WIP:wip.txt'));
+    await waitFor(() => repliesOn(gh, 1).length === 4, 'fourth reply on #1');
+    assert.match(repliesOn(gh, 1)[3].body, /wip wip\.txt present/);
+    assert.strictEqual(remoteFile(world, 'probe/issue-1', 'wip.txt'), null, 'WIP is never pushed');
+  });
+
+  await t.test('a lost Claude session falls back to a new one fed the whole history', async () => {
+    fs.rmSync(path.join(world.home, 'stub-sessions', meta(world, convId).sessionId));
+    const before = stubCalls(world).length;
+    await webhook(srv.port, 'issue_comment', ragentComment(1, 'still there?'));
+    await waitFor(() => repliesOn(gh, 1).length === 5, 'fifth reply on #1');
+    const calls = stubCalls(world).slice(before);
+    assert.strictEqual(calls.length, 2, 'failed resume, then a fresh session');
+    assert.strictEqual(calls[1].args[calls[1].args.length - 2], '--session-id');
+    assert.notStrictEqual(calls[1].args[calls[1].args.length - 1], convId);
+    assert.match(calls[1].prompt, /CONVERSATION SO FAR[\s\S]*Please add it[\s\S]*how does it work/);
+    assert.match(calls[1].prompt, /still there\?/);
+  });
+
+  await t.test('a turn cut off by a restart runs again after boot', async () => {
+    await webhook(srv.port, 'issues', labeled(2, 'SLOW job'));
+    await waitFor(() => stubCalls(world).some((c) => /SLOW job/.test(c.prompt)), 'slow turn started');
+    await srv.kill();
+    assert.strictEqual(repliesOn(gh, 2).length, 0);
+    srv = await bootServer(world, gh);
+    await waitFor(() => repliesOn(gh, 2).length === 1, 'reply on #2 after restart', 20000);
+    const calls = stubCalls(world).filter((c) => /SLOW job/.test(c.prompt));
+    assert.strictEqual(calls.length, 2);
+    assert.match(calls[1].prompt, /cut off \(server restart\)/);
+  });
+
+  await t.test('Probe findings on a PR nobody opened here work on that PR\'s branch, no new PR', async () => {
+    gh.state.pulls[200] = { number: 200, title: 'Feature X', state: 'open', head: { ref: 'feature-x', repo: { full_name: REPO } }, base: { ref: 'main' } };
+    const payload = { kind: 'fix', repo: REPO, pr_number: 200, branch: 'feature-x', summary: 's', findings: [{ severity: 'high', title: 'MAKE_COMMIT:fix.txt' }] };
+    const r = await post(srv.port, '/api/dispatch', { 'x-probe-signature-256': sign(PROBE_SECRET, payload) }, payload);
+    assert.strictEqual(r.status, 202);
+    await waitFor(() => repliesOn(gh, 200).length === 1, 'reply on PR #200');
+    assert.strictEqual(remoteFile(world, 'feature-x', 'fix.txt'), 'content of fix.txt\n');
+    assert.strictEqual(remoteFile(world, 'feature-x', 'f.txt'), 'f\n');
+    assert.strictEqual(Object.keys(gh.state.pulls).length, 2, 'no extra PR');
+  });
+});
