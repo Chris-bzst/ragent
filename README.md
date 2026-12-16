@@ -32,8 +32,9 @@ Set these in your `.env` file:
 |----------|----------|-------------|
 | `CLAUDE_API_KEY` | No | Your Anthropic API key. If not set, run `claude` in the terminal and log in via OAuth |
 | `CLAUDE_BASE_URL` | No | Custom API endpoint (proxy, regional) |
-| `AUTH_USERNAME` | No | HTTP Basic Auth username |
+| `AUTH_USERNAME` | No | HTTP Basic Auth username (also guards the terminal WebSocket) |
 | `AUTH_PASSWORD` | No | HTTP Basic Auth password |
+| `ALLOWED_ORIGINS` | No | Comma-separated origins allowed to open WebSockets. Default: same-origin only; `*` disables the check |
 | `TMUX_SESSION_NAME` | No | Enable shared terminal across browser tabs |
 
 ## Per-Repo Agents
