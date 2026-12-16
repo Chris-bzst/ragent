@@ -117,7 +117,11 @@ async function bootServer(world, gh) {
   let log = '';
   proc.stderr.on('data', (d) => { log += d; });
   await waitFor(() => new Promise((r) => http.get(`http://127.0.0.1:${port}/health`, (res) => { res.resume(); r(res.statusCode === 200); }).on('error', () => r(false))), 'server up');
-  return { port, proc, log: () => log, kill: () => new Promise((r) => { proc.once('exit', r); proc.kill('SIGKILL'); }) };
+  const kill = () => new Promise((r) => {
+    if (proc.exitCode !== null || proc.signalCode !== null) return r();
+    proc.once('exit', r); proc.kill('SIGKILL');
+  });
+  return { port, proc, log: () => log, kill };
 }
 
 function post(port, urlPath, headers, payload) {
@@ -295,8 +299,9 @@ test('review regressions', async (t) => {
     await webhook(srv.port, 'issues', labeled(12, 'SLOW'));
     await waitFor(() => stubCalls(world).some((c) => /SLOW/.test(c.prompt) && /Issue 12/.test(c.prompt)), 'turn started');
     await srv.kill();
-    assert.strictEqual(meta(world, convOf(12)).failures, 1);
+    const failuresAfterCrash = meta(world, convOf(12)).failures;
     srv = await bootServer(world, gh);
+    assert.strictEqual(failuresAfterCrash, 1);
     await waitFor(() => repliesOn(gh, 12).length === 1, 'reply on #12', 20000);
     assert.strictEqual(meta(world, convOf(12)).failures, 0, 'reset after success');
   });
