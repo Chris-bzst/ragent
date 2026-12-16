@@ -1,10 +1,13 @@
 #!/usr/bin/env node
 // Stand-in for `claude -p` in tests. Logs each call to $HOME/stub-calls.jsonl
 // and acts on markers in the NEW MESSAGES part of the prompt:
-//   MAKE_COMMIT:<file>   write <file> and commit it
+//   REPORT:<file>        report whether <file> exists when the turn starts
+//   MAKE_COMMIT:<file>   write <file> and commit it (skipped if already committed)
 //   LEAVE_DIRTY:<file>   write <file> and leave it uncommitted
 //   CHECK_WIP:<file>     report whether <file> exists in the working tree
+//   CAT:<file>           print <file>
 //   SLOW                 sleep 4s before answering (to kill the server mid-turn)
+//   FAIL                 exit 1 (after SLOW, if both)
 // Sessions: --session-id creates $HOME/stub-sessions/<id>; --resume fails
 // like the real CLI when that file is missing.
 const fs = require('fs');
@@ -30,8 +33,15 @@ process.stdin.on('end', async () => {
   fs.writeFileSync(path.join(sessions, sid), 'x');
   const newPart = prompt.split('--- NEW MESSAGES')[1] || '';
   const said = [];
-  if (/\bSLOW\b/.test(newPart)) await new Promise((r) => setTimeout(r, 4000));
+  for (const m of newPart.matchAll(/REPORT:([\w.-]+)/g)) {
+    said.push(`${m[1]} ${fs.existsSync(m[1]) ? 'present' : 'absent'} at start`);
+  }
   for (const m of newPart.matchAll(/MAKE_COMMIT:([\w.-]+)/g)) {
+    if (fs.existsSync(m[1]) && fs.readFileSync(m[1], 'utf8') === `content of ${m[1]}\n` &&
+        !execFileSync('git', ['status', '--porcelain', m[1]], { encoding: 'utf8' }).trim()) {
+      said.push(`${m[1]} already committed`);
+      continue;
+    }
     fs.writeFileSync(m[1], `content of ${m[1]}\n`);
     execFileSync('git', ['add', m[1]]);
     execFileSync('git', ['commit', '-q', '-m', `Add ${m[1]}`]);
@@ -44,5 +54,10 @@ process.stdin.on('end', async () => {
   for (const m of newPart.matchAll(/CHECK_WIP:([\w.-]+)/g)) {
     said.push(fs.existsSync(m[1]) ? `wip ${m[1]} present` : `wip ${m[1]} missing`);
   }
+  for (const m of newPart.matchAll(/CAT:([\w.-]+)/g)) {
+    said.push(`${m[1]}=[${fs.existsSync(m[1]) ? fs.readFileSync(m[1], 'utf8').trim() : ''}]`);
+  }
+  if (/\bSLOW\b/.test(newPart)) await new Promise((r) => setTimeout(r, 4000));
+  if (/\bFAIL\b/.test(newPart)) { process.stderr.write('stub: asked to fail\n'); process.exit(1); }
   process.stdout.write(`stub reply: ${said.join(', ') || 'answered'}\n`);
 });

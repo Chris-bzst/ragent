@@ -119,7 +119,7 @@ app.post('/api/dispatch', express.raw({ type: '*/*', limit: '2mb' }), async (req
     let conv;
     if (p.kind === 'implement' || p.kind === 'converse') {
       const issue = { number: p.issue_number, title: p.title || '', body: p.body || '', user: { login: 'probe' } };
-      ({ conv } = issueConversation(p.repo, issue, p.base_branch));
+      ({ conv } = issueConversation(p.repo, issue, p.base_branch || await repoDefaultBranch(p.repo)));
       if (p.kind === 'converse' && p.request) {
         conversations.appendMessage(conv.id, { from, channel: 'api', replyTo: p.issue_number, text: p.request });
       }
@@ -128,6 +128,7 @@ app.post('/api/dispatch', express.raw({ type: '*/*', limit: '2mb' }), async (req
       if (!conv) return res.status(422).json({ error: `PR #${p.pr_number} not found or not in ${p.repo}` });
       conversations.appendMessage(conv.id, { from, channel: 'api', replyTo: p.pr_number, text: formatFindings(p) });
     }
+    if (conv.status === 'closed') conversations.update(conv.id, { status: 'idle' }); // explicit work reopens it
     scheduleConversation(conv.id);
     res.status(202).json({ accepted: true, status: 'queued', conversation: conv.id });
   } catch (e) {
@@ -191,10 +192,22 @@ async function handleGithubEvent(event, pl) {
       ? (pl.label && pl.label.name === ISSUE_LABEL)
       : (issue.labels || []).some((l) => l && l.name === ISSUE_LABEL);
     if (!hasLabel) return;
-    // An issue created with the label fires both `opened` and `labeled`; the
-    // conversation already existing is the dedup.
     const { conv, created } = issueConversation(repo, issue, defaultBranch);
-    if (!created) { console.error(`[webhook] ${repo}#${issue.number}: conversation exists, ignoring ${pl.action}`); return; }
+    if (!created) {
+      // An issue created with the label fires both `opened` and `labeled`:
+      // the second one finds a conversation holding nothing but the issue
+      // itself, still to be handled → nothing to add. Otherwise (the issue
+      // was discussed first, or its runs failed) the label is a new request.
+      if (conv.lastInboundSeq <= 1 && conv.status !== 'failed' && conv.status !== 'closed') {
+        console.error(`[webhook] ${repo}#${issue.number}: conversation exists, ignoring ${pl.action}`);
+        return;
+      }
+      if (conv.status === 'closed') conversations.update(conv.id, { status: 'idle' });
+      conversations.appendMessage(conv.id, {
+        from: { type: 'human', login: (pl.sender && pl.sender.login) || 'unknown' }, channel: 'github', replyTo: issue.number,
+        text: `(added the \`${ISSUE_LABEL}\` label to this issue: please implement it)`,
+      });
+    }
     react(repo, `/issues/${issue.number}/reactions`);
     scheduleConversation(conv.id);
   } else if (event === 'issue_comment') {
@@ -444,6 +457,20 @@ async function prConversation(repo, prNumber, title) {
     console.error(`[conv] ${repo}#${prNumber}: head is in ${pr.headRepo} (a fork) — cannot push there`);
     return null;
   }
+  // A probe/issue-N branch is an issue's work (PRs opened before
+  // conversations existed have no pr: key yet): join that issue's
+  // conversation rather than starting a second one on the same branch.
+  const m = pr.branch.match(/^probe\/issue-(\d+)$/);
+  if (m) {
+    const r = await githubGet(`/repos/${repo}/issues/${m[1]}`);
+    let issue = null;
+    try { issue = r.ok ? JSON.parse(r.body) : null; } catch (_) {}
+    if (issue && issue.number) {
+      const { conv } = issueConversation(repo, issue, pr.base);
+      conversations.addKey(conv.id, prKey(repo, prNumber));
+      return conversations.update(conv.id, { prNumber });
+    }
+  }
   return conversations.create({
     repo, title: title || pr.title || `PR #${prNumber}`, keys: [prKey(repo, prNumber)],
     branch: pr.branch, base: pr.base || 'main', prNumber, depth: 0, origin: null,
@@ -490,9 +517,10 @@ function pumpConversations() {
         runningIds.delete(id);
         activeRepos.delete(conv.repo);
         const after = conversations.get(id);
-        // Messages that arrived during the turn → another turn. A failed turn
-        // is not retried in a loop: it waits for a new message or a restart.
-        if (after && after.status === 'idle' && after.lastInboundSeq > after.processedSeq) scheduleConversation(id);
+        // Messages that arrived during the turn → another turn, whether the
+        // turn succeeded or failed. A failed turn with nothing new is not
+        // retried in a loop: it waits for a new message or a restart.
+        if (after && after.status !== 'closed' && after.lastInboundSeq > (after.turnSeq || 0)) scheduleConversation(id);
         pumpConversations();
       });
   }
@@ -619,7 +647,7 @@ function replyTarget(conv, msgs) {
   return conv.issueNumber || conv.prNumber;
 }
 
-async function buildTurnPrompt(conv, agent, { seqAtStart, interrupted, fresh, target }) {
+async function buildTurnPrompt(conv, agent, { seqAtStart, interrupted, fresh, target, notes = [] }) {
   // Inbound messages that arrived after the turn started belong to the next turn.
   const all = conversations.messages(conv.id).filter((m) => m.seq <= seqAtStart || (m.from && m.from.type === 'colleague'));
   const isNew = (m) => m.seq > conv.processedSeq && m.seq <= seqAtStart && !(m.from && m.from.type === 'colleague');
@@ -641,7 +669,8 @@ async function buildTurnPrompt(conv, agent, { seqAtStart, interrupted, fresh, ta
   parts.push(`You are working in an ongoing conversation about ${conv.repo}: "${conv.title}".${conv.prNumber ? ` Its pull request is #${conv.prNumber}.` : ''}`);
   if (history.length) parts.push(`--- CONVERSATION SO FAR (oldest first) ---\n${history.map(formatMessage).join('\n\n')}`);
   if (thread.length) parts.push(`--- ${fresh ? 'OTHER COMMENTS ON THE THREAD' : 'OTHER COMMENTS ON THE THREAD SINCE YOUR LAST TURN'} (context, not addressed to you) ---\n${thread.map((c) => `[@${c.author}]: ${c.body}`).join('\n\n')}`);
-  if (interrupted) parts.push('NOTE: your previous turn in this conversation was cut off (server restart) before it finished. Check the working tree and continue where you left off.');
+  if (interrupted) parts.push('NOTE: your previous turn in this conversation was cut off (server restart) before it finished. Its commits and uncommitted edits were kept: check the working tree and continue where you left off.');
+  for (const n of notes) parts.push(`NOTE: ${n}`);
   parts.push(`--- NEW MESSAGES (respond to these) ---\n${newMsgs.map(formatMessage).join('\n\n') || '(none — continue your previous work)'}`);
   parts.push(`HOW THIS WORKS
 - Your working directory is a checkout of ${conv.repo} on branch \`${conv.branch}\` (base \`${conv.base}\`). This conversation continues across turns: you will be woken again when new messages arrive.
@@ -683,6 +712,27 @@ async function absorbSpinOff(conv, text) {
   return reply;
 }
 
+// A turn that died with the process (restart, OOM) left its working tree
+// behind. Before it is torn down, keep what the agent had done: commits go
+// to convRef, uncommitted edits to wipRef, exactly as if the turn had ended.
+function salvageWorktree(dir, cacheDir, conv, convRef, wipRef) {
+  if (!fs.existsSync(path.join(dir, '.git'))) return false;
+  let saved = false;
+  const head = tryGit(dir, 'rev-parse', 'HEAD');
+  const ahead = head && Number(tryGit(dir, 'rev-list', '--count', `refs/remotes/origin/${conv.base}..HEAD`) || 0) > 0;
+  if (ahead) { git(cacheDir, 'update-ref', convRef, head); saved = true; }
+  if (tryGit(dir, 'status', '--porcelain')) {
+    tryGit(dir, 'add', '-A');
+    const sha = tryGit(dir, 'stash', 'create');
+    if (sha) { git(cacheDir, 'update-ref', wipRef, sha); saved = true; }
+  }
+  return saved;
+}
+
+function isAncestor(dir, a, b) {
+  return tryGit(dir, 'merge-base', '--is-ancestor', a, b) !== null;
+}
+
 // One turn of a conversation.
 async function runTurn(id) {
   let conv = conversations.get(id);
@@ -691,34 +741,56 @@ async function runTurn(id) {
   const seqAtStart = conv.lastInboundSeq;
   if (!interrupted && seqAtStart <= conv.processedSeq) return; // nothing new
   const turnStartedAt = new Date().toISOString();
-  conv = conversations.update(id, { status: 'running' });
+  // Count the attempt up front: a turn that takes the whole process down
+  // (an OOM-killed node is PID 1) never reaches the catch below, and would
+  // otherwise run again on every boot, forever.
+  conv = conversations.update(id, { status: 'running', turnSeq: seqAtStart, failures: (conv.failures || 0) + 1 });
 
   const agent = getAgent(conv.repo);
   const dir = path.join(WORKSPACE_DIR, 'dispatch', `conv-${id}`); // fixed per conversation: the Claude session is filed under its cwd
-  const convRef = `refs/ragent/conv/${id}`;   // branch head across turns, incl. commits a failed push did not deliver
-  const wipRef = `refs/ragent/wip/${id}`;     // uncommitted work left at the end of a turn
+  const convRef = `refs/ragent/conv/${id}`;     // branch head across turns, incl. commits not yet pushed
+  const wipRef = `refs/ragent/wip/${id}`;       // uncommitted work left at the end of a turn
   const msgsInTurn = conversations.messages(id, { afterSeq: conv.processedSeq }).filter((m) => m.seq <= seqAtStart);
   const target = replyTarget(conv, msgsInTurn);
+  const notes = [];                             // facts the agent must know this turn
   console.error(`[conv] ${conv.repo}#${target} turn ${conv.turns + 1} (${id}, ${conv.sessionStarted ? 'resume' : 'new session'}${interrupted ? ', after interruption' : ''})`);
 
   let cacheDir;
   try {
     cacheDir = prepareCache(conv.repo);
+    if (interrupted && salvageWorktree(dir, cacheDir, conv, convRef, wipRef)) {
+      console.error(`[conv] ${id}: kept the work of the interrupted turn`);
+    }
+
+    // A merged or closed PR ends that branch's story: new work goes on a
+    // fresh branch from base, never back into the finished PR.
+    if (conv.prNumber) {
+      const pr = await getPull(conv.repo, conv.prNumber);
+      if (pr && pr.state !== 'open') {
+        const root = conv.branchRoot || conv.branch;
+        const gen = (conv.branchGen || 1) + 1;
+        console.error(`[conv] ${id}: PR #${conv.prNumber} is ${pr.state}; next work goes on ${root}-${gen}`);
+        conv = conversations.update(id, { branchRoot: root, branchGen: gen, branch: `${root}-${gen}`, prNumber: null, pushedHead: null });
+        tryGit(cacheDir, 'update-ref', '-d', convRef);
+      }
+    }
+
     fetchBranch(cacheDir, conv.base);
     let remoteHead = null;
     try { fetchBranch(cacheDir, conv.branch); remoteHead = git(cacheDir, 'rev-parse', `refs/remotes/origin/${conv.branch}`); } catch (_) {}
     const localHead = tryGit(cacheDir, 'rev-parse', '--verify', '-q', convRef);
     // Where the branch starts this turn:
-    //  - remote moved past our last push (a human pushed) → follow the remote;
-    //  - we hold commits the remote lacks (push failed) → keep ours;
-    //  - remote branch gone after we pushed it (merged and deleted) → start over from base.
+    //  - local and remote agree, or only one exists → that one;
+    //  - we hold commits the remote lacks (failed push, interrupted turn) → ours;
+    //  - the remote moved and ours were already pushed → the remote;
+    //  - both moved → ours, rebased onto the remote below;
+    //  - the remote branch is gone after we pushed it (deleted) → base.
     let start = `refs/remotes/origin/${conv.base}`;
-    if (remoteHead && localHead) {
-      const oursAhead = localHead !== remoteHead && tryGit(cacheDir, 'merge-base', '--is-ancestor', remoteHead, localHead) !== null;
-      if (!oursAhead && localHead !== remoteHead && localHead !== conv.pushedHead) {
-        console.error(`[conv] ${id}: ${conv.branch} moved on the remote; unpushed local commits up to ${localHead.slice(0, 8)} are dropped`);
-      }
-      start = oursAhead ? localHead : remoteHead;
+    let rebaseOnto = null;
+    if (remoteHead && localHead && localHead !== remoteHead) {
+      if (isAncestor(cacheDir, remoteHead, localHead)) start = localHead;
+      else if (isAncestor(cacheDir, localHead, remoteHead) || localHead === conv.pushedHead) start = remoteHead;
+      else { start = localHead; rebaseOnto = remoteHead; }
     } else if (remoteHead) {
       start = remoteHead;
     } else if (localHead && localHead !== conv.pushedHead) {
@@ -733,16 +805,33 @@ async function runTurn(id) {
     git(cacheDir, 'worktree', 'add', '--force', '-B', conv.branch, dir, start);
     git(dir, 'config', 'user.name', DISPATCH_AUTHOR_NAME);
     if (DISPATCH_AUTHOR_EMAIL) git(dir, 'config', 'user.email', DISPATCH_AUTHOR_EMAIL);
+    if (rebaseOnto && tryGit(dir, 'rebase', '-q', rebaseOnto) === null) {
+      tryGit(dir, 'rebase', '--abort');
+      const keep = `refs/ragent/unpushed/${id}`;
+      git(cacheDir, 'update-ref', keep, localHead);
+      git(dir, 'reset', '-q', '--hard', rebaseOnto);
+      notes.push(`Your earlier commits on \`${conv.branch}\` (up to ${localHead.slice(0, 8)}) were never pushed, and they conflict with commits someone else pushed to the branch since. The branch now starts from the remote; your commits are saved at \`${keep}\`. Cherry-pick what is still needed.`);
+      console.error(`[conv] ${id}: unpushed commits conflict with the remote; kept at ${keep}`);
+    }
     const startHead = git(dir, 'rev-parse', 'HEAD');
-    if (tryGit(cacheDir, 'rev-parse', '--verify', '-q', wipRef)) {
-      if (tryGit(dir, 'stash', 'apply', wipRef) === null) console.error(`[conv] ${id}: could not restore uncommitted work from ${wipRef}`);
-      else tryGit(cacheDir, 'update-ref', '-d', wipRef);
+    const wipSha = tryGit(cacheDir, 'rev-parse', '--verify', '-q', wipRef);
+    if (wipSha) {
+      tryGit(cacheDir, 'update-ref', '-d', wipRef);
+      if (tryGit(dir, 'stash', 'apply', wipSha) === null) {
+        // Leave the agent a clean tree, not conflict markers — and keep the
+        // original work where the end-of-turn snapshot cannot overwrite it.
+        tryGit(dir, 'reset', '-q', '--hard');
+        tryGit(dir, 'clean', '-fdq');
+        const keep = `refs/ragent/wip-conflict/${id}`;
+        git(cacheDir, 'update-ref', keep, wipSha);
+        notes.push(`Uncommitted work from your previous turn no longer applies cleanly on top of the branch. It is saved as a stash at \`${keep}\` (see it with \`git stash show -p ${keep}\`).`);
+      }
     }
 
     const fresh = !conv.sessionStarted;
     let out;
     try {
-      const prompt = await buildTurnPrompt(conv, agent, { seqAtStart, interrupted, fresh, target });
+      const prompt = await buildTurnPrompt(conv, agent, { seqAtStart, interrupted, fresh, target, notes });
       conv = conversations.update(id, { sessionStarted: true });
       out = await runClaudeP(prompt, dir, fresh ? ['--session-id', conv.sessionId] : ['--resume', conv.sessionId]);
     } catch (e) {
@@ -751,7 +840,7 @@ async function runTurn(id) {
       if (fresh || !/no conversation found|session.{0,40}not found/i.test(`${e.stdout || ''}\n${e.stderr || ''}`)) throw e;
       console.error(`[conv] ${id}: session ${conv.sessionId} not found, starting a new one`);
       conv = conversations.update(id, { sessionId: crypto.randomUUID() });
-      const prompt = await buildTurnPrompt(conv, agent, { seqAtStart, interrupted, fresh: true, target });
+      const prompt = await buildTurnPrompt(conv, agent, { seqAtStart, interrupted, fresh: true, target, notes });
       out = await runClaudeP(prompt, dir, ['--session-id', conv.sessionId]);
     }
 
@@ -767,40 +856,53 @@ async function runTurn(id) {
       if (sha) git(cacheDir, 'update-ref', wipRef, sha);
     }
 
-    const head = git(dir, 'rev-parse', 'HEAD');
+    const footer = [];
+    let head = git(dir, 'rev-parse', 'HEAD');
     const ahead = Number(git(dir, 'rev-list', '--count', `refs/remotes/origin/${conv.base}..HEAD`)) > 0;
+    let pushedHead = conv.pushedHead || null;
+    let pushedNow = false;
+    if (ahead && head !== remoteHead) {
+      try {
+        git(dir, 'push', 'origin', `HEAD:refs/heads/${conv.branch}`);
+        pushedNow = true;
+      } catch (e) {
+        // Usually the branch moved on the remote meanwhile: rebase and retry once.
+        try {
+          fetchBranch(cacheDir, conv.branch);
+          git(dir, 'rebase', '-q', `refs/remotes/origin/${conv.branch}`);
+          git(dir, 'push', 'origin', `HEAD:refs/heads/${conv.branch}`);
+          pushedNow = true;
+        } catch (e2) {
+          tryGit(dir, 'rebase', '--abort');
+          footer.push(`⚠️ Pushing \`${conv.branch}\` failed (${scrubToken(String(e2.stderr || e2.message).trim().split('\n').pop())}). The commits are kept on the server; the next turn rebases them onto the remote branch and pushes again.`);
+        }
+      }
+      head = git(dir, 'rev-parse', 'HEAD');
+      if (pushedNow) pushedHead = head;
+    }
     // Remember the branch head only while the branch carries its own commits;
     // otherwise the next turn starts from a freshly fetched base.
     if (ahead) git(cacheDir, 'update-ref', convRef, head);
     else tryGit(cacheDir, 'update-ref', '-d', convRef);
-    const notes = [];
-    let pushedHead = conv.pushedHead || null;
-    if (ahead && head !== remoteHead) {
-      try {
-        git(dir, 'push', 'origin', `HEAD:refs/heads/${conv.branch}`);
-        pushedHead = head;
-      } catch (e) {
-        notes.push(`⚠️ Pushing \`${conv.branch}\` failed (${scrubToken(String(e.stderr || e.message).trim().split('\n').pop())}). The commits are kept and the push is retried on the next turn.`);
-      }
-    }
     conv = conversations.update(id, { pushedHead });
     let prOpened = null;
-    if (ahead && pushedHead === head) {
+    if (ahead && pushedHead === head && (pushedNow || !conv.prNumber)) {
       const pr = await ensurePullRequest(conv, agent);
       if (pr && pr.opened) prOpened = pr.number;
     }
-    if (head !== startHead && head !== remoteHead) console.error(`[conv] ${id}: ${git(dir, 'rev-list', '--count', `${startHead}..HEAD`)} new commit(s) on ${conv.branch}`);
+    if (head !== startHead) console.error(`[conv] ${id}: ${tryGit(dir, 'rev-list', '--count', `${startHead}..HEAD`)} new commit(s) on ${conv.branch}`);
 
     reply = reply.trim() || '(no response)';
     if (prOpened) reply += `\n\n🔗 Opened PR #${prOpened}`;
-    if (notes.length) reply += '\n\n' + notes.join('\n');
+    if (footer.length) reply += '\n\n' + footer.join('\n');
     if (reqs.results.length) reply += '\n\n' + reqs.results.join('\n');
     await postComment(conv.repo, target, reply, agent);
     conversations.appendMessage(id, { from: { type: 'colleague', login: agent ? agent.name : 'ragent' }, channel: 'github', replyTo: target, text: reply });
 
     const firstTurn = conv.turns === 0;
+    const closedMeanwhile = (conversations.get(id) || {}).status === 'closed';
     conv = conversations.update(id, {
-      status: 'idle', processedSeq: seqAtStart, turns: conv.turns + 1,
+      status: closedMeanwhile ? 'closed' : 'idle', processedSeq: seqAtStart, turns: conv.turns + 1,
       lastTurnAt: turnStartedAt, lastError: null, failures: 0,
     });
     // Close the delegation loop for conversations another agent started.
@@ -813,11 +915,12 @@ async function runTurn(id) {
     }
   } catch (e) {
     const latest = conversations.get(id) || conv;
-    conversations.update(id, { status: 'failed', failures: (latest.failures || 0) + 1, lastError: scrubToken(e.message).slice(0, 500) });
+    // `failures` was already counted when the turn started.
+    conversations.update(id, { status: latest.status === 'closed' ? 'closed' : 'failed', lastError: scrubToken(e.message).slice(0, 500) });
     console.error(`[conv] ${id} error: ${scrubToken(e.message)}${e.stderr ? ' | stderr: ' + scrubToken(String(e.stderr).slice(-500)) : ''}${e.stdout ? ' | out: ' + scrubToken(String(e.stdout).slice(-300)) : ''}`);
     if (conv.origin) notifyOrigin({ origin: conv.origin, repo: conv.repo, issue_number: conv.issueNumber || target },
       `⚠️ Failed to handle ${conv.repo}#${conv.issueNumber || target}: ${scrubToken(e.message)}`).catch(() => {});
-    reportRunFailure({ repo: conv.repo, number: target }, e).catch(() => {});
+    reportRunFailure({ repo: conv.repo, number: target, since: conv.lastTurnAt }, e).catch(() => {});
     throw e;
   } finally {
     if (cacheDir) tryGit(cacheDir, 'worktree', 'remove', '--force', dir);
@@ -887,13 +990,13 @@ async function postComment(repo, number, body, agent) {
 // failure only in server stderr. Skips posting if a
 // `<!-- ragent-run-failed -->` comment is already there, so a repeatedly
 // failing conversation doesn't collect one comment per retry. Never throws.
-async function reportRunFailure({ repo, number }, e) {
+async function reportRunFailure({ repo, number, since }, e) {
   try {
     if (!number || !repo) return;
-    const existing = await githubGet(`/repos/${repo}/issues/${number}/comments?per_page=100`);
-    let comments = [];
-    if (existing.ok) { try { comments = JSON.parse(existing.body); } catch (_) { comments = []; } }
-    if (Array.isArray(comments) && comments.some((c) => /<!--\s*ragent-run-failed\s*-->/.test(c.body || ''))) {
+    // Conversations live long: only a failure already reported since the last
+    // successful turn counts as a duplicate.
+    const comments = await getIssueThread(repo, number);
+    if (comments.some((c) => /<!--\s*ragent-run-failed\s*-->/.test(c.body) && (!since || c.created_at > since))) {
       console.error(`[conv] ${repo}#${number}: failure already reported, skipping duplicate comment`);
       return;
     }
@@ -972,17 +1075,26 @@ async function getPull(repo, prNumber) {
   } catch (_) { return null; }
 }
 
-// An issue's (or PR's) comment thread, oldest first.
+// An issue's (or PR's) comment thread, oldest first. Follows pages (up to
+// 1000 comments): long conversations outgrow the first page.
 async function getIssueThread(repo, number) {
   if (!number) return [];
-  const r = await githubGet(`/repos/${repo}/issues/${number}/comments?per_page=100`);
-  if (!r.ok) return [];
-  try {
-    const arr = JSON.parse(r.body);
-    return Array.isArray(arr) ? arr.map((c) => ({
-      id: c.id, author: c.user && c.user.login, body: c.body || '', created_at: c.created_at || '',
-    })) : [];
-  } catch (_) { return []; }
+  const all = [];
+  for (let page = 1; page <= 10; page++) {
+    const r = await githubGet(`/repos/${repo}/issues/${number}/comments?per_page=100&page=${page}`);
+    if (!r.ok) break;
+    let arr;
+    try { arr = JSON.parse(r.body); } catch (_) { break; }
+    if (!Array.isArray(arr)) break;
+    for (const c of arr) all.push({ id: c.id, author: c.user && c.user.login, body: c.body || '', created_at: c.created_at || '' });
+    if (arr.length < 100) break;
+  }
+  return all;
+}
+
+async function repoDefaultBranch(repo) {
+  const r = await githubGet(`/repos/${repo}`);
+  try { return (r.ok && JSON.parse(r.body).default_branch) || 'main'; } catch (_) { return 'main'; }
 }
 
 // ── Boot reconciliation sweep ────────────────────────────────────────────

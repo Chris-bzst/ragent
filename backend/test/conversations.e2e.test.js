@@ -67,6 +67,9 @@ function mockGithub() {
         const pr = state.pulls[Number(m[1])];
         return pr ? send(200, pr) : send(404, {});
       }
+      if ((m = p.match(/^\/repos\/o\/r\/issues\/(\d+)$/)) && req.method === 'GET') {
+        return send(200, { number: Number(m[1]), title: `Issue ${m[1]}`, body: `body of issue ${m[1]}`, user: { login: 'chris' } });
+      }
       if (p === `/repos/${REPO}/issues` && req.method === 'POST') { state.issues.push(j); return send(201, { number: 500 + state.issues.length }); }
       return send(404, { message: 'not mocked' });
     });
@@ -87,6 +90,8 @@ function makeWorld() {
   const g = (...a) => execFileSync('git', ['-C', seed, '-c', 'user.name=t', '-c', 'user.email=t@t', ...a], { stdio: 'ignore' });
   g('add', '.'); g('commit', '-q', '-m', 'init'); g('push', '-q', bare, 'main');
   g('checkout', '-q', '-b', 'feature-x'); fs.writeFileSync(path.join(seed, 'f.txt'), 'f\n'); g('add', '.'); g('commit', '-q', '-m', 'f'); g('push', '-q', bare, 'feature-x');
+  // Pushes are rejected while <bare>/reject exists (to simulate a failed push).
+  fs.writeFileSync(path.join(bare, 'hooks', 'pre-receive'), '#!/bin/sh\n[ -f "$GIT_DIR/reject" ] && { echo "rejected by test hook" >&2; exit 1; }\nexit 0\n', { mode: 0o755 });
   const ws = path.join(root, 'ws');
   const home = path.join(root, 'home');
   fs.mkdirSync(ws); fs.mkdirSync(home);
@@ -252,5 +257,139 @@ test('a conversation from issue to PR and beyond', async (t) => {
     assert.strictEqual(remoteFile(world, 'feature-x', 'fix.txt'), 'content of fix.txt\n');
     assert.strictEqual(remoteFile(world, 'feature-x', 'f.txt'), 'f\n');
     assert.strictEqual(Object.keys(gh.state.pulls).length, 2, 'no extra PR');
+  });
+});
+
+// A human pushing to a branch of the remote.
+function humanPush(world, branch, file, content) {
+  const dir = fs.mkdtempSync(path.join(world.root, 'human-'));
+  const g = (...a) => execFileSync('git', ['-C', dir, '-c', 'user.name=h', '-c', 'user.email=h@h', ...a], { stdio: 'ignore' });
+  execFileSync('git', ['clone', '-q', '-b', branch, world.bare, dir], { stdio: 'ignore' });
+  fs.writeFileSync(path.join(dir, file), content);
+  g('add', '.'); g('commit', '-q', '-m', `human edits ${file}`); g('push', '-q', 'origin', branch);
+}
+const issueEvent = (action, n) => ({ action, repository, issue: { number: n, title: `Issue ${n}`, body: '', user: { login: 'chris' } } });
+
+test('review regressions', async (t) => {
+  const gh = await mockGithub();
+  const world = makeWorld();
+  let srv = await bootServer(world, gh);
+  t.after(async () => { await srv.kill(); gh.server.close(); });
+  const convOf = (n) => index(world)[`issue:${REPO}#${n}`];
+
+  await t.test('#1 an interrupted turn keeps its commits and uncommitted edits', async () => {
+    await webhook(srv.port, 'issues', labeled(11, 'REPORT:a.txt REPORT:b.txt MAKE_COMMIT:a.txt LEAVE_DIRTY:b.txt SLOW'));
+    await waitFor(() => stubCalls(world).some((c) => /REPORT:a\.txt/.test(c.prompt)), 'turn started');
+    await sleep(1500); // committed and dirtied, now sleeping
+    await srv.kill();
+    srv = await bootServer(world, gh);
+    await waitFor(() => repliesOn(gh, 11).length === 1, 'reply on #11', 20000);
+    const reply = repliesOn(gh, 11)[0].body;
+    assert.match(reply, /a\.txt present at start/, 'the commit survived the restart');
+    assert.match(reply, /b\.txt present at start/, 'the uncommitted edit survived the restart');
+    assert.match(reply, /a\.txt already committed/);
+    assert.strictEqual(remoteFile(world, 'probe/issue-11', 'a.txt'), 'content of a.txt\n');
+  });
+
+  await t.test('#10 an attempt counts as soon as the turn starts', async () => {
+    await webhook(srv.port, 'issues', labeled(12, 'SLOW'));
+    await waitFor(() => stubCalls(world).some((c) => /SLOW/.test(c.prompt) && /Issue 12/.test(c.prompt)), 'turn started');
+    await srv.kill();
+    assert.strictEqual(meta(world, convOf(12)).failures, 1);
+    srv = await bootServer(world, gh);
+    await waitFor(() => repliesOn(gh, 12).length === 1, 'reply on #12', 20000);
+    assert.strictEqual(meta(world, convOf(12)).failures, 0, 'reset after success');
+  });
+
+  await t.test('#5 a message that arrives during a failing turn still gets a turn', async () => {
+    await webhook(srv.port, 'issues', labeled(13, 'SLOW FAIL'));
+    await waitFor(() => stubCalls(world).some((c) => /SLOW FAIL/.test(c.prompt)), 'failing turn started');
+    await webhook(srv.port, 'issue_comment', ragentComment(13, 'hello during the turn'));
+    await waitFor(() => stubCalls(world).filter((c) => /SLOW FAIL/.test(c.prompt)).length === 2, 'second turn', 20000);
+    assert.match(stubCalls(world).filter((c) => /SLOW FAIL/.test(c.prompt))[1].prompt, /hello during the turn/);
+    await waitFor(() => meta(world, convOf(13)).status === 'failed', 'second failure recorded');
+    const failures = (gh.state.comments[13] || []).filter((c) => /ragent-run-failed/.test(c.body));
+    assert.strictEqual(failures.length, 1, '#9 the same failure is reported once');
+  });
+
+  await t.test('#6 closing the issue during a turn sticks', async () => {
+    await webhook(srv.port, 'issues', labeled(14, 'SLOW'));
+    await waitFor(() => stubCalls(world).some((c) => /Issue 14/.test(c.prompt)), 'turn started');
+    await webhook(srv.port, 'issues', issueEvent('closed', 14));
+    await waitFor(() => repliesOn(gh, 14).length === 1, 'reply on #14', 20000);
+    await sleep(300);
+    assert.strictEqual(meta(world, convOf(14)).status, 'closed');
+  });
+
+  await t.test('#11 labeling an issue that was discussed first starts work', async () => {
+    await webhook(srv.port, 'issue_comment', ragentComment(15, 'how would we do this?'));
+    await waitFor(() => repliesOn(gh, 15).length === 1, 'answer on #15');
+    await webhook(srv.port, 'issues', labeled(15, 'whatever'));
+    await waitFor(() => repliesOn(gh, 15).length === 2, 'second turn on #15');
+    assert.match(stubCalls(world).filter((c) => /#15|Issue 15|Thing 15/.test(c.prompt)).pop().prompt, /added the `agent` label/);
+  });
+
+  await t.test('#3 a merged PR is never reopened; new work goes on a fresh branch', async () => {
+    await webhook(srv.port, 'issues', labeled(16, 'MAKE_COMMIT:one.txt'));
+    await waitFor(() => repliesOn(gh, 16).length === 1, 'reply on #16');
+    const prNum = meta(world, convOf(16)).prNumber;
+    assert.ok(prNum);
+    gh.state.pulls[prNum].state = 'closed'; // merged
+    const prsBefore = Object.keys(gh.state.pulls).length;
+    await webhook(srv.port, 'issue_comment', ragentComment(16, 'why did you choose this?'));
+    await waitFor(() => repliesOn(gh, 16).length === 2, 'answer on #16');
+    assert.strictEqual(Object.keys(gh.state.pulls).length, prsBefore, 'no PR for a question');
+    await webhook(srv.port, 'issue_comment', ragentComment(16, 'now MAKE_COMMIT:two.txt'));
+    await waitFor(() => repliesOn(gh, 16).length === 3, 'third reply on #16');
+    const newPr = Object.values(gh.state.pulls).find((x) => x.head.ref === 'probe/issue-16-2');
+    assert.ok(newPr, 'new PR from a fresh branch');
+    assert.strictEqual(remoteFile(world, 'probe/issue-16-2', 'two.txt'), 'content of two.txt\n');
+    assert.strictEqual(remoteFile(world, 'probe/issue-16-2', 'one.txt'), null, 'the merged work is not carried again');
+  });
+
+  await t.test('#4 Probe findings reopen a closed conversation', async () => {
+    const prNum = Object.values(gh.state.pulls).find((x) => x.head.ref === 'probe/issue-16-2').number;
+    await webhook(srv.port, 'issues', issueEvent('closed', 16));
+    await sleep(300);
+    const payload = { kind: 'fix', repo: REPO, pr_number: prNum, branch: 'probe/issue-16-2', summary: 's', findings: [{ severity: 'high', title: 'still broken' }] };
+    await post(srv.port, '/api/dispatch', { 'x-probe-signature-256': sign(PROBE_SECRET, payload) }, payload);
+    await waitFor(() => repliesOn(gh, prNum).length === 1, 'reply on the PR');
+  });
+
+  await t.test('#7 WIP that no longer applies leaves a clean tree and is kept aside', async () => {
+    await webhook(srv.port, 'issues', labeled(17, 'MAKE_COMMIT:x.txt LEAVE_DIRTY:README.md'));
+    await waitFor(() => repliesOn(gh, 17).length === 1, 'reply on #17');
+    humanPush(world, 'probe/issue-17', 'README.md', 'human version\n');
+    await webhook(srv.port, 'issue_comment', ragentComment(17, 'CAT:README.md'));
+    await waitFor(() => repliesOn(gh, 17).length === 2, 'second reply on #17');
+    assert.match(repliesOn(gh, 17)[1].body, /README\.md=\[human version\]/);
+    assert.match(stubCalls(world).pop().prompt, /wip-conflict/);
+  });
+
+  await t.test('#2 commits whose push failed are rebased and pushed later, not dropped', async () => {
+    await webhook(srv.port, 'issues', labeled(18, 'MAKE_COMMIT:first.txt'));
+    await waitFor(() => repliesOn(gh, 18).length === 1, 'reply on #18');
+    fs.writeFileSync(path.join(world.bare, 'reject'), '');
+    await webhook(srv.port, 'issue_comment', ragentComment(18, 'MAKE_COMMIT:mine.txt'));
+    await waitFor(() => repliesOn(gh, 18).length === 2, 'second reply on #18');
+    assert.match(repliesOn(gh, 18)[1].body, /Pushing `probe\/issue-18` failed/);
+    fs.rmSync(path.join(world.bare, 'reject'));
+    humanPush(world, 'probe/issue-18', 'theirs.txt', 'theirs\n');
+    await webhook(srv.port, 'issue_comment', ragentComment(18, 'carry on'));
+    await waitFor(() => repliesOn(gh, 18).length === 3, 'third reply on #18');
+    assert.strictEqual(remoteFile(world, 'probe/issue-18', 'mine.txt'), 'content of mine.txt\n', 'our commit made it');
+    assert.strictEqual(remoteFile(world, 'probe/issue-18', 'theirs.txt'), 'theirs\n', 'theirs is kept');
+  });
+
+  await t.test('#12 a PR opened before conversations joins its issue\'s conversation', async () => {
+    gh.state.pulls[300] = { number: 300, title: 'Old PR', state: 'open', head: { ref: 'probe/issue-19', repo: { full_name: REPO } }, base: { ref: 'main' } };
+    await webhook(srv.port, 'issue_comment', ragentComment(300, 'fix the test', { pr: true }));
+    await waitFor(() => repliesOn(gh, 300).length === 1, 'reply on PR #300');
+    const id = index(world)[`pr:${REPO}#300`];
+    assert.strictEqual(id, convOf(19));
+    await webhook(srv.port, 'issue_comment', ragentComment(19, 'status?'));
+    await waitFor(() => repliesOn(gh, 19).length === 1, 'reply on #19');
+    assert.strictEqual(convOf(19), id, 'still one conversation');
+    assert.deepStrictEqual(stubCalls(world).pop().args.slice(-2), ['--resume', id]);
   });
 });
