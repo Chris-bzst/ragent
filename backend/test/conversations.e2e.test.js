@@ -867,3 +867,86 @@ test('migration: an explicit CONVERSATIONS_DIR and an empty destination', async 
     } finally { await srv.kill(); }
   });
 });
+
+// A human committing files straight to main on the remote.
+function pushToMain(world, files) {
+  const dir = fs.mkdtempSync(path.join(world.root, 'main-'));
+  const g = (...a) => execFileSync('git', ['-C', dir, '-c', 'user.name=h', '-c', 'user.email=h@h', ...a], { stdio: 'ignore' });
+  execFileSync('git', ['clone', '-q', '-b', 'main', world.bare, dir], { stdio: 'ignore' });
+  for (const [f, content] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(dir, f)), { recursive: true });
+    fs.writeFileSync(path.join(dir, f), content);
+  }
+  g('add', '-A'); g('commit', '-q', '-m', 'update main'); g('push', '-q', 'origin', 'main');
+}
+
+test('desk setup from .ragent/desk.json', async (t) => {
+  const gh = await mockGithub();
+  const world = makeWorld();
+  const srv = await bootServer(world, gh);
+  t.after(async () => { await srv.kill(); gh.server.close(); });
+  const runs = (n, i) => (repliesOn(gh, n)[i].body.match(/setup-runs\.txt=\[(x*)\]/) || [])[1];
+  const lastPrompt = (n) => callsFor(world, n).pop().prompt;
+
+  await t.test('without a config, the agent is told how to add one', async () => {
+    await webhook(srv.port, 'issues', labeled(100, 'hello'));
+    await waitFor(() => repliesOn(gh, 100).length === 1, 'reply on #100');
+    assert.match(lastPrompt(100), /has no `\.ragent\/desk\.json` yet/);
+  });
+
+  const setup = "node -e \"const fs=require('fs');fs.mkdirSync('node_modules',{recursive:true});fs.appendFileSync('node_modules/setup-runs.txt','x')\"";
+  pushToMain(world, {
+    '.ragent/desk.json': JSON.stringify({ setup, inputs: ['deps.lock'], test: 'echo verified' }),
+    'deps.lock': 'v1\n',
+  });
+
+  await t.test('the desk is set up before the first turn; the agent learns the test command', async () => {
+    await webhook(srv.port, 'issues', labeled(101, 'CAT:node_modules/setup-runs.txt'));
+    await waitFor(() => repliesOn(gh, 101).length === 1, 'reply on #101');
+    assert.strictEqual(runs(101, 0), 'x');
+    assert.match(lastPrompt(101), /To verify your work: `echo verified`/);
+    assert.match(lastPrompt(101), /Dependencies are installed by the server/);
+  });
+
+  await t.test('nothing changed: no setup again', async () => {
+    await webhook(srv.port, 'issue_comment', ragentComment(101, 'CAT:node_modules/setup-runs.txt'));
+    await waitFor(() => repliesOn(gh, 101).length === 2, 'second reply on #101');
+    assert.strictEqual(runs(101, 1), 'x');
+  });
+
+  await t.test('an input file changed on the branch: set up again', async () => {
+    await webhook(srv.port, 'issue_comment', ragentComment(101, 'MAKE_COMMIT:deps.lock'));
+    await waitFor(() => repliesOn(gh, 101).length === 3, 'third reply on #101');
+    await webhook(srv.port, 'issue_comment', ragentComment(101, 'CAT:node_modules/setup-runs.txt'));
+    await waitFor(() => repliesOn(gh, 101).length === 4, 'fourth reply on #101');
+    assert.strictEqual(runs(101, 3), 'xx');
+  });
+
+  await t.test('another conversation with different inputs gets the desk set up for it', async () => {
+    await webhook(srv.port, 'issues', labeled(102, 'CAT:node_modules/setup-runs.txt'));
+    await waitFor(() => repliesOn(gh, 102).length === 1, 'reply on #102');
+    assert.strictEqual(runs(102, 0), 'xxx', 'same desk, main\'s deps.lock differs from #101\'s');
+  });
+
+  await t.test('taking over gets a set-up desk and the test command', async () => {
+    const r = await local(srv.port, 'POST', `/api/local/conversations/${enc(102)}/take`);
+    assert.strictEqual(r.body.test, 'echo verified');
+    assert.ok(fs.existsSync(path.join(r.body.path, 'node_modules', 'setup-runs.txt')));
+    await local(srv.port, 'POST', `/api/local/conversations/${enc(102)}/release`, {});
+  });
+
+  await t.test('a failing setup is reported to the agent', async () => {
+    pushToMain(world, { '.ragent/desk.json': JSON.stringify({ setup: ['echo installing; exit 3'], inputs: ['deps.lock'] }) });
+    await webhook(srv.port, 'issue_comment', ragentComment(102, 'hi'));
+    await waitFor(() => repliesOn(gh, 102).length === 2, 'second reply on #102');
+    assert.match(lastPrompt(102), /Desk setup step `echo installing; exit 3`[\s\S]*exit code 3[\s\S]*installing/);
+  });
+
+  await t.test('an invalid config is reported, not fatal', async () => {
+    pushToMain(world, { '.ragent/desk.json': '{oops' });
+    await webhook(srv.port, 'issue_comment', ragentComment(102, 'again'));
+    await waitFor(() => repliesOn(gh, 102).length === 3, 'third reply on #102');
+    assert.match(lastPrompt(102), /desk\.json` on `main` is not valid JSON/);
+    assert.match(repliesOn(gh, 102)[2].body, /stub reply/);
+  });
+});

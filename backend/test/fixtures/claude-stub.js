@@ -86,7 +86,7 @@ process.stdin.on('end', async () => {
     said.push('installed deps');
   }
   if (/\bCHECK_DEPS\b/.test(newPart)) said.push(fs.existsSync('node_modules/dep.txt') ? 'deps present' : 'deps absent');
-  for (const m of newPart.matchAll(/CAT:([\w.-]+)/g)) {
+  for (const m of newPart.matchAll(/CAT:([\w./-]+)/g)) {
     said.push(`${m[1]}=[${fs.existsSync(m[1]) ? fs.readFileSync(m[1], 'utf8').trim() : ''}]`);
   }
   if (/\bSLOW\b/.test(newPart)) await new Promise((r) => setTimeout(r, 4000));

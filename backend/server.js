@@ -136,7 +136,7 @@ app.post('/api/local/conversations/:ref/take', async (req, res) => {
   res.on('close', () => { if (!res.writableEnded) ac.abort(); });
   try {
     const r = await takeConversation(c.id, ac.signal);
-    res.json({ conversation: conversationSummary(r.conv), path: r.desk.path, already: !!r.already, notes: r.notes || [] });
+    res.json({ conversation: conversationSummary(r.conv), path: r.desk.path, already: !!r.already, notes: r.notes || [], test: r.test || null });
   } catch (e) {
     console.error(`[conv] take ${c.id} failed: ${scrubToken(e.message)}`);
     if (!res.headersSent) res.status(e.status || 500).json({ error: scrubToken(e.message) });
@@ -814,6 +814,16 @@ function tryGit(dir, ...args) {
   try { return git(dir, ...args); } catch (_) { return null; }
 }
 
+function deskSetupHint(cfg) {
+  if (!cfg) {
+    return '- This repository has no `.ragent/desk.json` yet. Once you know how to install its dependencies and run its tests, add one to your branch, e.g. `{"setup": "npm ci", "inputs": ["package-lock.json"], "test": "npm test"}` — the server then sets up every working copy before work starts (it takes effect when merged into the default branch).';
+  }
+  const lines = [];
+  if (cfg.setup.length) lines.push(`- Dependencies are installed by the server before each turn (\`${cfg.setup.join(' && ')}\`, rerun when ${cfg.inputs.length ? cfg.inputs.map((f) => `\`${f}\``).join(', ') : 'the setup'} change). Don't reinstall unless something is off.`);
+  if (cfg.test) lines.push(`- To verify your work: \`${cfg.test}\`.`);
+  return lines.join('\n') || '- `.ragent/desk.json` lists no setup or test command.';
+}
+
 function formatMessage(m) {
   const who = m.from && m.from.type === 'colleague' ? 'you' : ((m.from && (m.from.login || m.from.type)) || 'unknown');
   return `[${who}${m.channel ? ` via ${m.channel}` : ''}]: ${m.text}`;
@@ -825,7 +835,7 @@ function replyTarget(conv, msgs) {
   return conv.issueNumber || conv.prNumber;
 }
 
-async function buildTurnPrompt(conv, agent, { seqAtStart, interrupted, fresh, target, notes = [], dir }) {
+async function buildTurnPrompt(conv, agent, { seqAtStart, interrupted, fresh, target, notes = [], dir, deskConfig }) {
   // Inbound messages that arrived after the turn started belong to the next turn.
   const all = conversations.messages(conv.id).filter((m) => m.seq <= seqAtStart || (m.from && m.from.type === 'colleague'));
   const isNew = (m) => m.seq > conv.processedSeq && m.seq <= seqAtStart && !(m.from && m.from.type === 'colleague');
@@ -854,7 +864,8 @@ async function buildTurnPrompt(conv, agent, { seqAtStart, interrupted, fresh, ta
 - Your working directory is a checkout of ${conv.repo} on branch \`${conv.branch}\` (base \`${conv.base}\`). This conversation continues across turns: you will be woken again when new messages arrive.
 - This turn your working directory is \`${dir}\`. Work only under it: paths you remember from earlier turns may belong to another working copy now.
 - You are the colleague working on this conversation. Instance notes about orchestrating or delegating work are for the operator's own sessions, not for you.
-- The working copy is reused between turns and conversations: files git ignores (installed dependencies, build caches) may be left from earlier work. Reuse them; reinstall when the lockfile has changed.
+- The working copy is reused between turns and conversations: files git ignores (installed dependencies, build caches) may be left from earlier work. Reuse them.
+${deskSetupHint(deskConfig)}
 - Decide what the new messages need:
   • a question or a discussion → answer it. Read the actual code to ground the answer. Do not commit.
   • a code change → make focused changes (nothing unrelated) and COMMIT them on the current branch. Do NOT push and do NOT open a pull request: the server pushes \`${conv.branch}\` and opens or updates the PR for you.
@@ -934,6 +945,87 @@ function saveDeskState(dir, cacheDir, conv) {
 
 function isAncestor(dir, a, b) {
   return tryGit(dir, 'merge-base', '--is-ancestor', a, b) !== null;
+}
+
+// ── Desk setup: the project's own install command ──────────────────────────
+// A repo describes how to get a working copy ready in .ragent/desk.json:
+//   { "setup": "npm ci" | ["cmd", ...], "inputs": ["package-lock.json"], "test": "npm test" }
+// Only the copy on the default branch counts — merging it is the human's
+// confirmation (the agent may propose one in a PR). Before each turn, and when
+// a person takes a conversation over, the desk is set up if the setup
+// commands or the contents of the `inputs` files differ from what this desk
+// was last set up with; installed files persist on the desk (ignored files
+// survive between conversations), so it usually does nothing.
+const SETUP_TIMEOUT_MS = Number(setting('RAGENT_SETUP_TIMEOUT_MIN', null, 15)) * 60 * 1000;
+
+function readDeskConfig(cacheDir, base) {
+  const raw = tryGit(cacheDir, 'show', `refs/remotes/origin/${base}:.ragent/desk.json`);
+  if (raw === null) return null;
+  let j;
+  try { j = JSON.parse(raw); } catch (e) { return { error: `not valid JSON: ${e.message}` }; }
+  if (!j || typeof j !== 'object') return { error: 'expected a JSON object' };
+  const list = (v) => (v == null ? [] : Array.isArray(v) ? v : [v]);
+  const setup = list(j.setup).filter((c) => typeof c === 'string' && c.trim());
+  const inputs = list(j.inputs).filter((f) => typeof f === 'string' && f && !path.isAbsolute(f) && !f.split(/[\\/]/).includes('..'));
+  return { setup, inputs, test: typeof j.test === 'string' && j.test.trim() ? j.test.trim() : null };
+}
+
+function setupFingerprint(dir, cfg) {
+  const h = crypto.createHash('sha256').update(JSON.stringify(cfg.setup));
+  for (const f of cfg.inputs) {
+    h.update(`\0${f}\0`);
+    try { h.update(fs.readFileSync(path.join(dir, f))); } catch (_) { h.update('<missing>'); }
+  }
+  return h.digest('hex');
+}
+
+// A shell command in a desk, async, with the agent's env, its whole process
+// group killed on timeout. Resolves { code, out } (out: the last 4 KB).
+function runInDesk(cmd, cwd, timeoutMs) {
+  return new Promise((resolve) => {
+    const child = spawn('bash', ['-lc', cmd], { cwd, env: agentEnv(), detached: true });
+    if (child.pid) agentProcessGroups.add(child.pid); // repo-defined code: no local API either
+    let out = '';
+    const keep = (d) => { out = (out + d).slice(-4096); };
+    child.stdout.on('data', keep);
+    child.stderr.on('data', keep);
+    const done = (code) => {
+      clearTimeout(timer);
+      try { process.kill(-child.pid, 'SIGKILL'); } catch (_) {}
+      agentProcessGroups.delete(child.pid);
+      resolve({ code, out });
+    };
+    const timer = setTimeout(() => { keep(`\n[timed out after ${Math.round(timeoutMs / 60000)} min]`); done(124); }, timeoutMs);
+    child.on('error', (e) => { keep(String(e.message)); done(127); });
+    child.on('close', (code) => done(code === null ? 137 : code));
+  });
+}
+
+// Returns the desk config (or null), after running its setup if needed.
+// Problems become notes for whoever works on the desk next.
+async function setUpDesk(conv, desk, dir, cacheDir, notes) {
+  const cfg = readDeskConfig(cacheDir, conv.base);
+  if (!cfg) return null;
+  if (cfg.error) {
+    notes.push(`\`.ragent/desk.json\` on \`${conv.base}\` is ${cfg.error}; the desk was not set up.`);
+    return null;
+  }
+  if (!cfg.setup.length) return cfg;
+  const fp = setupFingerprint(dir, cfg);
+  if (desk.setupFingerprint === fp) return cfg;
+  const started = Date.now();
+  for (const cmd of cfg.setup) {
+    const r = await runInDesk(cmd, dir, SETUP_TIMEOUT_MS);
+    if (r.code !== 0) {
+      desks.setFingerprint(conv.repo, conv.id, null); // try again next time
+      console.error(`[desk] ${conv.repo} ${desk.name}: setup \`${cmd}\` failed (exit ${r.code})`);
+      notes.push(`Desk setup step \`${cmd}\` (from \`.ragent/desk.json\`) failed with exit code ${r.code}. Dependencies may be missing or stale. Last output:\n\`\`\`\n${scrubToken(r.out.trim()).slice(-2000)}\n\`\`\``);
+      return cfg;
+    }
+  }
+  desks.setFingerprint(conv.repo, conv.id, fp);
+  console.error(`[desk] ${conv.repo} ${desk.name}: set up (${cfg.setup.join(' && ')}) in ${Math.round((Date.now() - started) / 1000)}s`);
+  return cfg;
 }
 
 // Hold a repo's cache clone for git work outside a turn (taking a
@@ -1090,7 +1182,8 @@ async function prepareDesk(conv, { interrupted = false } = {}) {
       notes.push(`Uncommitted work from your previous turn no longer applies cleanly on top of the branch. It is saved as a stash at \`${keep}\` (see it with \`git stash show -p ${keep}\`).`);
     }
   }
-  return { conv, desk, dir, cacheDir, remoteHead, startHead, notes };
+  const deskConfig = await setUpDesk(conv, desk, dir, cacheDir, notes);
+  return { conv, desk, dir, cacheDir, remoteHead, startHead, notes, deskConfig };
 }
 
 // Deliver a desk's commits: push the conversation branch (rebase and retry
@@ -1193,7 +1286,7 @@ async function runTurn(id) {
       : isFresh ? ['--session-id', conv.sessionId] : ['--resume', conv.sessionId]);
     let out;
     try {
-      const prompt = await buildTurnPrompt(conv, agent, { seqAtStart, interrupted, fresh, target, notes, dir });
+      const prompt = await buildTurnPrompt(conv, agent, { seqAtStart, interrupted, fresh, target, notes, dir, deskConfig: ws.deskConfig });
       if (!sessionFlagsUnsupported) conv = conversations.update(id, { sessionStarted: true });
       out = await runClaudeP(prompt, dir, sessionArgs(fresh));
     } catch (e) {
@@ -1211,7 +1304,7 @@ async function runTurn(id) {
       } else {
         throw e;
       }
-      const prompt = await buildTurnPrompt(conv, agent, { seqAtStart, interrupted, fresh: true, target, notes, dir });
+      const prompt = await buildTurnPrompt(conv, agent, { seqAtStart, interrupted, fresh: true, target, notes, dir, deskConfig: ws.deskConfig });
       out = await runClaudeP(prompt, dir, sessionArgs(true));
     }
 
@@ -1309,7 +1402,7 @@ async function takeConversation(id, signal) {
     desks.setPinned(conv.repo, id, true);
     const pinnedConv = conversations.update(id, { pinned: true });
     console.error(`[conv] ${id}: taken over on ${ws.desk.name}`);
-    return { conv: pinnedConv, desk: ws.desk, notes: ws.notes };
+    return { conv: pinnedConv, desk: ws.desk, notes: ws.notes, test: ws.deskConfig && ws.deskConfig.test };
   }, signal);
 }
 
