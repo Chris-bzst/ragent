@@ -57,7 +57,7 @@ Each registered agent gets:
 
 **Conversations**: every piece of work is a persistent conversation (`/workspace/conversations/`), not a one-shot job. A labeled issue opens one; each `/ragent <message>` on the issue — or on the PR it produced — and each Probe report continues the same conversation, resuming the same Claude Code session, so the agent never starts from scratch. In every turn the agent decides whether to answer, ask a clarifying question, or change code; commits land on the conversation's branch (`probe/issue-<N>`), which the server pushes and opens a PR for. The agent reacts 👀 as soon as a message arrives. Conversations survive restarts: a turn cut off by a redeploy runs again on boot, and uncommitted work is kept between turns.
 
-**Desks**: turns run on reusable working copies, a pool per repo (`/workspace/desks/`). Between conversations a desk is reset to a clean checkout but keeps files git ignores, so installed dependencies and build caches are reused. A conversation's commits and uncommitted edits are saved when its turn ends — even a failed one — and restored the next time it gets a desk.
+**Desks**: turns run on reusable working copies, a pool per repo (`/workspace/dispatch/desks/`). Between conversations a desk is reset to a clean checkout but keeps files git ignores, so installed dependencies and build caches are reused. A conversation's commits and uncommitted edits are saved when its turn ends — even a failed one — and restored the next time it gets a desk.
 
 **Taking over**: from the instance's terminal, step into a conversation's working copy and hand it back:
 

@@ -520,3 +520,66 @@ test('desks: reuse and taking over', async (t) => {
     assert.match(rel, /Handed back: o\/r#35/);
   });
 });
+
+function writeMeta(world, id, patch) {
+  const f = path.join(world.ws, 'conversations', id, 'meta.json');
+  fs.writeFileSync(f, JSON.stringify({ ...JSON.parse(fs.readFileSync(f, 'utf8')), ...patch }, null, 2));
+}
+
+test('desks: review regressions', async (t) => {
+  const gh = await mockGithub();
+  const world = makeWorld();
+  let srv = await bootServer(world, gh);
+  t.after(async () => { await srv.kill(); gh.server.close(); });
+  const convOf = (n) => index(world)[`issue:${REPO}#${n}`];
+  let deskPath;
+
+  await t.test('desks live under dispatch/ and the prompt names the working directory', async () => {
+    await webhook(srv.port, 'issues', labeled(40, 'hello'));
+    await waitFor(() => repliesOn(gh, 40).length === 1, 'reply on #40');
+    const call = callsFor(world, 40)[0];
+    assert.match(call.cwd, /\/ws\/dispatch\/desks\/o-r\/desk-1$/);
+    assert.ok(call.prompt.includes(`This turn your working directory is \`${call.cwd}\``));
+  });
+
+  await t.test('work left on a held desk is kept even if the turn was already booked as done', async () => {
+    await webhook(srv.port, 'issues', labeled(41, 'MAKE_COMMIT:early.txt LEAVE_DIRTY:half.txt SLOW'));
+    await waitFor(() => callsFor(world, 41).length === 1, 'turn started');
+    await sleep(1500);
+    await srv.kill();
+    // The crash window: bookkeeping says "done", the desk was never released.
+    const m = meta(world, convOf(41));
+    writeMeta(world, convOf(41), { status: 'idle', processedSeq: m.lastInboundSeq, failures: 0 });
+    srv = await bootServer(world, gh);
+    const r = await local(srv.port, 'POST', `/api/local/conversations/${enc(41)}/take`);
+    assert.strictEqual(r.status, 200);
+    deskPath = r.body.path;
+    assert.ok(fs.existsSync(path.join(deskPath, 'early.txt')), 'the commit is there');
+    assert.strictEqual(fs.readFileSync(path.join(deskPath, 'half.txt'), 'utf8'), 'work in progress\n', 'the edit is there');
+  });
+
+  await t.test('hand-back refuses while off the branch, and nothing is lost', async () => {
+    execFileSync('git', ['-C', deskPath, 'checkout', '-q', '--detach'], { stdio: 'ignore' });
+    fs.writeFileSync(path.join(deskPath, 'mine.txt'), 'mine\n');
+    const r = await local(srv.port, 'POST', `/api/local/conversations/${enc(41)}/release`, { message: 'x' });
+    assert.strictEqual(r.status, 409);
+    assert.match(r.body.error, /not on `probe\/issue-41`/);
+    assert.ok(fs.existsSync(path.join(deskPath, 'mine.txt')));
+    assert.ok(fs.existsSync(path.join(deskPath, 'half.txt')));
+    execFileSync('git', ['-C', deskPath, 'checkout', '-q', 'probe/issue-41'], { stdio: 'ignore' });
+    const ok = await local(srv.port, 'POST', `/api/local/conversations/${enc(41)}/release`, {});
+    assert.strictEqual(ok.status, 200);
+    assert.strictEqual(remoteFile(world, 'probe/issue-41', 'early.txt'), 'content of early.txt\n', 'the salvaged commit is pushed');
+  });
+
+  await t.test('a desk with a stale git lock is rebuilt instead of failing forever', async () => {
+    const gitDir = execFileSync('git', ['-C', deskPath, 'rev-parse', '--absolute-git-dir'], { encoding: 'utf8' }).trim();
+    fs.writeFileSync(path.join(gitDir, 'index.lock'), '');
+    await webhook(srv.port, 'issue_comment', ragentComment(41, 'REPORT:early.txt CHECK_WIP:mine.txt'));
+    await waitFor(() => repliesOn(gh, 41).length === 1, 'reply on #41');
+    const reply = repliesOn(gh, 41)[0].body;
+    assert.match(reply, /stub reply/, 'a real answer, not a failure');
+    assert.match(reply, /early\.txt present at start/);
+    assert.match(reply, /wip mine\.txt present/, 'the hand-back edits survived the rebuild');
+  });
+});

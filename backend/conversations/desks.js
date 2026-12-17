@@ -74,6 +74,19 @@ class DeskPool {
     return { ...d };
   }
 
+  // Throw a desk away and check it out afresh (it lost its ignored files).
+  rebuild(repo, convId, cacheDir, startRef) {
+    const desks = this._load(repo);
+    const d = desks.find((x) => x.conv === convId);
+    if (!d) throw new Error(`no desk held by ${convId}`);
+    try { git(cacheDir, 'worktree', 'remove', '--force', '--force', d.path); } catch (_) {}
+    fs.rmSync(d.path, { recursive: true, force: true });
+    try { git(cacheDir, 'worktree', 'prune'); } catch (_) {}
+    git(cacheDir, 'worktree', 'add', '--detach', d.path, startRef);
+    this._save(repo, desks);
+    return { ...d };
+  }
+
   setPinned(repo, convId, pinned) {
     const desks = this._load(repo);
     const d = desks.find((x) => x.conv === convId);
