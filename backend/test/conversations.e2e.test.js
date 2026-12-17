@@ -843,6 +843,7 @@ test('migration: an explicit CONVERSATIONS_DIR and an empty destination', async 
   store.appendMessage(c.id, { from: { type: 'human', login: 'chris' }, channel: 'github', replyTo: 90, text: 'ISSUE #90' });
   store.update(c.id, { processedSeq: 1 });
   fs.mkdirSync(path.join(world.ws, '.ragent', 'conversations'), { recursive: true });
+  t.after(() => gh.server.close());
 
   await t.test('an empty destination does not block the move', async () => {
     const srv = await bootServer(world, gh);
@@ -863,6 +864,6 @@ test('migration: an explicit CONVERSATIONS_DIR and an empty destination', async 
       await webhook(srv.port, 'issue_comment', ragentComment(90, 'hello again'));
       await waitFor(() => repliesOn(gh, 90).length === 1, 'reply on #90');
       assert.strictEqual(JSON.parse(fs.readFileSync(path.join(custom, 'index.json'), 'utf8'))[`issue:${REPO}#90`], c.id, 'same conversation');
-    } finally { await srv.kill(); gh.server.close(); }
+    } finally { await srv.kill(); }
   });
 });
