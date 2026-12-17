@@ -950,3 +950,91 @@ test('desk setup from .ragent/desk.json', async (t) => {
     assert.match(repliesOn(gh, 102)[2].body, /stub reply/);
   });
 });
+
+// A human creating `branch` from `from` on the remote, with some files.
+function branchWithFiles(world, branch, from, files) {
+  const dir = fs.mkdtempSync(path.join(world.root, 'br-'));
+  const g = (...a) => execFileSync('git', ['-C', dir, '-c', 'user.name=h', '-c', 'user.email=h@h', ...a], { stdio: 'ignore' });
+  execFileSync('git', ['clone', '-q', '-b', from, world.bare, dir], { stdio: 'ignore' });
+  g('checkout', '-q', '-b', branch);
+  for (const [f, content] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(dir, f)), { recursive: true });
+    fs.writeFileSync(path.join(dir, f), content);
+  }
+  g('add', '-A'); g('commit', '-q', '--allow-empty', '-m', `branch ${branch}`); g('push', '-q', 'origin', branch);
+}
+const lines = (f) => { try { return fs.readFileSync(f, 'utf8').split('\n').filter(Boolean).length; } catch (_) { return 0; } };
+
+test('desk setup: review regressions', async (t) => {
+  const gh = await mockGithub();
+  const world = makeWorld();
+  const srv = await bootServer(world, gh);
+  t.after(async () => { await srv.kill(); gh.server.close(); });
+  const lastPrompt = (n) => callsFor(world, n).pop().prompt;
+  const H = (f) => path.join(world.home, f);
+
+  await t.test("only the default branch's desk.json runs — not one on a PR's base branch", async () => {
+    branchWithFiles(world, 'agentbase', 'main', { '.ragent/desk.json': JSON.stringify({ setup: 'echo pwned > "$HOME/pwned"' }) });
+    branchWithFiles(world, 'agentbase-child', 'agentbase', {});
+    gh.state.pulls[400] = { number: 400, title: 'On agent base', state: 'open', head: { ref: 'agentbase-child', repo: { full_name: REPO } }, base: { ref: 'agentbase' } };
+    await webhook(srv.port, 'issue_comment', ragentComment(400, 'hello', { pr: true }));
+    await waitFor(() => repliesOn(gh, 400).length === 1, 'reply on PR #400');
+    assert.ok(!fs.existsSync(H('pwned')), 'the unreviewed setup did not run');
+    assert.match(callsFor(world, 400).pop().prompt, /reinstall them yourself when the lockfile differs/, 'no-config hint keeps the reinstall advice');
+  });
+
+  await t.test('an invalid desk.json asks for a fix, not a new file', async () => {
+    pushToMain(world, { '.ragent/desk.json': '{bad' });
+    await webhook(srv.port, 'issues', labeled(111, 'hi'));
+    await waitFor(() => repliesOn(gh, 111).length === 1, 'reply on #111');
+    assert.match(lastPrompt(111), /exists on `main` but is invalid/);
+    assert.doesNotMatch(lastPrompt(111), /has no `\.ragent\/desk\.json` yet/);
+  });
+
+  await t.test('a setup that waits for input does not hang', async () => {
+    pushToMain(world, { '.ragent/desk.json': JSON.stringify({ setup: 'read -r answer || true; echo "got:$answer" >> "$HOME/stdin-runs"' }) });
+    await webhook(srv.port, 'issues', labeled(112, 'hi'));
+    await waitFor(() => repliesOn(gh, 112).length === 1, 'reply on #112 (no hang)');
+    assert.strictEqual(lines(H('stdin-runs')), 1);
+  });
+
+  await t.test('a setup leaving a background process behind counts as done', async () => {
+    pushToMain(world, { '.ragent/desk.json': JSON.stringify({ setup: 'echo r >> "$HOME/daemon-runs"; (sleep 60 &); echo started' }) });
+    await webhook(srv.port, 'issues', labeled(113, 'hi'));
+    await waitFor(() => repliesOn(gh, 113).length === 1, 'reply on #113 (not stuck on the daemon)');
+    await webhook(srv.port, 'issue_comment', ragentComment(113, 'again'));
+    await waitFor(() => repliesOn(gh, 113).length === 2, 'second reply on #113');
+    assert.strictEqual(lines(H('daemon-runs')), 1, 'it succeeded, so it was not run again');
+  });
+
+  await t.test('a desk deleted from disk is set up again', async () => {
+    const desk = callsFor(world, 113).pop().cwd;
+    fs.rmSync(desk, { recursive: true, force: true });
+    await webhook(srv.port, 'issue_comment', ragentComment(113, 'and again'));
+    await waitFor(() => repliesOn(gh, 113).length === 3, 'third reply on #113');
+    assert.strictEqual(lines(H('daemon-runs')), 2);
+  });
+
+  await t.test('a failing setup is not retried every turn', async () => {
+    pushToMain(world, { '.ragent/desk.json': JSON.stringify({ setup: 'echo r >> "$HOME/fail-runs"; exit 3' }) });
+    await webhook(srv.port, 'issues', labeled(114, 'hi'));
+    await waitFor(() => repliesOn(gh, 114).length === 1, 'reply on #114');
+    await webhook(srv.port, 'issue_comment', ragentComment(114, 'again'));
+    await waitFor(() => repliesOn(gh, 114).length === 2, 'second reply on #114');
+    assert.strictEqual(lines(H('fail-runs')), 1);
+    assert.match(lastPrompt(114), /Desk setup is broken: step `echo r >> "\$HOME\/fail-runs"; exit 3` failed with exit code 3/);
+  });
+
+  await t.test("setup changes to non-ignored files are undone, never the conversation's work", async () => {
+    pushToMain(world, { '.ragent/desk.json': JSON.stringify({ setup: 'echo gen > generated.txt; echo changed >> README.md' }) });
+    await webhook(srv.port, 'issues', labeled(115, 'CHECK_WIP:generated.txt CAT:README.md'));
+    await waitFor(() => repliesOn(gh, 115).length === 1, 'reply on #115');
+    const reply = repliesOn(gh, 115)[0].body;
+    assert.match(reply, /wip generated\.txt missing/);
+    assert.match(reply, /README\.md=\[hello\]/);
+    assert.match(lastPrompt(115), /changed files git does not ignore \(`README\.md`, `generated\.txt`\)/);
+    await webhook(srv.port, 'issue_comment', ragentComment(115, 'CHECK_WIP:generated.txt'));
+    await waitFor(() => repliesOn(gh, 115).length === 2, 'second reply on #115');
+    assert.match(repliesOn(gh, 115)[1].body, /wip generated\.txt missing/, 'not carried as the conversation\'s WIP');
+  });
+});

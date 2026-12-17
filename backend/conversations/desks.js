@@ -72,6 +72,8 @@ class DeskPool {
       fs.rmSync(d.path, { recursive: true, force: true });
       fs.mkdirSync(path.dirname(d.path), { recursive: true });
       git(cacheDir, 'worktree', 'add', '--detach', d.path, startRef);
+      d.setupFingerprint = null; // a fresh checkout: nothing installed
+      d.setupFailure = null;
     }
     d.conv = convId;
     d.lastConv = convId;
@@ -105,6 +107,7 @@ class DeskPool {
     try { git(cacheDir, 'worktree', 'prune'); } catch (_) {}
     git(cacheDir, 'worktree', 'add', '--detach', d.path, startRef);
     d.setupFingerprint = null; // its installed dependencies went with it
+    d.setupFailure = null;
     this._save(repo, desks);
     return { ...d };
   }
@@ -116,6 +119,16 @@ class DeskPool {
     const d = desks.find((x) => x.conv === convId);
     if (!d) return;
     d.setupFingerprint = fingerprint || null;
+    if (fingerprint) d.setupFailure = null;
+    this._save(repo, desks);
+  }
+
+  // The last failed setup ({ fp, at, cmd, code, out }), to back off retries.
+  setSetupFailure(repo, convId, failure) {
+    const desks = this._load(repo);
+    const d = desks.find((x) => x.conv === convId);
+    if (!d) return;
+    d.setupFailure = failure || null;
     this._save(repo, desks);
   }
 
