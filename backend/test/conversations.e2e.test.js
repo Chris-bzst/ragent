@@ -397,4 +397,19 @@ test('review regressions', async (t) => {
     assert.strictEqual(convOf(19), id, 'still one conversation');
     assert.deepStrictEqual(stubCalls(world).pop().args.slice(-2), ['--resume', id]);
   });
+
+  // Keep last: once the server sees an old CLI it stops using sessions.
+  await t.test('a CLI without --session-id degrades to session-less turns with the whole history', async () => {
+    fs.writeFileSync(path.join(world.home, 'stub-old-cli'), '');
+    await webhook(srv.port, 'issues', labeled(20, 'old cli please'));
+    await waitFor(() => repliesOn(gh, 20).length === 1, 'reply on #20');
+    await webhook(srv.port, 'issue_comment', ragentComment(20, 'second question'));
+    await waitFor(() => repliesOn(gh, 20).length === 2, 'second reply on #20');
+    const calls = stubCalls(world).filter((c) => /old cli please/.test(c.prompt));
+    assert.ok(calls[0].rejected, 'first try used --session-id and was rejected');
+    assert.ok(calls.slice(1).every((c) => !c.args.includes('--session-id') && !c.args.includes('--resume')), 'no session flags afterwards');
+    assert.match(calls[calls.length - 1].prompt, /CONVERSATION SO FAR[\s\S]*old cli please[\s\S]*second question/, 'whole history every turn');
+    assert.ok(repliesOn(gh, 20).every((c) => /stub reply/.test(c.body)), 'real answers, not failure reports');
+    assert.strictEqual(meta(world, convOf(20)).failures, 0);
+  });
 });

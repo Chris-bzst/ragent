@@ -23,6 +23,12 @@ const arg = (name) => { const i = args.indexOf(name); return i >= 0 ? args[i + 1
 let prompt = '';
 process.stdin.on('data', (d) => { prompt += d; });
 process.stdin.on('end', async () => {
+  // $HOME/stub-old-cli makes the stub behave like a CLI without sessions.
+  if (fs.existsSync(path.join(home, 'stub-old-cli')) && (arg('--resume') || arg('--session-id'))) {
+    fs.appendFileSync(path.join(home, 'stub-calls.jsonl'), JSON.stringify({ args, cwd: process.cwd(), prompt, rejected: true }) + '\n');
+    process.stderr.write(`error: unknown option '${args.includes('--resume') ? '--resume' : '--session-id'}'\n`);
+    process.exit(1);
+  }
   const resume = arg('--resume');
   const sid = resume || arg('--session-id');
   fs.appendFileSync(path.join(home, 'stub-calls.jsonl'), JSON.stringify({ args, cwd: process.cwd(), prompt }) + '\n');
@@ -30,7 +36,7 @@ process.stdin.on('end', async () => {
     process.stderr.write(`No conversation found with session ID: ${resume}\n`);
     process.exit(1);
   }
-  fs.writeFileSync(path.join(sessions, sid), 'x');
+  if (sid) fs.writeFileSync(path.join(sessions, sid), 'x');
   const newPart = prompt.split('--- NEW MESSAGES')[1] || '';
   const said = [];
   for (const m of newPart.matchAll(/REPORT:([\w.-]+)/g)) {

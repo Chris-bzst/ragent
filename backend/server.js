@@ -483,6 +483,7 @@ async function prConversation(repo, prNumber, title) {
 // the same repo never overlap (they share the repo's cache clone); turns of
 // one conversation never overlap (one Claude session).
 const DISPATCH_MAX = Number(process.env.DISPATCH_CONCURRENCY || 1);
+let sessionFlagsUnsupported = false; // set once if the installed CLI rejects --session-id
 let dispatchActive = 0;
 const runQueue = [];
 const queuedIds = new Set();
@@ -828,20 +829,32 @@ async function runTurn(id) {
       }
     }
 
-    const fresh = !conv.sessionStarted;
+    // Old CLIs have no --session-id: then every turn runs without a session
+    // and gets the whole history, as before conversations existed.
+    const fresh = !conv.sessionStarted || sessionFlagsUnsupported;
+    const sessionArgs = (isFresh) => (sessionFlagsUnsupported ? []
+      : isFresh ? ['--session-id', conv.sessionId] : ['--resume', conv.sessionId]);
     let out;
     try {
       const prompt = await buildTurnPrompt(conv, agent, { seqAtStart, interrupted, fresh, target, notes });
-      conv = conversations.update(id, { sessionStarted: true });
-      out = await runClaudeP(prompt, dir, fresh ? ['--session-id', conv.sessionId] : ['--resume', conv.sessionId]);
+      if (!sessionFlagsUnsupported) conv = conversations.update(id, { sessionStarted: true });
+      out = await runClaudeP(prompt, dir, sessionArgs(fresh));
     } catch (e) {
-      // The session is gone (e.g. ~/.claude was wiped): start a new one and
-      // hand it the whole history instead of failing the conversation.
-      if (fresh || !/no conversation found|session.{0,40}not found/i.test(`${e.stdout || ''}\n${e.stderr || ''}`)) throw e;
-      console.error(`[conv] ${id}: session ${conv.sessionId} not found, starting a new one`);
-      conv = conversations.update(id, { sessionId: crypto.randomUUID() });
+      const said = `${e.stdout || ''}\n${e.stderr || ''}`;
+      if (!sessionFlagsUnsupported && /unknown option/i.test(said) && /--(session-id|resume)\b/.test(said)) {
+        sessionFlagsUnsupported = true;
+        console.error('[conv] this Claude Code CLI does not support --session-id: conversations run without sessions (whole history every turn) until the CLI is updated (`claude update`)');
+        conv = conversations.update(id, { sessionStarted: false });
+      } else if (!fresh && /no conversation found|session.{0,40}not found/i.test(said)) {
+        // The session is gone (e.g. ~/.claude was wiped): start a new one and
+        // hand it the whole history instead of failing the conversation.
+        console.error(`[conv] ${id}: session ${conv.sessionId} not found, starting a new one`);
+        conv = conversations.update(id, { sessionId: crypto.randomUUID() });
+      } else {
+        throw e;
+      }
       const prompt = await buildTurnPrompt(conv, agent, { seqAtStart, interrupted, fresh: true, target, notes });
-      out = await runClaudeP(prompt, dir, ['--session-id', conv.sessionId]);
+      out = await runClaudeP(prompt, dir, sessionArgs(true));
     }
 
     const reqs = await absorbRequests(agent,
