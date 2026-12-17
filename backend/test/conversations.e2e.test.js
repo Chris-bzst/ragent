@@ -87,6 +87,7 @@ function makeWorld() {
   const seed = path.join(root, 'seed');
   execFileSync('git', ['init', '-q', '-b', 'main', seed], { stdio: 'ignore' });
   fs.writeFileSync(path.join(seed, 'README.md'), 'hello\n');
+  fs.writeFileSync(path.join(seed, '.gitignore'), 'node_modules/\n');
   const g = (...a) => execFileSync('git', ['-C', seed, '-c', 'user.name=t', '-c', 'user.email=t@t', ...a], { stdio: 'ignore' });
   g('add', '.'); g('commit', '-q', '-m', 'init'); g('push', '-q', bare, 'main');
   g('checkout', '-q', '-b', 'feature-x'); fs.writeFileSync(path.join(seed, 'f.txt'), 'f\n'); g('add', '.'); g('commit', '-q', '-m', 'f'); g('push', '-q', bare, 'feature-x');
@@ -103,7 +104,7 @@ function remoteFile(world, branch, file) {
   catch (_) { return null; }
 }
 
-async function bootServer(world, gh) {
+async function bootServer(world, gh, extraEnv = {}) {
   const port = await freePort();
   const env = {
     PATH: process.env.PATH, PORT: String(port), HOME: world.home, WORKSPACE_DIR: world.ws,
@@ -112,6 +113,7 @@ async function bootServer(world, gh) {
     GITHUB_API_URL: `http://127.0.0.1:${gh.port}`,
     RAGENT_GIT_BASE_URL: `file://${path.join(world.root, 'remotes')}/`,
     RAGENT_CLAUDE_BIN: STUB,
+    ...extraEnv,
   };
   const proc = spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], { env, stdio: ['ignore', 'ignore', 'pipe'] });
   let log = '';
@@ -169,7 +171,7 @@ test('a conversation from issue to PR and beyond', async (t) => {
     assert.strictEqual(calls.length, 1);
     convId = index(world)[`issue:${REPO}#1`];
     assert.deepStrictEqual(calls[0].args.slice(-2), ['--session-id', convId]);
-    assert.ok(calls[0].cwd.endsWith(`conv-${convId}`), 'fixed per-conversation working path');
+    assert.match(calls[0].cwd, /desks\/o-r\/desk-1$/, 'works on a desk of the repo');
     assert.match(calls[0].prompt, /Please add it/);
     assert.strictEqual(remoteFile(world, 'probe/issue-1', 'hello.txt'), 'content of hello.txt\n');
     assert.strictEqual(gh.state.pulls[100].head.ref, 'probe/issue-1');
@@ -411,5 +413,110 @@ test('review regressions', async (t) => {
     assert.match(calls[calls.length - 1].prompt, /CONVERSATION SO FAR[\s\S]*old cli please[\s\S]*second question/, 'whole history every turn');
     assert.ok(repliesOn(gh, 20).every((c) => /stub reply/.test(c.body)), 'real answers, not failure reports');
     assert.strictEqual(meta(world, convOf(20)).failures, 0);
+  });
+});
+
+function local(port, method, urlPath, body, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const data = body ? JSON.stringify(body) : null;
+    const req = http.request({ host: '127.0.0.1', port, path: urlPath, method, headers: { ...(data ? { 'content-type': 'application/json' } : {}), ...headers } }, (res) => {
+      let b = ''; res.on('data', (c) => (b += c)); res.on('end', () => resolve({ status: res.statusCode, body: b ? JSON.parse(b) : {} }));
+    });
+    req.on('error', reject); req.end(data || undefined);
+  });
+}
+const enc = (n) => encodeURIComponent(`${REPO}#${n}`);
+const callsFor = (world, n) => stubCalls(world).filter((c) => new RegExp(`(Issue|Thing) ${n}\\b|#${n}\\b`).test(c.prompt));
+
+test('desks: reuse and taking over', async (t) => {
+  const gh = await mockGithub();
+  const world = makeWorld();
+  let srv = await bootServer(world, gh, { DISPATCH_CONCURRENCY: '2' });
+  t.after(async () => { await srv.kill(); gh.server.close(); });
+  const convOf = (n) => index(world)[`issue:${REPO}#${n}`];
+
+  await t.test('installed dependencies carry over to the next conversation; its edits do not', async () => {
+    await webhook(srv.port, 'issues', labeled(31, 'INSTALL LEAVE_DIRTY:scratch.txt'));
+    await waitFor(() => repliesOn(gh, 31).length === 1, 'reply on #31');
+    await webhook(srv.port, 'issues', labeled(32, 'CHECK_DEPS CHECK_WIP:scratch.txt'));
+    await waitFor(() => repliesOn(gh, 32).length === 1, 'reply on #32');
+    assert.match(repliesOn(gh, 32)[0].body, /deps present/);
+    assert.match(repliesOn(gh, 32)[0].body, /wip scratch\.txt missing/, "another conversation's edits are not on the desk");
+    assert.strictEqual(callsFor(world, 31)[0].cwd, callsFor(world, 32)[0].cwd, 'same desk');
+  });
+
+  await t.test('a conversation gets its own edits back', async () => {
+    await webhook(srv.port, 'issue_comment', ragentComment(31, 'CHECK_WIP:scratch.txt'));
+    await waitFor(() => repliesOn(gh, 31).length === 2, 'second reply on #31');
+    assert.match(repliesOn(gh, 31)[1].body, /wip scratch\.txt present/);
+  });
+
+  await t.test('a failed turn keeps its commits; the next turn pushes them', async () => {
+    await webhook(srv.port, 'issues', labeled(33, 'MAKE_COMMIT:keep.txt FAIL_ONCE'));
+    await waitFor(() => meta(world, convOf(33)).status === 'failed', 'failed turn');
+    assert.strictEqual(remoteFile(world, 'probe/issue-33', 'keep.txt'), null);
+    await webhook(srv.port, 'issue_comment', ragentComment(33, 'REPORT:keep.txt'));
+    await waitFor(() => repliesOn(gh, 33).some((c) => /stub reply/.test(c.body)), 'reply on #33');
+    assert.match(repliesOn(gh, 33).find((c) => /stub reply/.test(c.body)).body, /keep\.txt present at start/);
+    assert.strictEqual(remoteFile(world, 'probe/issue-33', 'keep.txt'), 'content of keep.txt\n');
+  });
+
+  let deskPath;
+  await t.test('take over: the working copy comes back as the agent left it', async () => {
+    await webhook(srv.port, 'issues', labeled(34, 'MAKE_COMMIT:base.txt LEAVE_DIRTY:wip.txt'));
+    await waitFor(() => repliesOn(gh, 34).length === 1, 'reply on #34');
+    const r = await local(srv.port, 'POST', `/api/local/conversations/${enc(34)}/take`);
+    assert.strictEqual(r.status, 200);
+    deskPath = r.body.path;
+    assert.ok(fs.existsSync(path.join(deskPath, 'base.txt')));
+    assert.strictEqual(fs.readFileSync(path.join(deskPath, 'wip.txt'), 'utf8'), 'work in progress\n');
+    assert.strictEqual(execFileSync('git', ['-C', deskPath, 'branch', '--show-current'], { encoding: 'utf8' }).trim(), 'probe/issue-34');
+    assert.strictEqual(r.body.conversation.pinned, true);
+  });
+
+  await t.test('while taken over, messages wait — across a restart too', async () => {
+    const before = callsFor(world, 34).length;
+    await webhook(srv.port, 'issue_comment', ragentComment(34, 'are you there? CHECK_WIP:wip.txt'));
+    await sleep(1200);
+    await srv.kill();
+    srv = await bootServer(world, gh, { DISPATCH_CONCURRENCY: '2' });
+    await sleep(1500);
+    assert.strictEqual(callsFor(world, 34).length, before, 'no turn while taken over');
+    const list = await local(srv.port, 'GET', '/api/local/conversations');
+    assert.ok(list.body.conversations.find((c) => c.issue === 34).pinned, 'still taken after the restart');
+  });
+
+  await t.test('other conversations of the repo get another desk meanwhile', async () => {
+    await webhook(srv.port, 'issues', labeled(35, 'CHECK_DEPS'));
+    await waitFor(() => repliesOn(gh, 35).length === 1, 'reply on #35');
+    assert.notStrictEqual(callsFor(world, 35)[0].cwd, deskPath);
+  });
+
+  await t.test('hand back: commits are pushed, edits kept, the agent wakes with the message', async () => {
+    const g = (...a) => execFileSync('git', ['-C', deskPath, '-c', 'user.name=me', '-c', 'user.email=me@x', ...a], { stdio: 'ignore' });
+    fs.writeFileSync(path.join(deskPath, 'human.txt'), 'by hand\n');
+    g('add', 'human.txt'); g('commit', '-q', '-m', 'human commit');
+    fs.appendFileSync(path.join(deskPath, 'wip.txt'), 'more\n');
+    const r = await local(srv.port, 'POST', `/api/local/conversations/${enc(34)}/release`, { message: 'over to you REPORT:human.txt CAT:wip.txt' });
+    assert.strictEqual(r.status, 200);
+    assert.strictEqual(remoteFile(world, 'probe/issue-34', 'human.txt'), 'by hand\n', 'pushed on hand-back');
+    await waitFor(() => repliesOn(gh, 34).length === 2, 'turn after hand-back');
+    const reply = repliesOn(gh, 34)[1].body;
+    assert.match(reply, /human\.txt present at start/);
+    assert.match(reply, /wip\.txt=\[work in progress\nmore\]/, 'uncommitted edits handed over');
+    assert.match(reply, /wip wip\.txt present/, 'the message queued while taken over was handled too');
+    const last = callsFor(world, 34).pop();
+    assert.match(last.prompt, /\[operator via terminal\]: over to you/);
+  });
+
+  await t.test('the local API refuses proxied requests; the CLI works', async () => {
+    const r = await local(srv.port, 'GET', '/api/local/conversations', null, { 'x-forwarded-for': '1.2.3.4' });
+    assert.strictEqual(r.status, 403);
+    const out = execFileSync(process.execPath, [path.join(__dirname, '..', 'bin', 'ragent.js'), 'ls'], { encoding: 'utf8', env: { ...process.env, RAGENT_PORT: String(srv.port) } });
+    assert.match(out, /o\/r#34/);
+    const take = execFileSync(process.execPath, [path.join(__dirname, '..', 'bin', 'ragent.js'), 'take', `${REPO}#35`], { encoding: 'utf8', env: { ...process.env, RAGENT_PORT: String(srv.port) } });
+    assert.match(take, /cd .*desks\/o-r\/desk-\d/);
+    const rel = execFileSync(process.execPath, [path.join(__dirname, '..', 'bin', 'ragent.js'), 'release', `${REPO}#35`], { encoding: 'utf8', env: { ...process.env, RAGENT_PORT: String(srv.port) } });
+    assert.match(rel, /Handed back: o\/r#35/);
   });
 });

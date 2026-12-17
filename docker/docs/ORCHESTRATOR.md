@@ -71,6 +71,14 @@ grounded in its repo. Every issue is one ongoing conversation with the agent
 (it resumes its own session each time), so follow-ups go to the same issue or
 to the PR it opened. It only changes code when the message asks for a change.
 
+## Taking over a conversation
+
+When the user wants to step into an agent's work themselves, use the `ragent`
+command: `ragent take owner/repo#N` checks the conversation's working copy out
+on a desk and prints its path (the agent waits); `ragent release owner/repo#N
+"<message>"` pushes their commits, keeps their uncommitted edits for the
+agent, and wakes it with the message. `ragent ls` lists conversations.
+
 ## Tracking results
 
 - The repo agent opens a PR on branch `probe/issue-<N>`, or replies on the

@@ -57,6 +57,16 @@ Each registered agent gets:
 
 **Conversations**: every piece of work is a persistent conversation (`/workspace/conversations/`), not a one-shot job. A labeled issue opens one; each `/ragent <message>` on the issue — or on the PR it produced — and each Probe report continues the same conversation, resuming the same Claude Code session, so the agent never starts from scratch. In every turn the agent decides whether to answer, ask a clarifying question, or change code; commits land on the conversation's branch (`probe/issue-<N>`), which the server pushes and opens a PR for. The agent reacts 👀 as soon as a message arrives. Conversations survive restarts: a turn cut off by a redeploy runs again on boot, and uncommitted work is kept between turns.
 
+**Desks**: turns run on reusable working copies, a pool per repo (`/workspace/desks/`). Between conversations a desk is reset to a clean checkout but keeps files git ignores, so installed dependencies and build caches are reused. A conversation's commits and uncommitted edits are saved when its turn ends — even a failed one — and restored the next time it gets a desk.
+
+**Taking over**: from the instance's terminal, step into a conversation's working copy and hand it back:
+
+```bash
+ragent ls                                   # conversations, their status
+ragent take you/repo#12                     # check it out for you; prints the path; the agent waits
+ragent release you/repo#12 "now add tests"  # pushes your commits, keeps your edits, wakes the agent
+```
+
 Turns for the same repo run one at a time; different repos run in parallel up to `DISPATCH_CONCURRENCY`.
 
 **Configuration**: the GitHub token and webhook secret come from env vars (`DISPATCH_GITHUB_TOKEN`, `GITHUB_WEBHOOK_SECRET`) or, as a fallback, from `/workspace/.ragent/config.json` (`{ "github_token", "webhook_secret" }`) — the file is read lazily, so it can be edited from the instance's own terminal without a restart, and the webhook secret is auto-generated there on first boot. Everything else (labels, webhooks, the registry) can be set up conversationally: the web-terminal Claude session acts as the instance's orchestrator (see `ORCHESTRATOR.md`, seeded into `/workspace`) — tell it to "onboard owner/repo" and it creates the label, the webhook, and the registry entry.

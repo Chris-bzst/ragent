@@ -33,6 +33,9 @@ RUN npm ci --only=production
 # Copy backend source code
 COPY backend/ ./
 
+# `ragent` command for the terminal (take over / hand back a conversation)
+RUN chmod +x /app/backend/bin/ragent.js && ln -sf /app/backend/bin/ragent.js /usr/local/bin/ragent
+
 # Copy frontend
 COPY frontend/ /app/frontend/
 

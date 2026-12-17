@@ -1,0 +1,105 @@
+const fs = require('fs');
+const path = require('path');
+const { execFileSync } = require('child_process');
+
+// Desks: reusable working copies, a pool per repository (see "工位" in
+// docs/design/engineer-colleague.md). A conversation owns its branch and its
+// saved state (refs/ragent/conv|wip/<id>); a desk is only where that state is
+// checked out while someone works on it. Between conversations a desk is
+// reset to a clean, detached checkout, but files git ignores (node_modules,
+// virtualenvs, build caches) stay, so installed dependencies are reused.
+// Desks never move: tools that write absolute paths (virtualenvs) keep working.
+//
+//   <root>/<owner-repo>/desks.json   [{ name, path, conv, lastConv, pinned }]
+//   <root>/<owner-repo>/desk-<n>/    a git worktree of the repo's cache clone
+//
+// `conv` is the conversation holding the desk (a running turn, or a person
+// who took the conversation over: `pinned`). After a crash a desk can still
+// name the conversation whose turn died; that turn salvages it on its rerun.
+// Single Node process: synchronous read-modify-write is safe.
+
+function git(dir, ...args) {
+  return execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+}
+
+class DeskPool {
+  constructor(root) {
+    this.root = root;
+    fs.mkdirSync(root, { recursive: true });
+  }
+
+  _dir(repo) { return path.join(this.root, repo.replace('/', '-')); }
+  _file(repo) { return path.join(this._dir(repo), 'desks.json'); }
+  _load(repo) {
+    try { return JSON.parse(fs.readFileSync(this._file(repo), 'utf8')) || []; } catch (_) { return []; }
+  }
+  _save(repo, desks) {
+    fs.mkdirSync(this._dir(repo), { recursive: true });
+    const tmp = `${this._file(repo)}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(desks, null, 2) + '\n');
+    fs.renameSync(tmp, this._file(repo));
+  }
+
+  list(repo) { return this._load(repo); }
+
+  // The desk a conversation holds right now, if any.
+  heldBy(repo, convId) {
+    return this._load(repo).find((d) => d.conv === convId) || null;
+  }
+
+  // Give `convId` a desk: the one it already holds; else a free one it used
+  // last (its ignored files most likely fit); else any free one; else a new
+  // desk, checked out detached at `startRef`. The pool has no upper bound.
+  acquire(repo, convId, cacheDir, startRef) {
+    const desks = this._load(repo);
+    let d = desks.find((x) => x.conv === convId) ||
+      desks.find((x) => !x.conv && x.lastConv === convId) ||
+      desks.find((x) => !x.conv);
+    if (!d) {
+      let n = 1;
+      while (desks.some((x) => x.name === `desk-${n}`)) n++;
+      d = { name: `desk-${n}`, path: path.join(this._dir(repo), `desk-${n}`), conv: null, lastConv: null, pinned: false };
+      desks.push(d);
+    }
+    if (!fs.existsSync(path.join(d.path, '.git'))) {
+      // New, or deleted from disk: (re)create the worktree.
+      try { git(cacheDir, 'worktree', 'prune'); } catch (_) {}
+      fs.rmSync(d.path, { recursive: true, force: true });
+      fs.mkdirSync(path.dirname(d.path), { recursive: true });
+      git(cacheDir, 'worktree', 'add', '--detach', d.path, startRef);
+    }
+    d.conv = convId;
+    d.lastConv = convId;
+    this._save(repo, desks);
+    return { ...d };
+  }
+
+  setPinned(repo, convId, pinned) {
+    const desks = this._load(repo);
+    const d = desks.find((x) => x.conv === convId);
+    if (!d) return null;
+    d.pinned = !!pinned;
+    this._save(repo, desks);
+    return { ...d };
+  }
+
+  // Back to the pool: tracked changes and untracked files go (the caller has
+  // saved them), ignored files stay, HEAD is detached so the conversation's
+  // branch is free to be checked out anywhere.
+  release(repo, convId) {
+    const desks = this._load(repo);
+    const d = desks.find((x) => x.conv === convId);
+    if (!d) return;
+    if (fs.existsSync(path.join(d.path, '.git'))) {
+      try { git(d.path, 'rebase', '--abort'); } catch (_) {}
+      try { git(d.path, 'reset', '-q', '--hard'); } catch (_) {}
+      try { git(d.path, 'clean', '-fdq'); } catch (_) {}
+      try { git(d.path, 'checkout', '-q', '--detach'); } catch (_) {}
+    }
+    d.conv = null;
+    d.pinned = false;
+    this._save(repo, desks);
+  }
+}
+
+module.exports = { DeskPool };

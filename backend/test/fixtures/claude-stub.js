@@ -6,7 +6,10 @@
 //   LEAVE_DIRTY:<file>   write <file> and leave it uncommitted
 //   CHECK_WIP:<file>     report whether <file> exists in the working tree
 //   CAT:<file>           print <file>
+//   INSTALL              "install a dependency": write node_modules/dep.txt (git-ignored)
+//   CHECK_DEPS           report whether node_modules/dep.txt exists
 //   SLOW                 sleep 4s before answering (to kill the server mid-turn)
+//   FAIL_ONCE            exit 1 the first time it is seen (per $HOME)
 //   FAIL                 exit 1 (after SLOW, if both)
 // Sessions: --session-id creates $HOME/stub-sessions/<id>; --resume fails
 // like the real CLI when that file is missing.
@@ -60,10 +63,21 @@ process.stdin.on('end', async () => {
   for (const m of newPart.matchAll(/CHECK_WIP:([\w.-]+)/g)) {
     said.push(fs.existsSync(m[1]) ? `wip ${m[1]} present` : `wip ${m[1]} missing`);
   }
+  if (/\bINSTALL\b/.test(newPart)) {
+    fs.mkdirSync('node_modules', { recursive: true });
+    fs.writeFileSync('node_modules/dep.txt', 'dep\n');
+    said.push('installed deps');
+  }
+  if (/\bCHECK_DEPS\b/.test(newPart)) said.push(fs.existsSync('node_modules/dep.txt') ? 'deps present' : 'deps absent');
   for (const m of newPart.matchAll(/CAT:([\w.-]+)/g)) {
     said.push(`${m[1]}=[${fs.existsSync(m[1]) ? fs.readFileSync(m[1], 'utf8').trim() : ''}]`);
   }
   if (/\bSLOW\b/.test(newPart)) await new Promise((r) => setTimeout(r, 4000));
+  if (/\bFAIL_ONCE\b/.test(newPart) && !fs.existsSync(path.join(home, 'failed-once'))) {
+    fs.writeFileSync(path.join(home, 'failed-once'), '');
+    process.stderr.write('stub: failing once\n');
+    process.exit(1);
+  }
   if (/\bFAIL\b/.test(newPart)) { process.stderr.write('stub: asked to fail\n'); process.exit(1); }
   process.stdout.write(`stub reply: ${said.join(', ') || 'answered'}\n`);
 });
