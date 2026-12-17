@@ -5,11 +5,12 @@ const pty = require('node-pty');
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
-const { execSync, exec, spawn } = require('child_process');
+const { execSync, execFileSync, exec, spawn } = require('child_process');
 const { createProxyMiddleware } = require('http-proxy-middleware');
 const { detectOpenPorts, isValidPort, isBlockedPort } = require('./utils/port-detection');
 const SessionStore = require('./utils/session-store');
 const { createAuth, isOriginAllowed, rejectUpgrade } = require('./utils/auth');
+const { ConversationStore } = require('./conversations/store');
 
 // Agent SDK — lazy-loaded since it's an optional ESM module
 let claudeQuery = null;
@@ -77,9 +78,9 @@ app.get('/health', (req, res) => {
 });
 
 // ── Probe dispatch endpoint (the "wake glue") ──────────────────────────────
-// Probe POSTs a signed change-request here when its acceptance finds issues on
-// a PR. Ragent clones the PR branch, runs Claude Code headless to fix the
-// reported findings, and pushes — closing the loop in Ragent's environment.
+// Probe (an acceptance agent) POSTs a signed message here — most often the
+// findings of its acceptance run on a PR. Like every other input, it lands in
+// a conversation (the PR's, or the one that opened the PR) and wakes it.
 // Mounted before basic-auth: authenticated by HMAC signature, not credentials.
 const DISPATCH_SECRET = process.env.PROBE_DISPATCH_SECRET;
 const DISPATCH_AUTHOR_NAME = process.env.DISPATCH_GIT_AUTHOR_NAME || 'ragent';
@@ -113,15 +114,42 @@ app.post('/api/dispatch', express.raw({ type: '*/*', limit: '2mb' }), async (req
     return res.status(400).json({ error: 'malformed payload (repo/branch/pr_number)' });
   }
 
-  const r = enqueueDispatch(p);
-  res.status(r.status === 'rejected' ? 429 : 202).json({ accepted: r.status !== 'rejected', ...r });
+  try {
+    const from = { type: 'agent', login: 'probe' };
+    let conv;
+    if (p.kind === 'implement' || p.kind === 'converse') {
+      const issue = { number: p.issue_number, title: p.title || '', body: p.body || '', user: { login: 'probe' } };
+      ({ conv } = issueConversation(p.repo, issue, p.base_branch || await repoDefaultBranch(p.repo)));
+      if (p.kind === 'converse' && p.request) {
+        conversations.appendMessage(conv.id, { from, channel: 'api', replyTo: p.issue_number, text: p.request });
+      }
+    } else {
+      conv = await prConversation(p.repo, p.pr_number);
+      if (!conv) return res.status(422).json({ error: `PR #${p.pr_number} not found or not in ${p.repo}` });
+      conversations.appendMessage(conv.id, { from, channel: 'api', replyTo: p.pr_number, text: formatFindings(p) });
+    }
+    if (conv.status === 'closed') conversations.update(conv.id, { status: 'idle' }); // explicit work reopens it
+    scheduleConversation(conv.id);
+    res.status(202).json({ accepted: true, status: 'queued', conversation: conv.id });
+  } catch (e) {
+    console.error('[dispatch] ingest error:', scrubToken(e.message));
+    res.status(500).json({ error: 'ingest failed' });
+  }
 });
 
-// ── GitHub webhook: Ragent owns the issue surface (origination + conversation) ──
-// Probe (the acceptance agent) no longer routes issue events; Ragent receives
-// them directly here. `issues` (labeled with the trigger label) → implement;
-// `issue_comment` starting with "/ragent" on a real issue → converse. PR-comment
-// `/probe` adjudication and deployment_status stay on Probe's own webhook.
+function formatFindings(p) {
+  const findings = (Array.isArray(p.findings) ? p.findings : [])
+    .map((f, i) => `${i + 1}. [${f.severity}] ${f.title}\n   ${f.detail || ''}${f.repro_steps && f.repro_steps.length ? `\n   Repro: ${f.repro_steps.join(' → ')}` : ''}`)
+    .join('\n');
+  return `Probe (the acceptance agent) tested PR #${p.pr_number} on its preview deployment and found these issues:\n\n${findings || '(no findings listed)'}\n\nSummary: ${p.summary || ''}\n\nFix ONLY these reported issues; no unrelated changes.`;
+}
+
+// ── GitHub webhook: issues and comments are windows onto conversations ─────
+// `issues` opened/labeled with the trigger label → a new conversation;
+// `issue_comment` starting with "/ragent" → a message into the conversation of
+// that issue — or, on a PR, of the conversation that opened the PR (else the
+// PR's own). PR-comment `/probe` adjudication and deployment_status stay on
+// Probe's own webhook.
 const ISSUE_LABEL = process.env.DISPATCH_ISSUE_LABEL || 'agent';
 
 app.post('/webhooks/github', express.raw({ type: '*/*', limit: '2mb' }), (req, res) => {
@@ -141,76 +169,83 @@ app.post('/webhooks/github', express.raw({ type: '*/*', limit: '2mb' }), (req, r
   try { pl = JSON.parse(raw.toString('utf8')); } catch { return res.status(400).json({ error: 'invalid JSON' }); }
   res.status(202).json({ accepted: true });
 
-  try {
-    const repo = pl.repository && pl.repository.full_name;
-    if (!/^[\w.-]+\/[\w.-]+$/.test(repo || '')) return;
+  handleGithubEvent(event, pl).catch((e) => console.error('[webhook] handler error:', scrubToken(e.message)));
+});
 
-    if (event === 'issues') {
-      const issue = pl.issue;
-      if (!issue || issue.pull_request) return;            // PRs arrive as issues — not ours
-      if (pl.action !== 'opened' && pl.action !== 'labeled') return;
-      const hasLabel = pl.action === 'labeled'
-        ? (pl.label && pl.label.name === ISSUE_LABEL)
-        : (issue.labels || []).some((l) => l && l.name === ISSUE_LABEL);
-      if (!hasLabel) return;
-      // Carry delegation metadata (if this issue was opened by another agent's
-      // ragent-request or a spin-off) so depth counting survives the hop.
-      const meta = parseMeta(issue.body);
-      enqueueDispatch({
-        kind: 'implement', repo, issue_number: issue.number,
-        title: issue.title || '', body: issue.body || '',
-        base_branch: (pl.repository && pl.repository.default_branch) || 'main',
-        depth: meta.depth, origin: meta.origin,
-      });
-    } else if (event === 'issue_comment') {
-      if (pl.action !== 'created') return;
-      const issue = pl.issue;
-      if (!issue) return;
-      const body = String((pl.comment && pl.comment.body) || '');
-      if (/🤖 Ragent/.test(body)) return;                   // never answer our own reply
-      const m = body.match(/^\s*\/ragent\b[ \t]*([\s\S]*)$/i);
-      if (!m) return;
-      // Only repo insiders may drive the agent. On private repos this is
-      // inert (every commenter is a collaborator); on public repos it is the
-      // gate that keeps strangers' comments from reaching agent prompts.
-      const assoc = (pl.comment && pl.comment.author_association) || 'NONE';
-      if (!['OWNER', 'MEMBER', 'COLLABORATOR'].includes(assoc)) {
-        const who = (pl.comment && pl.comment.user && pl.comment.user.login) || 'unknown';
-        console.error(`[webhook] /ragent from @${who} (${assoc}) on ${repo}#${issue.number} ignored`);
+async function handleGithubEvent(event, pl) {
+  const repo = pl.repository && pl.repository.full_name;
+  if (!/^[\w.-]+\/[\w.-]+$/.test(repo || '')) return;
+  const defaultBranch = (pl.repository && pl.repository.default_branch) || 'main';
+
+  if (event === 'issues') {
+    const issue = pl.issue;
+    if (!issue || issue.pull_request) return;            // PRs arrive as issues — not ours
+    if (pl.action === 'closed' || pl.action === 'reopened') {
+      const c = conversations.findByKey(issueKey(repo, issue.number));
+      if (!c) return;
+      conversations.update(c.id, { status: pl.action === 'closed' ? 'closed' : 'idle' });
+      if (pl.action === 'reopened') scheduleConversation(c.id);
+      return;
+    }
+    if (pl.action !== 'opened' && pl.action !== 'labeled') return;
+    const hasLabel = pl.action === 'labeled'
+      ? (pl.label && pl.label.name === ISSUE_LABEL)
+      : (issue.labels || []).some((l) => l && l.name === ISSUE_LABEL);
+    if (!hasLabel) return;
+    const { conv, created } = issueConversation(repo, issue, defaultBranch);
+    if (!created) {
+      // An issue created with the label fires both `opened` and `labeled`:
+      // the second one finds a conversation holding nothing but the issue
+      // itself, still to be handled → nothing to add. Otherwise (the issue
+      // was discussed first, or its runs failed) the label is a new request.
+      if (conv.lastInboundSeq <= 1 && conv.status !== 'failed' && conv.status !== 'closed') {
+        console.error(`[webhook] ${repo}#${issue.number}: conversation exists, ignoring ${pl.action}`);
         return;
       }
-      const request = (m[1] || '').trim();
-      if (issue.pull_request) {
-        // /ragent on a PR → MANUAL fix request on the PR branch. The manual
-        // counterpart to Probe's automatic verdict→fix — needed when the
-        // automated loop can't help (e.g. the preview build FAILED, so Probe
-        // never gets a deployment_status=success to verify). Resolve the PR's
-        // head branch, then dispatch a fix carrying the user's instruction.
-        getPullBranch(repo, issue.number).then((branch) => {
-          if (!branch) { console.error(`[webhook] PR #${issue.number}: could not resolve head branch`); return; }
-          enqueueDispatch({
-            kind: 'fix', repo, pr_number: issue.number, branch,
-            head_sha: '', target_url: '', round: 0,
-            summary: request || 'User asked Ragent to fix this PR.',
-            findings: [{ severity: 'high', title: request || 'Fix the reported problem on this PR.', detail: '', repro_steps: [] }],
-          });
-        }).catch((e) => console.error('[webhook] PR fix error:', e.message));
-      } else {
-        // /ragent on an issue → conversation.
-        const meta = parseMeta(issue.body);
-        enqueueDispatch({
-          kind: 'converse', repo, issue_number: issue.number,
-          comment_id: (pl.comment && pl.comment.id) || 0,
-          title: issue.title || '', body: issue.body || '',
-          request,
-          depth: meta.depth, origin: meta.origin,
-        });
-      }
+      if (conv.status === 'closed') conversations.update(conv.id, { status: 'idle' });
+      conversations.appendMessage(conv.id, {
+        from: { type: 'human', login: (pl.sender && pl.sender.login) || 'unknown' }, channel: 'github', replyTo: issue.number,
+        text: `(added the \`${ISSUE_LABEL}\` label to this issue: please implement it)`,
+      });
     }
-  } catch (e) {
-    console.error('[webhook] handler error:', e.message);
+    react(repo, `/issues/${issue.number}/reactions`);
+    scheduleConversation(conv.id);
+  } else if (event === 'issue_comment') {
+    if (pl.action !== 'created') return;
+    const issue = pl.issue;
+    if (!issue) return;
+    const body = String((pl.comment && pl.comment.body) || '');
+    if (/🤖 Ragent/.test(body)) return;                   // never answer our own reply
+    const m = body.match(/^\s*\/ragent\b[ \t]*([\s\S]*)$/i);
+    if (!m) return;
+    // Only repo insiders may drive the agent. On private repos this is
+    // inert (every commenter is a collaborator); on public repos it is the
+    // gate that keeps strangers' comments from reaching agent prompts.
+    const assoc = (pl.comment && pl.comment.author_association) || 'NONE';
+    const who = (pl.comment && pl.comment.user && pl.comment.user.login) || 'unknown';
+    if (!['OWNER', 'MEMBER', 'COLLABORATOR'].includes(assoc)) {
+      console.error(`[webhook] /ragent from @${who} (${assoc}) on ${repo}#${issue.number} ignored`);
+      return;
+    }
+    const request = (m[1] || '').trim();
+    const commentId = (pl.comment && pl.comment.id) || 0;
+    let conv;
+    if (issue.pull_request) {
+      conv = await prConversation(repo, issue.number, issue.title);
+      if (!conv) { console.error(`[webhook] PR #${issue.number}: could not resolve the PR`); return; }
+    } else {
+      ({ conv } = issueConversation(repo, issue, defaultBranch));
+    }
+    if (conv.status === 'closed') conversations.update(conv.id, { status: 'idle' }); // an explicit /ragent reopens it
+    conversations.appendMessage(conv.id, {
+      from: { type: 'human', login: who }, channel: 'github', replyTo: issue.number,
+      ref: { commentId },
+      text: request || (issue.pull_request ? 'Please fix the problems reported on this PR.' : '(see the thread)'),
+    });
+    if (commentId) react(repo, `/issues/comments/${commentId}/reactions`);
+    scheduleConversation(conv.id);
   }
-});
+}
 
 // ── Per-repo agents: registry + persistent notes (memory) ──────────────────
 // /workspace/agents/agents.json maps "owner/repo" → { name, persona }. A
@@ -377,75 +412,137 @@ async function notifyOrigin(p, message) {
   else console.error(`[request] notify ${p.origin} failed → ${r.status || r.error}: ${(r.body || '').slice(0, 200)}`);
 }
 
-// ── Dispatch scheduler: in-process semaphore + queue + per-PR dedup ─────────
-// Single Node process, so concurrency is a counter, not an external queue.
-// Default serial (DISPATCH_CONCURRENCY=1): one small container + one shared
-// Claude subscription rate limit — running fixes in parallel would double both
-// container pressure and subscription-rate burn (and could throttle the web
-// terminal, which shares the same OAuth session).
-const DISPATCH_MAX = Number(process.env.DISPATCH_CONCURRENCY || 1);
-const DISPATCH_QUEUE_MAX = Number(process.env.DISPATCH_QUEUE_MAX || 20);
-let dispatchActive = 0;
-const dispatchQueue = [];
-const dispatchInflight = new Set(); // "repo#pr" — dedup key (queued or running)
-const activeRepos = new Set();      // per-repo serialization: one run per repo at
-                                    // a time (worktrees share the repo's cache
-                                    // clone; concurrent fetch/worktree ops on it
-                                    // would race), different repos in parallel.
+// ── Conversations: the colleague's unit of work ────────────────────────────
+// Every input — a labeled issue, a /ragent comment, Probe's findings — is a
+// message in a persistent conversation (conversations/store.js). A turn takes
+// the conversation's unprocessed messages, resumes the conversation's own
+// Claude session (--session-id on the first turn, --resume after), and lets
+// the agent decide: answer, ask, or change code. Commits land on the
+// conversation's branch; the server pushes it and opens the PR, which then
+// becomes another window onto the same conversation.
+const CONVERSATIONS_DIR = process.env.CONVERSATIONS_DIR || path.join(WORKSPACE_DIR, 'conversations');
+const conversations = new ConversationStore(CONVERSATIONS_DIR);
 
-function enqueueDispatch(p) {
-  const key = p.kind === 'implement' ? `${p.repo}#issue-${p.issue_number}`
-    : p.kind === 'converse' ? `${p.repo}#issue-${p.issue_number}#c${p.comment_id || Date.now()}`
-    : `${p.repo}#${p.pr_number}`;
-  if (dispatchInflight.has(key)) {
-    // Same PR already queued/running → keep newest payload (latest findings),
-    // don't schedule a duplicate run.
-    const q = dispatchQueue.find((j) => j.key === key);
-    if (q) q.payload = p;
-    console.error(`[dispatch] ${key} deduped (already in flight)`);
-    return { status: 'deduped', key };
-  }
-  if (dispatchQueue.length >= DISPATCH_QUEUE_MAX) {
-    console.error(`[dispatch] ${key} rejected (queue full: ${dispatchQueue.length})`);
-    return { status: 'rejected', reason: 'queue full', key };
-  }
-  dispatchInflight.add(key);
-  dispatchQueue.push({ key, payload: p });
-  console.error(`[dispatch] ${key} queued (active=${dispatchActive}/${DISPATCH_MAX}, depth=${dispatchQueue.length})`);
-  pumpDispatch();
-  return { status: 'queued', key, depth: dispatchQueue.length };
+function issueKey(repo, n) { return `issue:${repo}#${n}`; }
+function prKey(repo, n) { return `pr:${repo}#${n}`; }
+
+// The conversation behind an issue, created on first contact with the issue
+// itself as its opening message.
+function issueConversation(repo, issue, baseBranch) {
+  const key = issueKey(repo, issue.number);
+  const existing = conversations.findByKey(key);
+  if (existing) return { conv: existing, created: false };
+  const meta = parseMeta(issue.body);
+  const conv = conversations.create({
+    repo, title: issue.title || `Issue #${issue.number}`, keys: [key],
+    branch: `probe/issue-${issue.number}`, base: baseBranch || 'main',
+    issueNumber: issue.number, depth: meta.depth, origin: meta.origin,
+  });
+  conversations.appendMessage(conv.id, {
+    from: { type: 'human', login: (issue.user && issue.user.login) || 'unknown' },
+    channel: 'github', replyTo: issue.number,
+    text: `ISSUE #${issue.number}: ${issue.title || ''}\n\n${stripMeta(issue.body) || '(no description provided)'}`,
+  });
+  return { conv: conversations.get(conv.id), created: true };
 }
 
-function pumpDispatch() {
+// The conversation behind a PR: the one that opened it (its pr: key was
+// linked then), else a new conversation working on the PR's head branch.
+async function prConversation(repo, prNumber, title) {
+  const existing = conversations.findByKey(prKey(repo, prNumber));
+  if (existing) return existing;
+  const pr = await getPull(repo, prNumber);
+  if (!pr) return null;
+  if (pr.headRepo && pr.headRepo !== repo) {
+    console.error(`[conv] ${repo}#${prNumber}: head is in ${pr.headRepo} (a fork) — cannot push there`);
+    return null;
+  }
+  // A probe/issue-N branch is an issue's work (PRs opened before
+  // conversations existed have no pr: key yet): join that issue's
+  // conversation rather than starting a second one on the same branch.
+  const m = pr.branch.match(/^probe\/issue-(\d+)$/);
+  if (m) {
+    const r = await githubGet(`/repos/${repo}/issues/${m[1]}`);
+    let issue = null;
+    try { issue = r.ok ? JSON.parse(r.body) : null; } catch (_) {}
+    if (issue && issue.number) {
+      const { conv } = issueConversation(repo, issue, pr.base);
+      conversations.addKey(conv.id, prKey(repo, prNumber));
+      return conversations.update(conv.id, { prNumber });
+    }
+  }
+  return conversations.create({
+    repo, title: title || pr.title || `PR #${prNumber}`, keys: [prKey(repo, prNumber)],
+    branch: pr.branch, base: pr.base || 'main', prNumber, depth: 0, origin: null,
+  });
+}
+
+// ── Scheduler: in memory, rebuilt from the store on boot ───────────────────
+// Default serial (DISPATCH_CONCURRENCY=1): one small container + one shared
+// Claude subscription rate limit, which the web terminal also uses. Turns of
+// the same repo never overlap (they share the repo's cache clone); turns of
+// one conversation never overlap (one Claude session).
+const DISPATCH_MAX = Number(process.env.DISPATCH_CONCURRENCY || 1);
+let sessionFlagsUnsupported = false; // set once if the installed CLI rejects --session-id
+let dispatchActive = 0;
+const runQueue = [];
+const queuedIds = new Set();
+const runningIds = new Set();
+const activeRepos = new Set();
+
+function scheduleConversation(id) {
+  // A running conversation re-checks for new messages when its turn ends.
+  if (queuedIds.has(id) || runningIds.has(id)) return;
+  queuedIds.add(id);
+  runQueue.push(id);
+  console.error(`[conv] ${id} queued (active=${dispatchActive}/${DISPATCH_MAX}, queued=${runQueue.length})`);
+  pumpConversations();
+}
+
+function pumpConversations() {
   let i = 0;
-  while (dispatchActive < DISPATCH_MAX && i < dispatchQueue.length) {
-    if (activeRepos.has(dispatchQueue[i].payload.repo)) { i++; continue; }
-    const job = dispatchQueue.splice(i, 1)[0];
+  while (dispatchActive < DISPATCH_MAX && i < runQueue.length) {
+    const id = runQueue[i];
+    const conv = conversations.get(id);
+    if (!conv) { runQueue.splice(i, 1); queuedIds.delete(id); continue; }
+    if (activeRepos.has(conv.repo)) { i++; continue; }
+    runQueue.splice(i, 1);
+    queuedIds.delete(id);
+    runningIds.add(id);
+    activeRepos.add(conv.repo);
     dispatchActive++;
-    activeRepos.add(job.payload.repo);
-    const runner = job.payload.kind === 'implement' ? runImplement
-      : job.payload.kind === 'converse' ? runConverse
-      : runDispatch;
-    runner(job.payload)
-      .catch((e) => console.error(`[dispatch] ${job.key} failed:`, scrubToken(e.message)))
+    runTurn(id)
+      .catch((e) => console.error(`[conv] ${id} turn failed:`, scrubToken(e.message)))
       .finally(() => {
         dispatchActive--;
-        activeRepos.delete(job.payload.repo);
-        dispatchInflight.delete(job.key);
-        pumpDispatch();
+        runningIds.delete(id);
+        activeRepos.delete(conv.repo);
+        const after = conversations.get(id);
+        // Messages that arrived during the turn → another turn, whether the
+        // turn succeeded or failed. A failed turn with nothing new is not
+        // retried in a loop: it waits for a new message or a restart.
+        if (after && after.status !== 'closed' && after.lastInboundSeq > (after.turnSeq || 0)) scheduleConversation(id);
+        pumpConversations();
       });
   }
+}
+
+// Boot: every conversation with unprocessed messages — including a turn cut
+// off by the restart itself (every watchtower deploy is one) — runs again.
+function resumePendingConversations() {
+  const pending = conversations.pending();
+  if (pending.length) console.error(`[conv] resuming ${pending.length} pending conversation(s)`);
+  for (const c of pending) scheduleConversation(c.id);
 }
 
 // The agent process gets a MINIMAL env: shell basics + Claude auth only —
 // never the server's full env (GITHUB_WEBHOOK_SECRET, PROBE_DISPATCH_SECRET,
 // AUTH_PASSWORD stay server-side). The repo credential reaches the agent via
-// its worktree's authenticated remote instead: each agent owns the full git
-// workflow for ITS OWN repository, pushes included. Trust model: this
-// instance manages the operator's own private repos with trusted issue
-// authors — cross-repo discipline is structural (a job's worktree contains
-// only its own repo) plus a prompt contract, not a runtime gate. If a repo
-// ever goes public, switch to per-repo tokens in the registry instead.
+// its worktree's authenticated remote instead. Trust model: this instance
+// manages the operator's own private repos with trusted issue authors —
+// cross-repo discipline is structural (a job's worktree contains only its own
+// repo) plus a prompt contract, not a runtime gate. If a repo ever goes
+// public, switch to per-repo tokens in the registry instead.
 const AGENT_ENV_KEYS = ['HOME', 'TERM', 'LANG', 'LC_ALL', 'USER',
   'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL',
   // network plumbing the CLI needs in proxied/corporate deployments
@@ -458,8 +555,10 @@ function agentEnv() {
 }
 
 // Authenticated remote URL for a repo. scrubToken keeps the token out of
-// logged error messages.
+// logged error messages. RAGENT_GIT_BASE_URL swaps GitHub for another remote
+// root (tests point it at local bare repos).
 function authUrl(repo) {
+  if (process.env.RAGENT_GIT_BASE_URL) return `${process.env.RAGENT_GIT_BASE_URL.replace(/\/?$/, '/')}${repo}.git`;
   return `https://x-access-token:${ghToken()}@github.com/${repo}.git`;
 }
 function scrubToken(s) {
@@ -470,18 +569,20 @@ function scrubToken(s) {
 
 // Run `claude -p` ASYNCHRONOUSLY (spawn, not execSync) so it never blocks the
 // Node event loop. This process also serves the web terminal (WebSocket + pty);
-// a synchronous multi-minute dispatch would freeze it for the whole run. Writes
+// a synchronous multi-minute run would freeze it for the whole turn. Writes
 // the prompt to stdin, resolves stdout; rejects on non-zero exit (with .stdout
-// attached, matching the old execSync error shape) or a 20-minute timeout.
-function runClaudeP(prompt, cwd) {
-  const claudeBin = fs.existsSync('/workspace/.local/bin/claude') ? '/workspace/.local/bin/claude' : 'claude';
+// and .stderr attached) or a 20-minute timeout. extraArgs carries the session
+// flags (--session-id / --resume).
+function runClaudeP(prompt, cwd, extraArgs = []) {
+  const claudeBin = process.env.RAGENT_CLAUDE_BIN ||
+    (fs.existsSync('/workspace/.local/bin/claude') ? '/workspace/.local/bin/claude' : 'claude');
   return new Promise((resolve, reject) => {
     // detached: the child leads its own process group, so killTree() below can
     // signal the WHOLE subtree. `claude` spawns its own children (bash tool
     // calls, MCP servers, test runners); SIGKILLing only the direct child left
     // those orphaned forever, and with node as the container's PID 1 -- which
     // never reaps -- each one became a permanent zombie holding a pid slot.
-    const child = spawn(claudeBin, ['-p', '--dangerously-skip-permissions'], {
+    const child = spawn(claudeBin, ['-p', '--dangerously-skip-permissions', ...extraArgs], {
       cwd,
       env: agentEnv(),
       detached: true,
@@ -507,11 +608,9 @@ function runClaudeP(prompt, cwd) {
   });
 }
 
-// Per-repo cache clone, created once; subsequent dispatches only fetch
-// (incremental, reuses the object store) instead of re-downloading. Origin is
-// the authenticated URL (re-set every time so token changes take effect);
-// worktrees share this config, which is intentional: the agent owns pushes to
-// its own repo.
+// Per-repo cache clone, created once; later turns only fetch (incremental,
+// reuses the object store). Origin is the authenticated URL (re-set every
+// time so token changes take effect); worktrees share this config.
 function prepareCache(repo) {
   const slug = repo.replace('/', '-');
   const cacheDir = path.join(WORKSPACE_DIR, 'dispatch', '.cache', slug);
@@ -530,388 +629,493 @@ function fetchBranch(cacheDir, branch) {
   execSync(`git -C '${shellEscape(cacheDir)}' fetch --no-tags origin '+refs/heads/${shellEscape(branch)}:refs/remotes/origin/${shellEscape(branch)}'`, { stdio: 'ignore' });
 }
 
-async function runDispatch(p) {
-  const slug = p.repo.replace('/', '-');
-  const dir = path.join(WORKSPACE_DIR, 'dispatch', `${slug}-pr${p.pr_number}`);
-  console.error(`[dispatch] ${p.repo}#${p.pr_number} → ${dir} (branch ${p.branch}, active=${dispatchActive})`);
+// git without a shell: arguments are passed verbatim, no escaping needed.
+function git(dir, ...args) {
+  return execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+}
+function tryGit(dir, ...args) {
+  try { return git(dir, ...args); } catch (_) { return null; }
+}
 
-  const cacheDir = prepareCache(p.repo);
-  fetchBranch(cacheDir, p.branch);
+function formatMessage(m) {
+  const who = m.from && m.from.type === 'colleague' ? 'you' : ((m.from && (m.from.login || m.from.type)) || 'unknown');
+  return `[${who}${m.channel ? ` via ${m.channel}` : ''}]: ${m.text}`;
+}
 
-  // Per-PR worktree off the shared cache: isolated working tree, near-zero disk
-  // (shares the cache object store), safe for concurrent PRs of the same repo.
-  execSync(`git -C '${shellEscape(cacheDir)}' worktree prune`, { stdio: 'ignore' });
-  execSync(`git -C '${shellEscape(cacheDir)}' worktree remove --force '${shellEscape(dir)}' 2>/dev/null || true`, { stdio: 'ignore', shell: '/bin/bash' });
-  execSync(`rm -rf '${shellEscape(dir)}'`, { stdio: 'ignore' });
-  execSync(`git -C '${shellEscape(cacheDir)}' worktree add --force -B '${shellEscape(p.branch)}' '${shellEscape(dir)}' 'origin/${shellEscape(p.branch)}'`, { stdio: 'ignore' });
-  execSync(`git -C '${shellEscape(dir)}' config user.name '${shellEscape(DISPATCH_AUTHOR_NAME)}'`, { stdio: 'ignore' });
-  if (DISPATCH_AUTHOR_EMAIL) execSync(`git -C '${shellEscape(dir)}' config user.email '${shellEscape(DISPATCH_AUTHOR_EMAIL)}'`, { stdio: 'ignore' });
+// Where this turn's reply goes: the issue/PR the newest message came from.
+function replyTarget(conv, msgs) {
+  for (let i = msgs.length - 1; i >= 0; i--) if (msgs[i].replyTo) return msgs[i].replyTo;
+  return conv.issueNumber || conv.prNumber;
+}
 
-  const agent = getAgent(p.repo);
-  const findingsText = (p.findings || [])
-    .map((f, i) => `${i + 1}. [${f.severity}] ${f.title}\n   ${f.detail || ''}${f.repro_steps && f.repro_steps.length ? `\n   Repro: ${f.repro_steps.join(' → ')}` : ''}`)
-    .join('\n');
-  const prompt = agentPreamble(agent, p) + `You are fixing a pull request. Probe (an acceptance agent) tested PR #${p.pr_number} on its preview deployment and found these issues:
+async function buildTurnPrompt(conv, agent, { seqAtStart, interrupted, fresh, target, notes = [] }) {
+  // Inbound messages that arrived after the turn started belong to the next turn.
+  const all = conversations.messages(conv.id).filter((m) => m.seq <= seqAtStart || (m.from && m.from.type === 'colleague'));
+  const isNew = (m) => m.seq > conv.processedSeq && m.seq <= seqAtStart && !(m.from && m.from.type === 'colleague');
+  const newMsgs = all.filter(isNew);
+  // A fresh session (first turn, or the session was lost) gets the whole
+  // history; a resumed one already holds it.
+  const history = fresh ? all.filter((m) => !isNew(m)) : [];
+  // Comments on the thread that are not messages to the agent (people talking
+  // to each other) are context too: all of them on a fresh session, the new
+  // ones on a resumed session.
+  const known = new Set(all.map((m) => m.ref && m.ref.commentId).filter(Boolean));
+  const thread = (await getIssueThread(conv.repo, target)).filter((c) =>
+    !/🤖 Ragent/.test(c.body) && !known.has(c.id) && !/^\s*\/ragent\b/i.test(c.body) &&
+    (fresh || !conv.lastTurnAt || c.created_at > conv.lastTurnAt));
 
-${findingsText}
+  const peers = agent ? Object.keys(agentRegistry()).filter((r) => r !== conv.repo) : [];
+  const where = `a comment on ${conv.repo}#${target}`;
+  const parts = [];
+  parts.push(`You are working in an ongoing conversation about ${conv.repo}: "${conv.title}".${conv.prNumber ? ` Its pull request is #${conv.prNumber}.` : ''}`);
+  if (history.length) parts.push(`--- CONVERSATION SO FAR (oldest first) ---\n${history.map(formatMessage).join('\n\n')}`);
+  if (thread.length) parts.push(`--- ${fresh ? 'OTHER COMMENTS ON THE THREAD' : 'OTHER COMMENTS ON THE THREAD SINCE YOUR LAST TURN'} (context, not addressed to you) ---\n${thread.map((c) => `[@${c.author}]: ${c.body}`).join('\n\n')}`);
+  if (interrupted) parts.push('NOTE: your previous turn in this conversation was cut off (server restart) before it finished. Its commits and uncommitted edits were kept: check the working tree and continue where you left off.');
+  for (const n of notes) parts.push(`NOTE: ${n}`);
+  parts.push(`--- NEW MESSAGES (respond to these) ---\n${newMsgs.map(formatMessage).join('\n\n') || '(none — continue your previous work)'}`);
+  parts.push(`HOW THIS WORKS
+- Your working directory is a checkout of ${conv.repo} on branch \`${conv.branch}\` (base \`${conv.base}\`). This conversation continues across turns: you will be woken again when new messages arrive.
+- Decide what the new messages need:
+  • a question or a discussion → answer it. Read the actual code to ground the answer. Do not commit.
+  • a code change → make focused changes (nothing unrelated) and COMMIT them on the current branch. Do NOT push and do NOT open a pull request: the server pushes \`${conv.branch}\` and opens or updates the PR for you.
+  • an ambiguous request → ask the questions you need answered instead of guessing.
+- Your FINAL message is posted verbatim as ${where}. Write it straight to the reader: the answer, or what you changed and how you verified it. No preamble or meta-commentary ("here is my answer", "this is a question").
+- THIS repository is your only scope — never use your git credentials against any other repository.${peers.length ? ' If a change is needed in a peer repository, file a ragent-request (see above).' : ' If the task needs changes elsewhere, say so.'}
+- Only if someone explicitly asks you to open a separate issue, append at the very end:
+\`\`\`ragent:open-issue
+TITLE: <a concise issue title>
+BODY: <a self-contained spec a coding agent can implement directly>
+\`\`\``);
+  return agentPreamble(agent, conv) + parts.join('\n\n');
+}
 
-Summary: ${p.summary || ''}
+// Spin-off: a ragent:open-issue block opens a new labeled issue (which Ragent's
+// own webhook turns into a new conversation). It carries origin/depth
+// metadata like a cross-repo request, so chains of spin-offs still count
+// against the delegation cap.
+async function absorbSpinOff(conv, text) {
+  const blk = text.match(/```ragent:open-issue\s*([\s\S]*?)```/i);
+  if (!blk) return text;
+  const t = blk[1].match(/TITLE:\s*(.+)/i);
+  const b = blk[1].match(/BODY:\s*([\s\S]*)/i);
+  const src = `${conv.repo}#${conv.issueNumber || conv.prNumber}`;
+  const title = (t && t[1].trim()) || `Task from ${src}`;
+  const spinDepth = (Number(conv.depth) || 0) + 1;
+  const issueBody = stripMeta((b && b[1].trim()) || '') +
+    `\n\n— spun off from ${src} by 🤖 Ragent\n\n${metaComment(src, spinDepth)}`;
+  let reply = text.replace(blk[0], '').trim();
+  const num = spinDepth > MAX_REQUEST_DEPTH ? null : await openIssue(conv.repo, title, issueBody, [ISSUE_LABEL]);
+  reply += num
+    ? `\n\n📋 已开 #${num}（已打 \`${ISSUE_LABEL}\` label，将自动实现）。`
+    : spinDepth > MAX_REQUEST_DEPTH
+      ? `\n\n⚠️ 想开发开 issue，但委托链已达深度上限（${MAX_REQUEST_DEPTH}），未创建。`
+      : `\n\n⚠️ 想开发开 issue，但创建失败了（token 需 Issues:write，label \`${ISSUE_LABEL}\` 需存在）。`;
+  return reply;
+}
 
-Fix ONLY these reported issues in this repository. Do not make unrelated changes. THIS repository is your only scope — never use your git credentials against any other repository; if the fix requires changes elsewhere, say so instead. When done, commit with a clear message and push to the current branch (\`${p.branch}\`):
+// A turn that died with the process (restart, OOM) left its working tree
+// behind. Before it is torn down, keep what the agent had done: commits go
+// to convRef, uncommitted edits to wipRef, exactly as if the turn had ended.
+function salvageWorktree(dir, cacheDir, conv, convRef, wipRef) {
+  if (!fs.existsSync(path.join(dir, '.git'))) return false;
+  let saved = false;
+  const head = tryGit(dir, 'rev-parse', 'HEAD');
+  const ahead = head && Number(tryGit(dir, 'rev-list', '--count', `refs/remotes/origin/${conv.base}..HEAD`) || 0) > 0;
+  if (ahead) { git(cacheDir, 'update-ref', convRef, head); saved = true; }
+  if (tryGit(dir, 'status', '--porcelain')) {
+    tryGit(dir, 'add', '-A');
+    const sha = tryGit(dir, 'stash', 'create');
+    if (sha) { git(cacheDir, 'update-ref', wipRef, sha); saved = true; }
+  }
+  return saved;
+}
 
-  git add -A && git commit -m "Fix: <what you fixed>"
-  git push origin ${p.branch}
+function isAncestor(dir, a, b) {
+  return tryGit(dir, 'merge-base', '--is-ancestor', a, b) !== null;
+}
 
-The remote is already authenticated. If the push is rejected because the branch moved, run \`git pull --rebase origin ${p.branch}\` and push again.`;
+// One turn of a conversation.
+async function runTurn(id) {
+  let conv = conversations.get(id);
+  if (!conv || conv.status === 'closed') return;
+  const interrupted = conv.status === 'running';
+  const seqAtStart = conv.lastInboundSeq;
+  if (!interrupted && seqAtStart <= conv.processedSeq) return; // nothing new
+  const turnStartedAt = new Date().toISOString();
+  // Count the attempt up front: a turn that takes the whole process down
+  // (an OOM-killed node is PID 1) never reaches the catch below, and would
+  // otherwise run again on every boot, forever.
+  conv = conversations.update(id, { status: 'running', turnSeq: seqAtStart, failures: (conv.failures || 0) + 1 });
 
-  // Drive the Claude Code CLI in headless print mode (already installed in the
-  // container; the SDK npm package isn't in the production deps). Prompt via
-  // stdin; the CLI uses the container's existing Claude auth.
+  const agent = getAgent(conv.repo);
+  const dir = path.join(WORKSPACE_DIR, 'dispatch', `conv-${id}`); // fixed per conversation: the Claude session is filed under its cwd
+  const convRef = `refs/ragent/conv/${id}`;     // branch head across turns, incl. commits not yet pushed
+  const wipRef = `refs/ragent/wip/${id}`;       // uncommitted work left at the end of a turn
+  const msgsInTurn = conversations.messages(id, { afterSeq: conv.processedSeq }).filter((m) => m.seq <= seqAtStart);
+  const target = replyTarget(conv, msgsInTurn);
+  const notes = [];                             // facts the agent must know this turn
+  console.error(`[conv] ${conv.repo}#${target} turn ${conv.turns + 1} (${id}, ${conv.sessionStarted ? 'resume' : 'new session'}${interrupted ? ', after interruption' : ''})`);
+
+  let cacheDir;
   try {
-    const reqs = await absorbRequests(agent, p, absorbNotes(agent, await runClaudeP(prompt, dir)));
-    reqs.results.forEach((r) => console.error(`[dispatch] ${p.repo}#${p.pr_number} ${r}`));
-    console.error(`[dispatch] ${p.repo}#${p.pr_number} claude finished: ${reqs.text.slice(-300)}`);
+    cacheDir = prepareCache(conv.repo);
+    if (interrupted && salvageWorktree(dir, cacheDir, conv, convRef, wipRef)) {
+      console.error(`[conv] ${id}: kept the work of the interrupted turn`);
+    }
+
+    // A merged or closed PR ends that branch's story: new work goes on a
+    // fresh branch from base, never back into the finished PR.
+    if (conv.prNumber) {
+      const pr = await getPull(conv.repo, conv.prNumber);
+      if (pr && pr.state !== 'open') {
+        const root = conv.branchRoot || conv.branch;
+        const gen = (conv.branchGen || 1) + 1;
+        console.error(`[conv] ${id}: PR #${conv.prNumber} is ${pr.state}; next work goes on ${root}-${gen}`);
+        conv = conversations.update(id, { branchRoot: root, branchGen: gen, branch: `${root}-${gen}`, prNumber: null, pushedHead: null });
+        tryGit(cacheDir, 'update-ref', '-d', convRef);
+      }
+    }
+
+    fetchBranch(cacheDir, conv.base);
+    let remoteHead = null;
+    try { fetchBranch(cacheDir, conv.branch); remoteHead = git(cacheDir, 'rev-parse', `refs/remotes/origin/${conv.branch}`); } catch (_) {}
+    const localHead = tryGit(cacheDir, 'rev-parse', '--verify', '-q', convRef);
+    // Where the branch starts this turn:
+    //  - local and remote agree, or only one exists → that one;
+    //  - we hold commits the remote lacks (failed push, interrupted turn) → ours;
+    //  - the remote moved and ours were already pushed → the remote;
+    //  - both moved → ours, rebased onto the remote below;
+    //  - the remote branch is gone after we pushed it (deleted) → base.
+    let start = `refs/remotes/origin/${conv.base}`;
+    let rebaseOnto = null;
+    if (remoteHead && localHead && localHead !== remoteHead) {
+      if (isAncestor(cacheDir, remoteHead, localHead)) start = localHead;
+      else if (isAncestor(cacheDir, localHead, remoteHead) || localHead === conv.pushedHead) start = remoteHead;
+      else { start = localHead; rebaseOnto = remoteHead; }
+    } else if (remoteHead) {
+      start = remoteHead;
+    } else if (localHead && localHead !== conv.pushedHead) {
+      start = localHead;
+    } else if (localHead) {
+      conv = conversations.update(id, { prNumber: null, pushedHead: null });
+    }
+
+    tryGit(cacheDir, 'worktree', 'prune');
+    tryGit(cacheDir, 'worktree', 'remove', '--force', dir);
+    fs.rmSync(dir, { recursive: true, force: true });
+    git(cacheDir, 'worktree', 'add', '--force', '-B', conv.branch, dir, start);
+    git(dir, 'config', 'user.name', DISPATCH_AUTHOR_NAME);
+    if (DISPATCH_AUTHOR_EMAIL) git(dir, 'config', 'user.email', DISPATCH_AUTHOR_EMAIL);
+    if (rebaseOnto && tryGit(dir, 'rebase', '-q', rebaseOnto) === null) {
+      tryGit(dir, 'rebase', '--abort');
+      const keep = `refs/ragent/unpushed/${id}`;
+      git(cacheDir, 'update-ref', keep, localHead);
+      git(dir, 'reset', '-q', '--hard', rebaseOnto);
+      notes.push(`Your earlier commits on \`${conv.branch}\` (up to ${localHead.slice(0, 8)}) were never pushed, and they conflict with commits someone else pushed to the branch since. The branch now starts from the remote; your commits are saved at \`${keep}\`. Cherry-pick what is still needed.`);
+      console.error(`[conv] ${id}: unpushed commits conflict with the remote; kept at ${keep}`);
+    }
+    const startHead = git(dir, 'rev-parse', 'HEAD');
+    const wipSha = tryGit(cacheDir, 'rev-parse', '--verify', '-q', wipRef);
+    if (wipSha) {
+      tryGit(cacheDir, 'update-ref', '-d', wipRef);
+      if (tryGit(dir, 'stash', 'apply', wipSha) === null) {
+        // Leave the agent a clean tree, not conflict markers — and keep the
+        // original work where the end-of-turn snapshot cannot overwrite it.
+        tryGit(dir, 'reset', '-q', '--hard');
+        tryGit(dir, 'clean', '-fdq');
+        const keep = `refs/ragent/wip-conflict/${id}`;
+        git(cacheDir, 'update-ref', keep, wipSha);
+        notes.push(`Uncommitted work from your previous turn no longer applies cleanly on top of the branch. It is saved as a stash at \`${keep}\` (see it with \`git stash show -p ${keep}\`).`);
+      }
+    }
+
+    // Old CLIs have no --session-id: then every turn runs without a session
+    // and gets the whole history, as before conversations existed.
+    const fresh = !conv.sessionStarted || sessionFlagsUnsupported;
+    const sessionArgs = (isFresh) => (sessionFlagsUnsupported ? []
+      : isFresh ? ['--session-id', conv.sessionId] : ['--resume', conv.sessionId]);
+    let out;
+    try {
+      const prompt = await buildTurnPrompt(conv, agent, { seqAtStart, interrupted, fresh, target, notes });
+      if (!sessionFlagsUnsupported) conv = conversations.update(id, { sessionStarted: true });
+      out = await runClaudeP(prompt, dir, sessionArgs(fresh));
+    } catch (e) {
+      const said = `${e.stdout || ''}\n${e.stderr || ''}`;
+      if (!sessionFlagsUnsupported && /unknown option/i.test(said) && /--(session-id|resume)\b/.test(said)) {
+        sessionFlagsUnsupported = true;
+        console.error('[conv] this Claude Code CLI does not support --session-id: conversations run without sessions (whole history every turn) until the CLI is updated (`claude update`)');
+        conv = conversations.update(id, { sessionStarted: false });
+      } else if (!fresh && /no conversation found|session.{0,40}not found/i.test(said)) {
+        // The session is gone (e.g. ~/.claude was wiped): start a new one and
+        // hand it the whole history instead of failing the conversation.
+        console.error(`[conv] ${id}: session ${conv.sessionId} not found, starting a new one`);
+        conv = conversations.update(id, { sessionId: crypto.randomUUID() });
+      } else {
+        throw e;
+      }
+      const prompt = await buildTurnPrompt(conv, agent, { seqAtStart, interrupted, fresh: true, target, notes });
+      out = await runClaudeP(prompt, dir, sessionArgs(true));
+    }
+
+    const reqs = await absorbRequests(agent,
+      { repo: conv.repo, issue_number: conv.issueNumber, pr_number: conv.prNumber, depth: conv.depth },
+      absorbNotes(agent, out));
+    let reply = await absorbSpinOff(conv, reqs.text);
+
+    // Uncommitted work survives to the next turn as a stash in a private ref.
+    if (git(dir, 'status', '--porcelain')) {
+      git(dir, 'add', '-A');
+      const sha = tryGit(dir, 'stash', 'create');
+      if (sha) git(cacheDir, 'update-ref', wipRef, sha);
+    }
+
+    const footer = [];
+    let head = git(dir, 'rev-parse', 'HEAD');
+    const ahead = Number(git(dir, 'rev-list', '--count', `refs/remotes/origin/${conv.base}..HEAD`)) > 0;
+    let pushedHead = conv.pushedHead || null;
+    let pushedNow = false;
+    if (ahead && head !== remoteHead) {
+      try {
+        git(dir, 'push', 'origin', `HEAD:refs/heads/${conv.branch}`);
+        pushedNow = true;
+      } catch (e) {
+        // Usually the branch moved on the remote meanwhile: rebase and retry once.
+        try {
+          fetchBranch(cacheDir, conv.branch);
+          git(dir, 'rebase', '-q', `refs/remotes/origin/${conv.branch}`);
+          git(dir, 'push', 'origin', `HEAD:refs/heads/${conv.branch}`);
+          pushedNow = true;
+        } catch (e2) {
+          tryGit(dir, 'rebase', '--abort');
+          footer.push(`⚠️ Pushing \`${conv.branch}\` failed (${scrubToken(String(e2.stderr || e2.message).trim().split('\n').pop())}). The commits are kept on the server; the next turn rebases them onto the remote branch and pushes again.`);
+        }
+      }
+      head = git(dir, 'rev-parse', 'HEAD');
+      if (pushedNow) pushedHead = head;
+    }
+    // Remember the branch head only while the branch carries its own commits;
+    // otherwise the next turn starts from a freshly fetched base.
+    if (ahead) git(cacheDir, 'update-ref', convRef, head);
+    else tryGit(cacheDir, 'update-ref', '-d', convRef);
+    conv = conversations.update(id, { pushedHead });
+    let prOpened = null;
+    if (ahead && pushedHead === head && (pushedNow || !conv.prNumber)) {
+      const pr = await ensurePullRequest(conv, agent);
+      if (pr && pr.opened) prOpened = pr.number;
+    }
+    if (head !== startHead) console.error(`[conv] ${id}: ${tryGit(dir, 'rev-list', '--count', `${startHead}..HEAD`)} new commit(s) on ${conv.branch}`);
+
+    reply = reply.trim() || '(no response)';
+    if (prOpened) reply += `\n\n🔗 Opened PR #${prOpened}`;
+    if (footer.length) reply += '\n\n' + footer.join('\n');
+    if (reqs.results.length) reply += '\n\n' + reqs.results.join('\n');
+    await postComment(conv.repo, target, reply, agent);
+    conversations.appendMessage(id, { from: { type: 'colleague', login: agent ? agent.name : 'ragent' }, channel: 'github', replyTo: target, text: reply });
+
+    const firstTurn = conv.turns === 0;
+    const closedMeanwhile = (conversations.get(id) || {}).status === 'closed';
+    conv = conversations.update(id, {
+      status: closedMeanwhile ? 'closed' : 'idle', processedSeq: seqAtStart, turns: conv.turns + 1,
+      lastTurnAt: turnStartedAt, lastError: null, failures: 0,
+    });
+    // Close the delegation loop for conversations another agent started.
+    if (conv.origin && (firstTurn || prOpened)) {
+      await notifyOrigin({ origin: conv.origin, repo: conv.repo, issue_number: conv.issueNumber || target },
+        (prOpened
+          ? `Handled ${conv.repo}#${conv.issueNumber || target}: opened PR https://github.com/${conv.repo}/pull/${prOpened}`
+          : `Replied on ${conv.repo}#${conv.issueNumber || target}.`) +
+        (reqs.results.length ? '\n' + reqs.results.join('\n') : ''));
+    }
   } catch (e) {
-    console.error(`[dispatch] ${p.repo}#${p.pr_number} claude error: ${scrubToken(e.message)}${e.stdout ? ' | out: ' + String(e.stdout).slice(-300) : ''}`);
-    reportRunFailure(p, e).catch(() => {});
+    const latest = conversations.get(id) || conv;
+    // `failures` was already counted when the turn started.
+    conversations.update(id, { status: latest.status === 'closed' ? 'closed' : 'failed', lastError: scrubToken(e.message).slice(0, 500) });
+    console.error(`[conv] ${id} error: ${scrubToken(e.message)}${e.stderr ? ' | stderr: ' + scrubToken(String(e.stderr).slice(-500)) : ''}${e.stdout ? ' | out: ' + scrubToken(String(e.stdout).slice(-300)) : ''}`);
+    if (conv.origin) notifyOrigin({ origin: conv.origin, repo: conv.repo, issue_number: conv.issueNumber || target },
+      `⚠️ Failed to handle ${conv.repo}#${conv.issueNumber || target}: ${scrubToken(e.message)}`).catch(() => {});
+    reportRunFailure({ repo: conv.repo, number: target, since: conv.lastTurnAt }, e).catch(() => {});
     throw e;
   } finally {
-    // Release the worktree (and its disk) on every path; the cache object store
-    // is kept for the next dispatch of this repo.
-    try {
-      execSync(`git -C '${shellEscape(cacheDir)}' worktree remove --force '${shellEscape(dir)}'`, { stdio: 'ignore' });
-    } catch (_) {
-      execSync(`rm -rf '${shellEscape(dir)}'`, { stdio: 'ignore' });
-    }
+    if (cacheDir) tryGit(cacheDir, 'worktree', 'remove', '--force', dir);
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 }
 
-// Origination path: implement an issue on a NEW branch and open a PR. The
-// existing deployment→acceptance loop then takes over on that PR.
-async function runImplement(p) {
-  const slug = p.repo.replace('/', '-');
-  const base = p.base_branch || 'main';
-  const branch = `probe/issue-${p.issue_number}`;
-  const dir = path.join(WORKSPACE_DIR, 'dispatch', `${slug}-issue${p.issue_number}`);
-  console.error(`[implement] ${p.repo} issue#${p.issue_number} → ${dir} (new branch ${branch} off ${base})`);
-
-  const cacheDir = prepareCache(p.repo);
-  fetchBranch(cacheDir, base);
-
-  execSync(`git -C '${shellEscape(cacheDir)}' worktree prune`, { stdio: 'ignore' });
-  execSync(`git -C '${shellEscape(cacheDir)}' worktree remove --force '${shellEscape(dir)}' 2>/dev/null || true`, { stdio: 'ignore', shell: '/bin/bash' });
-  execSync(`rm -rf '${shellEscape(dir)}'`, { stdio: 'ignore' });
-  execSync(`git -C '${shellEscape(cacheDir)}' worktree add --force -B '${shellEscape(branch)}' '${shellEscape(dir)}' 'origin/${shellEscape(base)}'`, { stdio: 'ignore' });
-  execSync(`git -C '${shellEscape(dir)}' config user.name '${shellEscape(DISPATCH_AUTHOR_NAME)}'`, { stdio: 'ignore' });
-  if (DISPATCH_AUTHOR_EMAIL) execSync(`git -C '${shellEscape(dir)}' config user.email '${shellEscape(DISPATCH_AUTHOR_EMAIL)}'`, { stdio: 'ignore' });
-
-  const agent = getAgent(p.repo);
-  const prompt = agentPreamble(agent, p) + `You are responding to a GitHub issue in this repository. Decide which case applies:
-
-ISSUE #${p.issue_number}: ${p.title}
-
-${p.body || '(no description provided)'}
-
-CASE A — the issue asks for a CODE CHANGE you can make:
-  Implement it (focused edits only, no unrelated changes), then commit (do NOT push, do NOT open a PR — that is handled for you):
-    git add -A && git commit -m "Implement: <what you did> (#${p.issue_number})"
-  A PR will be opened automatically.
-
-CASE B — the issue is a QUESTION, a status/progress request, a discussion, or otherwise needs NO code change (or you cannot make a meaningful change):
-  Do NOT commit anything. Instead, write your COMPLETE answer as your final message — it will be posted VERBATIM as a comment on the issue. Read the actual code/docs to ground your answer and reference specifics. Be concise and useful.
-  Your final message must contain ONLY the answer itself, written directly to the issue reader. NO preamble or meta-commentary — do not say things like "this is a question", "CASE B", "here is my answer", or describe what you are about to do. Start straight with the substantive response.
-
-Pick exactly one. Committing ⇒ a PR is opened. No commit ⇒ your final message is posted as an issue comment.
-
-THIS repository is your only scope — never use your git credentials against any other repository. If the task requires changes elsewhere, say so (or file a ragent-request if you have peers) instead of doing it yourself.`;
-
-  try {
-    const reqs = await absorbRequests(agent, p, absorbNotes(agent, await runClaudeP(prompt, dir)));
-    const out = reqs.text;
-    reqs.results.forEach((r) => console.error(`[implement] issue#${p.issue_number} ${r}`));
-    console.error(`[implement] issue#${p.issue_number} claude finished: ${String(out).slice(-300)}`);
-
-    const ahead = execSync(`git -C '${shellEscape(dir)}' rev-list --count 'origin/${shellEscape(base)}..HEAD'`, { encoding: 'utf8' }).trim();
-    if (ahead === '0' || ahead === '') {
-      // No code change (Case B: question / status / can't act) → reply on the
-      // issue with the agent's final message instead of opening an empty PR.
-      console.error(`[implement] issue#${p.issue_number}: no commits → replying as issue comment`);
-      let reply = String(out || '').trim() || '(the agent produced no actionable change and no response)';
-      if (reqs.results.length) reply += '\n\n' + reqs.results.join('\n');
-      await postIssueComment(p, reply, `replied to #${p.issue_number}; no code change needed`, agent);
-      await notifyOrigin(p, `Replied on ${p.repo}#${p.issue_number} — no code change was needed.`);
-      return;
-    }
-    // probe/issue-N is owned by this flow — a re-run legitimately rewrites it.
-    execSync(`git -C '${shellEscape(dir)}' push --force origin 'HEAD:refs/heads/${shellEscape(branch)}'`, { stdio: 'ignore' });
-    const prNum = await openPullRequest(p, branch, base, agent);
-    // Surface any cross-repo requests filed during the run on the issue, so
-    // the humans watching it can see a dependent task now exists elsewhere.
-    if (reqs.results.length) {
-      await postIssueComment(p, reqs.results.join('\n'), `while implementing #${p.issue_number}`, agent);
-    }
-    await notifyOrigin(p, (prNum
-      ? `Handled ${p.repo}#${p.issue_number}: opened PR https://github.com/${p.repo}/pull/${prNum}`
-      : `Handled ${p.repo}#${p.issue_number}: pushed branch \`${branch}\` (PR may already exist)`)
-      + (reqs.results.length ? '\n' + reqs.results.join('\n') : ''));
-  } catch (e) {
-    console.error(`[implement] issue#${p.issue_number} error: ${scrubToken(e.message)}${e.stdout ? ' | out: ' + String(e.stdout).slice(-300) : ''}`);
-    // Don't leave the requesting agent waiting on a silent failure.
-    notifyOrigin(p, `⚠️ Failed to handle ${p.repo}#${p.issue_number}: ${scrubToken(e.message)}`).catch(() => {});
-    reportRunFailure(p, e).catch(() => {});
-    throw e;
-  } finally {
-    try {
-      execSync(`git -C '${shellEscape(cacheDir)}' worktree remove --force '${shellEscape(dir)}'`, { stdio: 'ignore' });
-    } catch (_) {
-      execSync(`rm -rf '${shellEscape(dir)}'`, { stdio: 'ignore' });
-    }
-  }
-}
-
-// POST to the GitHub API with a small retry on transient network errors
-// (EPIPE / ECONNRESET / socket hang up) so a flake doesn't silently drop the
-// call (e.g. an issue reply or an opened PR). Returns { ok, status, body }.
-function githubPost(apiPath, payload, attempt = 1) {
-  const https = require('https');
+// GitHub REST call with a small retry on transient network errors (EPIPE /
+// ECONNRESET / socket hang up). GITHUB_API_URL swaps the endpoint (tests).
+// Never rejects; returns { ok, status, body }.
+function githubRequest(method, apiPath, payload, attempt = 1) {
+  const base = new URL(process.env.GITHUB_API_URL || 'https://api.github.com');
+  const mod = base.protocol === 'http:' ? require('http') : require('https');
   const MAX = 3;
   return new Promise((resolve) => {
-    const req = https.request({
-      hostname: 'api.github.com', path: apiPath, method: 'POST',
-      headers: {
-        Authorization: `Bearer ${ghToken()}`,
-        Accept: 'application/vnd.github+json',
-        'X-GitHub-Api-Version': '2022-11-28',
-        'User-Agent': 'ragent-dispatch',
-        'Content-Type': 'application/json',
-        'Content-Length': Buffer.byteLength(payload),
-      },
+    const headers = {
+      Authorization: `Bearer ${ghToken()}`,
+      Accept: 'application/vnd.github+json',
+      'X-GitHub-Api-Version': '2022-11-28',
+      'User-Agent': 'ragent-dispatch',
+    };
+    if (payload != null) {
+      headers['Content-Type'] = 'application/json';
+      headers['Content-Length'] = Buffer.byteLength(payload);
+    }
+    const req = mod.request({
+      hostname: base.hostname, port: base.port || undefined,
+      path: base.pathname.replace(/\/$/, '') + apiPath, method, headers,
     }, (res) => {
       let b = ''; res.on('data', (c) => (b += c)); res.on('end', () =>
         resolve({ ok: res.statusCode >= 200 && res.statusCode < 300, status: res.statusCode, body: b }));
     });
     req.on('error', (e) => {
       if (attempt < MAX) {
-        console.error(`[dispatch] github POST ${apiPath} ${e.code || e.message} — retry ${attempt + 1}/${MAX}`);
-        setTimeout(() => resolve(githubPost(apiPath, payload, attempt + 1)), attempt * 800);
+        console.error(`[github] ${method} ${apiPath} ${e.code || e.message} — retry ${attempt + 1}/${MAX}`);
+        setTimeout(() => resolve(githubRequest(method, apiPath, payload, attempt + 1)), attempt * 800);
       } else {
         resolve({ ok: false, status: 0, body: '', error: e.message });
       }
     });
-    req.write(payload); req.end();
+    if (payload != null) req.write(payload);
+    req.end();
   });
 }
+function githubPost(apiPath, payload) { return githubRequest('POST', apiPath, payload); }
+function githubGet(apiPath) { return githubRequest('GET', apiPath, null); }
 
-// Post a comment on the issue (Case B reply, or a converse reply). The
-// signature keeps the literal "🤖 Ragent" marker — the webhook's self-reply
-// filter matches on it — and adds the agent's name for registered repos so
-// humans can tell which agent is speaking.
-async function postIssueComment(p, body, footer, agent) {
-  const capped = body.length > 60000 ? body.slice(0, 60000) + '\n\n…(truncated)' : body;
-  const note = footer || `replied to #${p.issue_number}`;
-  const who = agent ? `Ragent[${agent.name}]` : 'Ragent';
-  const payload = JSON.stringify({ body: `${capped}\n\n— 🤖 ${who} (${note})` });
-  const r = await githubPost(`/repos/${p.repo}/issues/${p.issue_number}/comments`, payload);
-  if (r.ok) console.error(`[dispatch] issue#${p.issue_number} → posted reply comment`);
-  else console.error(`[dispatch] issue#${p.issue_number} comment failed → ${r.status || r.error}: ${(r.body || '').slice(0, 200)}`);
+// 👀 on the issue/comment: "received" — the first thing a colleague does.
+function react(repo, apiPath) {
+  githubPost(`/repos/${repo}${apiPath}`, JSON.stringify({ content: 'eyes' }))
+    .then((r) => { if (!r.ok) console.error(`[github] reaction ${apiPath} → ${r.status || r.error}`); });
 }
 
-// Report a runner failure (claude error, timeout, git/API throw) on the
-// driving surface — the issue for implement/converse jobs, the PR for fix
-// jobs (the issue-comments API works for PRs too). A human-opened issue would
-// otherwise sit silently "in progress" forever with the failure only in
-// server stderr. Skips posting if a `<!-- ragent-run-failed -->` comment is
-// already there, so a repeatedly-failing issue doesn't collect one comment
-// per retry. Never throws — a broken notification must not mask the
-// original error.
-async function reportRunFailure(p, e) {
+// Post a reply on an issue or PR. The signature keeps the literal
+// "🤖 Ragent" marker — the webhook's self-reply filter matches on it — and
+// adds the agent's name for registered repos so humans can tell who speaks.
+async function postComment(repo, number, body, agent) {
+  const capped = body.length > 60000 ? body.slice(0, 60000) + '\n\n…(truncated)' : body;
+  const who = agent ? `Ragent[${agent.name}]` : 'Ragent';
+  const r = await githubPost(`/repos/${repo}/issues/${number}/comments`, JSON.stringify({ body: `${capped}\n\n— 🤖 ${who}` }));
+  if (r.ok) console.error(`[conv] ${repo}#${number} → posted reply`);
+  else console.error(`[conv] ${repo}#${number} reply failed → ${r.status || r.error}: ${(r.body || '').slice(0, 200)}`);
+}
+
+// Report a failed turn (claude error, timeout, git/API throw) on the issue or
+// PR it was answering — otherwise the person who asked waits forever with the
+// failure only in server stderr. Skips posting if a
+// `<!-- ragent-run-failed -->` comment is already there, so a repeatedly
+// failing conversation doesn't collect one comment per retry. Never throws.
+async function reportRunFailure({ repo, number, since }, e) {
   try {
-    const number = p.issue_number || p.pr_number;
-    if (!number || !p.repo) return;
-    const existing = await githubGet(`/repos/${p.repo}/issues/${number}/comments?per_page=100`);
-    let comments = [];
-    if (existing.ok) { try { comments = JSON.parse(existing.body); } catch (_) { comments = []; } }
-    if (Array.isArray(comments) && comments.some((c) => /<!--\s*ragent-run-failed\s*-->/.test(c.body || ''))) {
-      console.error(`[dispatch] ${p.repo}#${number}: failure already reported, skipping duplicate comment`);
+    if (!number || !repo) return;
+    // Conversations live long: only a failure already reported since the last
+    // successful turn counts as a duplicate.
+    const comments = await getIssueThread(repo, number);
+    if (comments.some((c) => /<!--\s*ragent-run-failed\s*-->/.test(c.body) && (!since || c.created_at > since))) {
+      console.error(`[conv] ${repo}#${number}: failure already reported, skipping duplicate comment`);
       return;
     }
-    const agent = getAgent(p.repo);
+    const agent = getAgent(repo);
     const who = agent ? `Ragent[${agent.name}]` : 'Ragent';
     const reason = scrubToken((e && e.message) || String(e)).slice(0, 500);
-    const retryNote = p.kind === 'implement'
-      ? ' It will be retried automatically after the next server restart (the reconciliation sweep re-queues it).'
-      : '';
-    const body = `⚠️ Agent run failed: ${reason}${retryNote}\n\n<!-- ragent-run-failed -->\n\n— 🤖 ${who}`;
-    const r = await githubPost(`/repos/${p.repo}/issues/${number}/comments`, JSON.stringify({ body }));
-    if (r.ok) console.error(`[dispatch] ${p.repo}#${number}: posted run-failure comment`);
-    else console.error(`[dispatch] ${p.repo}#${number}: run-failure comment failed → ${r.status || r.error}`);
+    const body = `⚠️ Agent run failed: ${reason}. It is retried after the next server restart, or as soon as a new \`/ragent\` message arrives.\n\n<!-- ragent-run-failed -->\n\n— 🤖 ${who}`;
+    const r = await githubPost(`/repos/${repo}/issues/${number}/comments`, JSON.stringify({ body }));
+    if (r.ok) console.error(`[conv] ${repo}#${number}: posted run-failure comment`);
+    else console.error(`[conv] ${repo}#${number}: run-failure comment failed → ${r.status || r.error}`);
   } catch (err) {
-    console.error(`[dispatch] reportRunFailure itself failed: ${scrubToken(err.message)}`);
+    console.error(`[conv] reportRunFailure itself failed: ${scrubToken(err.message)}`);
   }
 }
 
-// Open a PR via the GitHub API. Idempotent: a 422 (PR already exists for this
-// head) on a re-run is fine.
-async function openPullRequest(p, head, base, agent) {
+// Make sure the conversation's branch has an open PR; link it to the
+// conversation so comments on it come back here. Returns { number, opened }.
+async function ensurePullRequest(conv, agent) {
+  if (conv.prNumber) {
+    const pr = await getPull(conv.repo, conv.prNumber);
+    if (pr && pr.state === 'open') return { number: conv.prNumber, opened: false };
+  }
   const who = agent ? `Ragent[${agent.name}]` : 'Ragent';
   const payload = JSON.stringify({
-    title: p.title || `Implement issue #${p.issue_number}`,
-    head, base,
-    body: `Implements #${p.issue_number}.\n\nCloses #${p.issue_number}\n\n— generated by ${who} from the issue; Probe will verify the preview.`,
+    title: conv.title || `Changes from ${conv.repo}#${conv.issueNumber}`,
+    head: conv.branch, base: conv.base,
+    body: conv.issueNumber
+      ? `Implements #${conv.issueNumber}.\n\nCloses #${conv.issueNumber}\n\n— generated by ${who} from the issue; Probe will verify the preview.`
+      : `— generated by ${who}.`,
   });
-  const r = await githubPost(`/repos/${p.repo}/pulls`, payload);
+  const r = await githubPost(`/repos/${conv.repo}/pulls`, payload);
+  let number = null;
+  let opened = false;
   if (r.ok) {
-    let num; try { num = JSON.parse(r.body).number; } catch (_) {}
-    console.error(`[implement] issue#${p.issue_number} → opened PR #${num} (${head} → ${base})`);
-    return num || null;
+    try { number = JSON.parse(r.body).number; } catch (_) {}
+    opened = !!number;
+  } else {
+    // 422: a PR for this head already exists — find it and link it.
+    const owner = conv.repo.split('/')[0];
+    const q = await githubGet(`/repos/${conv.repo}/pulls?state=open&head=${encodeURIComponent(`${owner}:${conv.branch}`)}`);
+    try { const arr = JSON.parse(q.body); if (Array.isArray(arr) && arr[0]) number = arr[0].number; } catch (_) {}
+    if (!number) console.error(`[conv] ${conv.repo}: open PR for ${conv.branch} → ${r.status || r.error}: ${(r.body || '').slice(0, 200)}`);
   }
-  console.error(`[implement] issue#${p.issue_number} open PR → ${r.status || r.error}: ${(r.body || '').slice(0, 200)}`);
-  return null;
+  if (!number) return null;
+  conversations.update(conv.id, { prNumber: number });
+  conversations.addKey(conv.id, prKey(conv.repo, number));
+  if (opened) console.error(`[conv] ${conv.repo}: opened PR #${number} (${conv.branch} → ${conv.base})`);
+  return { number, opened };
 }
 
-// Conversation path: read the repo + the whole issue thread, answer the latest
-// "/ragent" request as an issue comment. No commit, no PR — read-only worktree.
-async function runConverse(p) {
-  const slug = p.repo.replace('/', '-');
-  const dir = path.join(WORKSPACE_DIR, 'dispatch', `${slug}-converse-${p.issue_number}`);
-  console.error(`[converse] ${p.repo} issue#${p.issue_number} → reading repo + thread`);
-
-  const cacheDir = prepareCache(p.repo);
-  execSync(`git -C '${shellEscape(cacheDir)}' fetch --no-tags origin HEAD`, { stdio: 'ignore' });
-  execSync(`git -C '${shellEscape(cacheDir)}' worktree prune`, { stdio: 'ignore' });
-  execSync(`git -C '${shellEscape(cacheDir)}' worktree remove --force '${shellEscape(dir)}' 2>/dev/null || true`, { stdio: 'ignore', shell: '/bin/bash' });
-  execSync(`rm -rf '${shellEscape(dir)}'`, { stdio: 'ignore' });
-  execSync(`git -C '${shellEscape(cacheDir)}' worktree add --force --detach '${shellEscape(dir)}' FETCH_HEAD`, { stdio: 'ignore' });
-
-  try {
-    const agent = getAgent(p.repo);
-    const thread = await getIssueThread(p);
-    const threadText = thread.map((c) => `[@${c.author}]: ${c.body}`).join('\n\n---\n\n');
-    const prompt = agentPreamble(agent, p) + `You are taking part in an ongoing discussion on a GitHub issue in this repository. Read the repo (code/docs) to ground your answer.
-
-ISSUE #${p.issue_number}: ${p.title}
-
-${p.body || '(no description)'}
-
---- CONVERSATION SO FAR (oldest first) ---
-${threadText || '(no prior comments)'}
-
---- LATEST REQUEST (respond to this) ---
-${p.request || '(see the latest comment above)'}
-
-Write your reply to the latest request. Read code/docs as needed to be specific and correct. Be concise.
-
-If — and ONLY if — the user asks you to open a new development issue (e.g. "open an issue to build X", "把这个开成开发 issue"), append at the VERY END of your reply this exact fenced block (nothing after it):
-
-\`\`\`ragent:open-issue
-TITLE: <a concise issue title>
-BODY: <a clear, self-contained spec a coding agent can implement directly — what to build, acceptance criteria, relevant files/paths>
-\`\`\`
-
-Otherwise output ONLY the reply itself — no preamble, no meta-commentary, no block.`;
-
-    const reqs = await absorbRequests(agent, p, absorbNotes(agent, await runClaudeP(prompt, dir)));
-    let reply = reqs.text.trim() || '(no response generated)';
-
-    // Spin-off: if the agent emitted a ragent:open-issue block, open a new
-    // development issue (auto-labeled so Ragent's own webhook then implements it),
-    // strip the block from the reply, and link the new issue. The spin-off
-    // carries origin/depth metadata like a cross-repo request: chains that pass
-    // through same-repo spin-offs still count against the delegation cap.
-    const blk = reply.match(/```ragent:open-issue\s*([\s\S]*?)```/i);
-    if (blk) {
-      const t = blk[1].match(/TITLE:\s*(.+)/i);
-      const b = blk[1].match(/BODY:\s*([\s\S]*)/i);
-      const title = (t && t[1].trim()) || `Task from #${p.issue_number}`;
-      const spinDepth = (Number(p.depth) || 0) + 1;
-      const issueBody = stripMeta((b && b[1].trim()) || '') +
-        `\n\n— spun off from #${p.issue_number} by 🤖 Ragent\n\n${metaComment(`${p.repo}#${p.issue_number}`, spinDepth)}`;
-      reply = reply.replace(blk[0], '').trim();
-      const num = spinDepth > MAX_REQUEST_DEPTH ? null
-        : await openIssue(p.repo, title, issueBody, [ISSUE_LABEL]);
-      reply += num
-        ? `\n\n📋 已开 #${num}（已打 \`${ISSUE_LABEL}\` label，将自动实现）。`
-        : spinDepth > MAX_REQUEST_DEPTH
-          ? `\n\n⚠️ 想开发开 issue，但委托链已达深度上限（${MAX_REQUEST_DEPTH}），未创建。`
-          : `\n\n⚠️ 想开发开 issue，但创建失败了（token 需 Issues:write，label \`${ISSUE_LABEL}\` 需存在）。`;
-    }
-    if (reqs.results.length) reply += '\n\n' + reqs.results.join('\n');
-    await postIssueComment(p, reply, `replied to #${p.issue_number}`, agent);
-    console.error(`[converse] issue#${p.issue_number} replied${blk ? ' (+ spun off issue)' : ''}`);
-  } catch (e) {
-    console.error(`[converse] issue#${p.issue_number} error: ${scrubToken(e.message)}${e.stdout ? ' | out: ' + String(e.stdout).slice(-200) : ''}`);
-    reportRunFailure(p, e).catch(() => {});
-    throw e;
-  } finally {
-    try {
-      execSync(`git -C '${shellEscape(cacheDir)}' worktree remove --force '${shellEscape(dir)}'`, { stdio: 'ignore' });
-    } catch (_) {
-      execSync(`rm -rf '${shellEscape(dir)}'`, { stdio: 'ignore' });
-    }
-  }
-}
-
-// Open a new issue (spin-off from a discussion). Labels are applied at creation
-// so Ragent's own webhook picks it up and implements it. Returns the number.
+// Open a new issue (spin-off or cross-repo request). Labels are applied at
+// creation so Ragent's own webhook picks it up. Returns the number.
 async function openIssue(repo, title, body, labels) {
   const payload = JSON.stringify({ title, body, labels: labels || [] });
   const r = await githubPost(`/repos/${repo}/issues`, payload);
   if (r.ok) {
     let num; try { num = JSON.parse(r.body).number; } catch (_) {}
-    console.error(`[converse] spun off issue #${num} on ${repo} (labels: ${(labels || []).join(',')})`);
+    console.error(`[conv] opened issue #${num} on ${repo} (labels: ${(labels || []).join(',')})`);
     return num;
   }
-  console.error(`[converse] open issue failed → ${r.status || r.error}: ${(r.body || '').slice(0, 200)}`);
+  console.error(`[conv] open issue failed → ${r.status || r.error}: ${(r.body || '').slice(0, 200)}`);
   return null;
 }
 
-// GET from the GitHub API (same style/headers as githubPost). Never rejects.
-function githubGet(apiPath) {
-  const https = require('https');
-  return new Promise((resolve) => {
-    const req = https.request({
-      hostname: 'api.github.com', path: apiPath, method: 'GET',
-      headers: {
-        Authorization: `Bearer ${ghToken()}`,
-        Accept: 'application/vnd.github+json',
-        'X-GitHub-Api-Version': '2022-11-28',
-        'User-Agent': 'ragent-dispatch',
-      },
-    }, (res) => {
-      let b = ''; res.on('data', (c) => (b += c)); res.on('end', () =>
-        resolve({ ok: res.statusCode >= 200 && res.statusCode < 300, status: res.statusCode, body: b }));
-    });
-    req.on('error', (e) => resolve({ ok: false, status: 0, body: '', error: e.message }));
-    req.end();
-  });
-}
-
-// Resolve a PR's head branch name — needed to fix the right branch when a
-// /ragent fix request comes in on a PR.
-async function getPullBranch(repo, prNumber) {
+// A PR's head/base and state. null when it can't be read.
+async function getPull(repo, prNumber) {
   const r = await githubGet(`/repos/${repo}/pulls/${prNumber}`);
   if (!r.ok) return null;
-  try { const pr = JSON.parse(r.body); return (pr && pr.head && pr.head.ref) || null; } catch (_) { return null; }
+  try {
+    const pr = JSON.parse(r.body);
+    if (!pr || !pr.head || !pr.head.ref) return null;
+    return {
+      branch: pr.head.ref, base: pr.base && pr.base.ref, title: pr.title, state: pr.state,
+      headRepo: pr.head.repo && pr.head.repo.full_name,
+    };
+  } catch (_) { return null; }
 }
 
-// Fetch the issue's comment thread. Returns [{author, body}] oldest-first.
-async function getIssueThread(p) {
-  const r = await githubGet(`/repos/${p.repo}/issues/${p.issue_number}/comments?per_page=100`);
-  if (!r.ok) return [];
-  try {
-    const arr = JSON.parse(r.body);
-    return Array.isArray(arr) ? arr.map((c) => ({ author: c.user && c.user.login, body: c.body || '' })) : [];
-  } catch (_) { return []; }
+// An issue's (or PR's) comment thread, oldest first. Follows pages (up to
+// 1000 comments): long conversations outgrow the first page.
+async function getIssueThread(repo, number) {
+  if (!number) return [];
+  const all = [];
+  for (let page = 1; page <= 10; page++) {
+    const r = await githubGet(`/repos/${repo}/issues/${number}/comments?per_page=100&page=${page}`);
+    if (!r.ok) break;
+    let arr;
+    try { arr = JSON.parse(r.body); } catch (_) { break; }
+    if (!Array.isArray(arr)) break;
+    for (const c of arr) all.push({ id: c.id, author: c.user && c.user.login, body: c.body || '', created_at: c.created_at || '' });
+    if (arr.length < 100) break;
+  }
+  return all;
+}
+
+async function repoDefaultBranch(repo) {
+  const r = await githubGet(`/repos/${repo}`);
+  try { return (r.ok && JSON.parse(r.body).default_branch) || 'main'; } catch (_) { return 'main'; }
 }
 
 // ── Boot reconciliation sweep ────────────────────────────────────────────
-// GitHub is the source of truth, not the in-memory dispatch queue: a
-// container restart drops any queued/in-flight webhook work, and GitHub does
-// not retry failed/missed deliveries. On startup, re-derive the queue from
-// GitHub — for every registered repo, find open labeled issues that neither
-// have a probe branch nor a reply comment yet, and re-enqueue them exactly
-// like the webhook would. dispatchInflight's existing dedup makes this safe
-// to run even if a webhook for the same issue arrives concurrently.
+// GitHub does not retry failed or missed webhook deliveries (for instance
+// while the container restarts). On startup, find open labeled issues of
+// registered repos that have no conversation yet — and no sign of having
+// been handled before conversations existed (a probe branch or a reply) —
+// and open their conversations exactly like the webhook would.
 async function reconcileSweep() {
   if (String(process.env.RAGENT_RECONCILE) === '0') {
     console.error('[reconcile] disabled via RAGENT_RECONCILE=0');
@@ -941,28 +1145,25 @@ async function reconcileSweep() {
       if (!Array.isArray(issues)) issues = [];
       issues = issues.filter((i) => i && !i.pull_request); // the endpoint also returns PRs
 
-      let requeued = 0;
+      let opened = 0;
       for (const issue of issues) {
+        if (conversations.findByKey(issueKey(repo, issue.number))) continue; // known; pending ones resume on their own
+
         const branchR = await githubGet(`/repos/${repo}/branches/probe/issue-${issue.number}`);
-        if (branchR.ok) continue; // an implement run already produced work
+        if (branchR.ok) continue; // handled before conversations existed
 
         const commentsR = await githubGet(`/repos/${repo}/issues/${issue.number}/comments?per_page=100`);
         let comments = [];
         if (commentsR.ok) { try { comments = JSON.parse(commentsR.body); } catch (_) { comments = []; } }
         // A `ragent-run-failed` comment means the previous attempt never actually
-        // replied — don't let it count as "already handled", or the automatic
-        // retry this comment promises would never happen.
-        if (Array.isArray(comments) && comments.some((c) => /🤖 Ragent/.test(c.body || '') && !/<!--\s*ragent-run-failed\s*-->/.test(c.body || ''))) continue; // already replied
+        // replied — don't let it count as "already handled".
+        if (Array.isArray(comments) && comments.some((c) => /🤖 Ragent/.test(c.body || '') && !/<!--\s*ragent-run-failed\s*-->/.test(c.body || ''))) continue;
 
-        const meta = parseMeta(issue.body);
-        enqueueDispatch({
-          kind: 'implement', repo, issue_number: issue.number,
-          title: issue.title || '', body: issue.body || '',
-          base_branch: baseBranch, depth: meta.depth, origin: meta.origin,
-        });
-        requeued++;
+        const { conv } = issueConversation(repo, issue, baseBranch);
+        scheduleConversation(conv.id);
+        opened++;
       }
-      console.error(`[reconcile] ${repo}: checked ${issues.length}, requeued ${requeued}`);
+      console.error(`[reconcile] ${repo}: checked ${issues.length}, opened ${opened} conversation(s)`);
     } catch (e) {
       console.error(`[reconcile] ${repo}: sweep error — ${scrubToken(e.message)}`);
     }
@@ -1464,6 +1665,7 @@ const server = app.listen(PORT, '0.0.0.0', () => {
   console.log(`Frontend: http://localhost:${PORT}`);
   console.log(`Health: http://localhost:${PORT}/health`);
   console.log(`Serving static assets from: ${staticRoot}`);
+  resumePendingConversations();
   setTimeout(() => {
     reconcileSweep().catch((e) => console.error('[reconcile] sweep failed:', scrubToken(e.message)));
   }, 5000);

@@ -65,9 +65,11 @@ Rules:
 
 ## Discussing instead of delegating
 
-To ask a repo agent something without triggering implementation, comment on an
-existing issue in that repo starting with `/ragent <your question>` — the
-agent replies in-thread, grounded in its repo, without opening a PR.
+To ask a repo agent something, comment on an existing issue in that repo
+starting with `/ragent <your question>` — the agent replies in-thread,
+grounded in its repo. Every issue is one ongoing conversation with the agent
+(it resumes its own session each time), so follow-ups go to the same issue or
+to the PR it opened. It only changes code when the message asks for a change.
 
 ## Tracking results
 
