@@ -13,6 +13,7 @@ const { createAuth, isOriginAllowed, rejectUpgrade } = require('./utils/auth');
 const { ConversationStore } = require('./conversations/store');
 const { DeskPool } = require('./conversations/desks');
 const { peerChain } = require('./utils/peer');
+const { StreamParser } = require('./conversations/stream');
 
 // Agent SDK — lazy-loaded since it's an optional ESM module
 let claudeQuery = null;
@@ -136,7 +137,7 @@ app.post('/api/local/conversations/:ref/take', async (req, res) => {
   res.on('close', () => { if (!res.writableEnded) ac.abort(); });
   try {
     const r = await takeConversation(c.id, ac.signal);
-    res.json({ conversation: conversationSummary(r.conv), path: r.desk.path, already: !!r.already, notes: r.notes || [] });
+    res.json({ conversation: conversationSummary(r.conv), path: r.desk.path, already: !!r.already, notes: r.notes || [], test: r.test || null });
   } catch (e) {
     console.error(`[conv] take ${c.id} failed: ${scrubToken(e.message)}`);
     if (!res.headersSent) res.status(e.status || 500).json({ error: scrubToken(e.message) });
@@ -456,7 +457,7 @@ async function absorbRequests(agent, p, out) {
   const results = [];
   if (!blocks.length) return { text, results };
   const registry = agentRegistry();
-  const srcRef = `${p.repo}#${p.issue_number || p.pr_number}`;
+  const srcRef = conversationRef(p);
   const depth = (Number(p.depth) || 0) + 1;
   for (const b of blocks.slice(0, 3)) { // hard cap on requests per run
     text = text.replace(b[0], '').trim();
@@ -485,8 +486,24 @@ async function absorbRequests(agent, p, out) {
 // outcome on the origin issue. The literal 🤖 Ragent marker keeps the origin
 // repo's webhook from re-triggering on this comment (no comment ping-pong);
 // the origin agent picks it up from the thread on its next run.
+// How other conversations refer to this one: owner/repo#N for an issue or
+// PR, owner/repo@web:<id> for one that lives only in the web view.
+function conversationRef(p) {
+  const n = p.issue_number || p.pr_number || p.issueNumber || p.prNumber;
+  return n ? `${p.repo}#${n}` : `${p.repo}@web:${p.id}`;
+}
+
 async function notifyOrigin(p, message) {
   if (!p.origin) return;
+  const w = String(p.origin).match(/^[\w.-]+\/[\w.-]+@web:([0-9a-f-]{36})$/);
+  if (w) {
+    // Shown in the web conversation, without waking it (like the GitHub case).
+    if (conversations.get(w[1])) {
+      conversations.appendMessage(w[1], { from: { type: 'colleague', login: 'ragent' }, channel: 'web', text: `${message}\n\n— update from ${p.repo}#${p.issue_number}` });
+      console.error(`[request] notified origin ${p.origin}`);
+    }
+    return;
+  }
   const m = String(p.origin).match(/^([\w.-]+\/[\w.-]+)#(\d+)$/);
   if (!m) return;
   const payload = JSON.stringify({ body: `${message}\n\n— 🤖 Ragent (update from ${p.repo}#${p.issue_number})` });
@@ -630,6 +647,7 @@ async function prConversation(repo, prNumber, title) {
 // one conversation never overlap (one Claude session).
 const TURN_CONCURRENCY = Number(setting('RAGENT_CONCURRENCY', 'DISPATCH_CONCURRENCY', 1));
 let sessionFlagsUnsupported = false; // set once if the installed CLI rejects --session-id
+let streamJsonUnsupported = false;   // set once if it rejects --output-format stream-json --verbose
 let activeTurns = 0;
 const runQueue = [];
 const queuedIds = new Set();
@@ -641,6 +659,7 @@ function scheduleConversation(id) {
   if (queuedIds.has(id) || runningIds.has(id)) return;
   queuedIds.add(id);
   runQueue.push(id);
+  conversations.emit('change', id);
   console.error(`[conv] ${id} queued (active=${activeTurns}/${TURN_CONCURRENCY}, queued=${runQueue.length})`);
   pumpConversations();
 }
@@ -656,6 +675,7 @@ function pumpConversations() {
     queuedIds.delete(id);
     runningIds.add(id);
     activeRepos.add(conv.repo);
+    conversations.emit('change', id);
     activeTurns++;
     runTurn(id)
       .catch((e) => console.error(`[conv] ${id} turn failed:`, scrubToken(e.message)))
@@ -663,6 +683,7 @@ function pumpConversations() {
         activeTurns--;
         runningIds.delete(id);
         activeRepos.delete(conv.repo);
+        conversations.emit('change', id); // no longer running
         const after = conversations.get(id);
         // Messages that arrived during the turn → another turn, whether the
         // turn succeeded or failed. A failed turn with nothing new is not
@@ -726,7 +747,7 @@ function scrubToken(s) {
 // the prompt to stdin, resolves stdout; rejects on non-zero exit (with .stdout
 // and .stderr attached) or a 20-minute timeout. extraArgs carries the session
 // flags (--session-id / --resume).
-function runClaudeP(prompt, cwd, extraArgs = []) {
+function runClaudeP(prompt, cwd, extraArgs = [], { onEvent } = {}) {
   const claudeBin = process.env.RAGENT_CLAUDE_BIN ||
     (fs.existsSync('/workspace/.local/bin/claude') ? '/workspace/.local/bin/claude' : 'claude');
   return new Promise((resolve, reject) => {
@@ -735,7 +756,11 @@ function runClaudeP(prompt, cwd, extraArgs = []) {
     // calls, MCP servers, test runners); SIGKILLing only the direct child left
     // those orphaned forever, and with node as the container's PID 1 -- which
     // never reaps -- each one became a permanent zombie holding a pid slot.
-    const child = spawn(claudeBin, ['-p', '--dangerously-skip-permissions', ...extraArgs], {
+    // stream-json: tool calls arrive as they happen (the web view shows them);
+    // the reply is the final `result` message.
+    const streamArgs = streamJsonUnsupported ? [] : ['--output-format', 'stream-json', '--verbose'];
+    const parser = new StreamParser((ev) => { try { if (onEvent) onEvent(ev); } catch (_) {} }, { streaming: streamArgs.length > 0 });
+    const child = spawn(claudeBin, ['-p', '--dangerously-skip-permissions', ...streamArgs, ...extraArgs], {
       cwd,
       env: agentEnv(),
       detached: true,
@@ -745,18 +770,25 @@ function runClaudeP(prompt, cwd, extraArgs = []) {
       try { process.kill(-child.pid, 'SIGKILL'); }
       catch (_) { try { child.kill('SIGKILL'); } catch (_) {} }
     };
-    let out = '', err = '';
+    let err = '';
     const MAX = 64 * 1024 * 1024;
     const timer = setTimeout(() => { killTree(); reject(new Error('claude -p timed out (20m)')); }, 20 * 60 * 1000);
-    child.stdout.on('data', (d) => { out += d; if (out.length > MAX) out = out.slice(-MAX); });
+    child.stdout.on('data', (d) => parser.push(d));
     child.stderr.on('data', (d) => { err += d; if (err.length > MAX) err = err.slice(-MAX); });
     child.on('error', (e) => { clearTimeout(timer); killTree(); agentProcessGroups.delete(child.pid); reject(e); });
     child.on('close', (code) => {
       clearTimeout(timer);
       killTree(); // sweep anything `claude` left behind in its group
       agentProcessGroups.delete(child.pid);
-      if (code === 0) return resolve(out);
-      const e = new Error(`claude -p exited with code ${code}`); e.stdout = out; e.stderr = err; reject(e);
+      parser.end();
+      if (code === 0) return resolve(parser.output());
+      const e = new Error(`claude -p exited with code ${code}`);
+      e.stdout = parser.raw;
+      e.stderr = err;
+      // What the CLI itself said (its errors, plain-text lines), as opposed
+      // to the stream-json transcript, which holds every tool's output.
+      e.cliSaid = `${err}\n${parser.raw.split('\n').filter((l) => !l.trim().startsWith('{')).join('\n')}`;
+      reject(e);
     });
     child.stdin.on('error', () => {}); // ignore EPIPE if the child exits early
     child.stdin.write(prompt); child.stdin.end();
@@ -814,18 +846,39 @@ function tryGit(dir, ...args) {
   try { return git(dir, ...args); } catch (_) { return null; }
 }
 
+function deskSetupHint(cfg) {
+  if (!cfg) {
+    return '- Dependencies are not set up for you: reinstall them yourself when the lockfile differs from what is installed. This repository has no `.ragent/desk.json` yet; once you know how to install its dependencies and run its tests, add one to your branch, e.g. `{"setup": "npm ci", "inputs": ["package-lock.json"], "test": "npm test"}` — the server then sets up every working copy before work starts (it takes effect when merged into the default branch).';
+  }
+  if (cfg.error) {
+    return `- \`.ragent/desk.json\` exists on \`${cfg.branch}\` but is invalid (see the note above): fix it in your branch. Until then, reinstall dependencies yourself when the lockfile differs from what is installed.`;
+  }
+  const lines = [];
+  if (cfg.setup.length) lines.push(`- Dependencies are installed by the server before each turn (\`${cfg.setup.join(' && ')}\`, rerun when ${cfg.inputs.length ? cfg.inputs.map((f) => `\`${f}\``).join(', ') : 'the setup'} change). If you change one of those inputs during the turn, run the setup yourself.`);
+  if (cfg.test) lines.push(`- To verify your work: \`${cfg.test}\`.`);
+  return lines.join('\n') || '- `.ragent/desk.json` lists no setup or test command.';
+}
+
 function formatMessage(m) {
   const who = m.from && m.from.type === 'colleague' ? 'you' : ((m.from && (m.from.login || m.from.type)) || 'unknown');
   return `[${who}${m.channel ? ` via ${m.channel}` : ''}]: ${m.text}`;
 }
 
-// Where this turn's reply goes: the issue/PR the newest message came from.
+// Where this turn's reply goes. Every reply shows in the web view; it is
+// also posted on GitHub — on the issue/PR of the newest GitHub-borne
+// message — unless the turn only answers messages written in the web view.
 function replyTarget(conv, msgs) {
-  for (let i = msgs.length - 1; i >= 0; i--) if (msgs[i].replyTo) return msgs[i].replyTo;
-  return conv.issueNumber || conv.prNumber;
+  let web = false;
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    const m = msgs[i];
+    if (m.from && m.from.type === 'colleague') continue;
+    if (m.replyTo) return m.replyTo;
+    if (m.channel === 'web') web = true;
+  }
+  return web ? 'web' : (conv.issueNumber || conv.prNumber || 'web');
 }
 
-async function buildTurnPrompt(conv, agent, { seqAtStart, interrupted, fresh, target, notes = [], dir }) {
+async function buildTurnPrompt(conv, agent, { seqAtStart, interrupted, fresh, target, notes = [], dir, deskConfig }) {
   // Inbound messages that arrived after the turn started belong to the next turn.
   const all = conversations.messages(conv.id).filter((m) => m.seq <= seqAtStart || (m.from && m.from.type === 'colleague'));
   const isNew = (m) => m.seq > conv.processedSeq && m.seq <= seqAtStart && !(m.from && m.from.type === 'colleague');
@@ -837,12 +890,13 @@ async function buildTurnPrompt(conv, agent, { seqAtStart, interrupted, fresh, ta
   // to each other) are context too: all of them on a fresh session, the new
   // ones on a resumed session.
   const known = new Set(all.map((m) => m.ref && m.ref.commentId).filter(Boolean));
-  const thread = (await getIssueThread(conv.repo, target)).filter((c) =>
+  const threadNumber = typeof target === 'number' ? target : (conv.issueNumber || conv.prNumber);
+  const thread = (await getIssueThread(conv.repo, threadNumber)).filter((c) =>
     !/🤖 Ragent/.test(c.body) && !known.has(c.id) && !/^\s*\/ragent\b/i.test(c.body) &&
     (fresh || !conv.lastTurnAt || c.created_at > conv.lastTurnAt));
 
   const peers = agent ? Object.keys(agentRegistry()).filter((r) => r !== conv.repo) : [];
-  const where = `a comment on ${conv.repo}#${target}`;
+  const where = target === 'web' ? 'a message in the Ragent web view (not on GitHub)' : `a comment on ${conv.repo}#${target}`;
   const parts = [];
   parts.push(`You are working in an ongoing conversation about ${conv.repo}: "${conv.title}".${conv.prNumber ? ` Its pull request is #${conv.prNumber}.` : ''}`);
   if (history.length) parts.push(`--- CONVERSATION SO FAR (oldest first) ---\n${history.map(formatMessage).join('\n\n')}`);
@@ -854,7 +908,8 @@ async function buildTurnPrompt(conv, agent, { seqAtStart, interrupted, fresh, ta
 - Your working directory is a checkout of ${conv.repo} on branch \`${conv.branch}\` (base \`${conv.base}\`). This conversation continues across turns: you will be woken again when new messages arrive.
 - This turn your working directory is \`${dir}\`. Work only under it: paths you remember from earlier turns may belong to another working copy now.
 - You are the colleague working on this conversation. Instance notes about orchestrating or delegating work are for the operator's own sessions, not for you.
-- The working copy is reused between turns and conversations: files git ignores (installed dependencies, build caches) may be left from earlier work. Reuse them; reinstall when the lockfile has changed.
+- The working copy is reused between turns and conversations: files git ignores (installed dependencies, build caches) may be left from earlier work. Reuse them.
+${deskSetupHint(deskConfig)}
 - Decide what the new messages need:
   • a question or a discussion → answer it. Read the actual code to ground the answer. Do not commit.
   • a code change → make focused changes (nothing unrelated) and COMMIT them on the current branch. Do NOT push and do NOT open a pull request: the server pushes \`${conv.branch}\` and opens or updates the PR for you.
@@ -878,7 +933,7 @@ async function absorbSpinOff(conv, text) {
   if (!blk) return text;
   const t = blk[1].match(/TITLE:\s*(.+)/i);
   const b = blk[1].match(/BODY:\s*([\s\S]*)/i);
-  const src = `${conv.repo}#${conv.issueNumber || conv.prNumber}`;
+  const src = conversationRef(conv);
   const title = (t && t[1].trim()) || `Task from ${src}`;
   const spinDepth = (Number(conv.depth) || 0) + 1;
   const issueBody = stripMeta((b && b[1].trim()) || '') +
@@ -934,6 +989,141 @@ function saveDeskState(dir, cacheDir, conv) {
 
 function isAncestor(dir, a, b) {
   return tryGit(dir, 'merge-base', '--is-ancestor', a, b) !== null;
+}
+
+// ── Desk setup: the project's own install command ──────────────────────────
+// A repo describes how to get a working copy ready in .ragent/desk.json:
+//   { "setup": "npm ci" | ["cmd", ...], "inputs": ["package-lock.json"], "test": "npm test" }
+// Only the copy on the default branch counts — merging it is the human's
+// confirmation (the agent may propose one in a PR). Before each turn, and when
+// a person takes a conversation over, the desk is set up if the setup
+// commands or the contents of the `inputs` files differ from what this desk
+// was last set up with; installed files persist on the desk (ignored files
+// survive between conversations), so it usually does nothing.
+const SETUP_TIMEOUT_MS = Number(setting('RAGENT_SETUP_TIMEOUT_MIN', null, 15)) * 60 * 1000;
+
+const SETUP_RETRY_MS = 30 * 60 * 1000; // a failed setup is retried after this, or as soon as config/inputs change
+
+// The repo's default branch as the cache clone knows it (origin/HEAD), else
+// as GitHub says; fetched so its desk.json can be read.
+async function defaultBranchRef(cacheDir, repo) {
+  let name = (tryGit(cacheDir, 'symbolic-ref', '-q', '--short', 'refs/remotes/origin/HEAD') || '').replace(/^origin\//, '');
+  if (!name) name = await repoDefaultBranch(repo);
+  try { fetchBranch(cacheDir, name); } catch (_) { return null; }
+  return { name, ref: `refs/remotes/origin/${name}` };
+}
+
+function readDeskConfig(cacheDir, def) {
+  const raw = tryGit(cacheDir, 'show', `${def.ref}:.ragent/desk.json`);
+  if (raw === null) return null;
+  let j;
+  try { j = JSON.parse(raw); } catch (e) { return { error: `not valid JSON: ${e.message}`, branch: def.name }; }
+  if (!j || typeof j !== 'object') return { error: 'not a JSON object', branch: def.name };
+  const list = (v) => (v == null ? [] : Array.isArray(v) ? v : [v]);
+  const setup = list(j.setup).filter((c) => typeof c === 'string' && c.trim());
+  const inputs = list(j.inputs).filter((f) => typeof f === 'string' && f && !path.isAbsolute(f) && !f.split(/[\\/]/).includes('..'));
+  return { setup, inputs, test: typeof j.test === 'string' && j.test.trim() ? j.test.trim() : null, branch: def.name };
+}
+
+function setupFingerprint(dir, cfg) {
+  const h = crypto.createHash('sha256').update(JSON.stringify(cfg.setup));
+  for (const f of cfg.inputs) {
+    h.update(`\0${f}\0`);
+    try { h.update(fs.readFileSync(path.join(dir, f))); } catch (_) { h.update('<missing>'); }
+  }
+  return h.digest('hex');
+}
+
+// A shell command in a desk, async, with the agent's env and no stdin (a
+// prompt for input fails fast instead of hanging). Done when the command
+// exits: anything it left running in its process group is killed then,
+// background processes holding the output pipes included. Resolves
+// { code, out } (out: the last 4 KB).
+function runInDesk(cmd, cwd, timeoutMs) {
+  return new Promise((resolve) => {
+    const child = spawn('bash', ['-lc', cmd], { cwd, env: agentEnv(), detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    if (child.pid) agentProcessGroups.add(child.pid); // repo-defined code: no local API either
+    let out = '';
+    let finished = false;
+    const keep = (d) => { out = (out + d).slice(-4096); };
+    child.stdout.on('data', keep);
+    child.stderr.on('data', keep);
+    const done = (code) => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      try { process.kill(-child.pid, 'SIGKILL'); } catch (_) {}
+      agentProcessGroups.delete(child.pid);
+      child.stdout.destroy();
+      child.stderr.destroy();
+      resolve({ code, out });
+    };
+    const timer = setTimeout(() => { keep(`\n[timed out after ${Math.round(timeoutMs / 60000)} min]`); done(124); }, timeoutMs);
+    child.on('error', (e) => { keep(String(e.message)); done(127); });
+    // 'exit' can come before the pipes are drained (and they never close if
+    // the step left a background process holding them): wait for 'close',
+    // at most a second.
+    let exitCode = null;
+    child.on('exit', (code, signal) => {
+      exitCode = code === null ? 128 + (signal === 'SIGKILL' ? 9 : 15) : code;
+      setTimeout(() => done(exitCode), 1000);
+    });
+    child.on('close', (code) => done(exitCode !== null ? exitCode : (code === null ? 137 : code)));
+  });
+}
+
+// Returns the desk config ({ error } when invalid, null when absent), after
+// running its setup if needed. Problems become notes for whoever works on
+// the desk next. Runs on a clean checkout and leaves it clean.
+async function setUpDesk(conv, desk, dir, cacheDir, notes) {
+  const def = await defaultBranchRef(cacheDir, conv.repo);
+  const cfg = def ? readDeskConfig(cacheDir, def) : null;
+  if (!cfg) return null;
+  if (cfg.error) {
+    notes.push(`\`.ragent/desk.json\` on \`${cfg.branch}\` is ${cfg.error}; the desk was not set up.`);
+    return cfg;
+  }
+  if (!cfg.setup.length) return cfg;
+  const fp = setupFingerprint(dir, cfg);
+  if (desk.setupFingerprint === fp) return cfg;
+  const failed = desk.setupFailure;
+  if (failed && failed.fp === fp && Date.now() - failed.at < SETUP_RETRY_MS) {
+    notes.push(`Desk setup is broken: step \`${failed.cmd}\` failed with exit code ${failed.code} ${Math.round((Date.now() - failed.at) / 60000)} min ago (retried after 30 min, or when \`.ragent/desk.json\` or its inputs change). Dependencies may be missing or stale. Last output:\n\`\`\`\n${failed.out}\n\`\`\``);
+    return cfg;
+  }
+  // Forget what the desk was set up with before touching it: a setup cut
+  // off half-way must not pass for a finished one.
+  desks.setFingerprint(conv.repo, conv.id, null);
+  const started = Date.now();
+  for (const cmd of cfg.setup) {
+    const r = await runInDesk(cmd, dir, SETUP_TIMEOUT_MS);
+    if (r.code !== 0) {
+      const out = scrubToken(r.out.trim()).slice(-2000);
+      desks.setSetupFailure(conv.repo, conv.id, { fp, at: Date.now(), cmd, code: r.code, out });
+      tryGit(dir, 'reset', '-q', '--hard');
+      tryGit(dir, 'clean', '-fdq');
+      console.error(`[desk] ${conv.repo} ${desk.name}: setup \`${cmd}\` failed (exit ${r.code})`);
+      notes.push(`Desk setup step \`${cmd}\` (from \`.ragent/desk.json\`) failed with exit code ${r.code}. Dependencies may be missing or stale. Last output:\n\`\`\`\n${out}\n\`\`\``);
+      return cfg;
+    }
+  }
+  // Setup must only produce files git ignores. Anything else (a rewritten
+  // lockfile, generated sources) would be taken for the conversation's own
+  // work: undo it, and keep re-running until the repo ignores its outputs.
+  const files = [
+    ...(tryGit(dir, 'diff', '--name-only', 'HEAD') || '').split('\n'),
+    ...(tryGit(dir, 'ls-files', '--others', '--exclude-standard') || '').split('\n'),
+  ].filter(Boolean).sort();
+  if (files.length) {
+    tryGit(dir, 'reset', '-q', '--hard');
+    tryGit(dir, 'clean', '-fdq');
+    notes.push(`Desk setup changed files git does not ignore (${files.slice(0, 10).map((f) => `\`${f}\``).join(', ')}${files.length > 10 ? ', …' : ''}); those changes were undone. If they are the setup's output, add them to .gitignore; if the setup rewrites tracked files (e.g. a lockfile), use a command that does not (e.g. \`npm ci\`).`);
+    console.error(`[desk] ${conv.repo} ${desk.name}: setup touched ${files.length} non-ignored file(s); undone`);
+    return cfg;
+  }
+  desks.setFingerprint(conv.repo, conv.id, fp, { setup: cfg.setup, inputs: cfg.inputs });
+  console.error(`[desk] ${conv.repo} ${desk.name}: set up (${cfg.setup.join(' && ')}) in ${Math.round((Date.now() - started) / 1000)}s`);
+  return cfg;
 }
 
 // Hold a repo's cache clone for git work outside a turn (taking a
@@ -1077,6 +1267,9 @@ async function prepareDesk(conv, { interrupted = false } = {}) {
     conv = conversations.update(id, { strayCommits: null });
   }
   const startHead = git(dir, 'rev-parse', 'HEAD');
+  // Set up on the branch as committed — before the conversation's own
+  // uncommitted work comes back, so the two never mix.
+  const deskConfig = await setUpDesk(conv, desk, dir, cacheDir, notes);
   const wipSha = tryGit(cacheDir, 'rev-parse', '--verify', '-q', wipRef);
   if (wipSha) {
     tryGit(cacheDir, 'update-ref', '-d', wipRef);
@@ -1090,7 +1283,7 @@ async function prepareDesk(conv, { interrupted = false } = {}) {
       notes.push(`Uncommitted work from your previous turn no longer applies cleanly on top of the branch. It is saved as a stash at \`${keep}\` (see it with \`git stash show -p ${keep}\`).`);
     }
   }
-  return { conv, desk, dir, cacheDir, remoteHead, startHead, notes };
+  return { conv, desk, dir, cacheDir, remoteHead, startHead, notes, deskConfig };
 }
 
 // Deliver a desk's commits: push the conversation branch (rebase and retry
@@ -1144,6 +1337,13 @@ function releaseDesk(conv, dir, cacheDir) {
     console.error(`[conv] ${conv.id}: could not save ${dir} (${scrubToken(e.message)}); keeping it held`);
     return;
   }
+  // If the setup inputs changed during the work (a lockfile edited, maybe
+  // reinstalled), the desk no longer matches what it was set up with: let
+  // the next conversation set it up again.
+  const held = desks.heldBy(conv.repo, conv.id);
+  if (held && held.setupFingerprint && held.setupConfig && setupFingerprint(dir, held.setupConfig) !== held.setupFingerprint) {
+    desks.setFingerprint(conv.repo, conv.id, null);
+  }
   desks.release(conv.repo, conv.id);
 }
 
@@ -1186,37 +1386,49 @@ async function runTurn(id) {
     const { dir, notes } = ws;
     console.error(`[conv] ${id}: on ${ws.desk.name} (${conv.branch})`);
 
-    // Old CLIs have no --session-id: then every turn runs without a session
-    // and gets the whole history, as before conversations existed.
-    const fresh = !conv.sessionStarted || sessionFlagsUnsupported;
+    // Old CLIs: without --session-id every turn runs without a session and
+    // gets the whole history; without stream-json the reply is plain stdout.
+    conversations.resetActivity(id);
     const sessionArgs = (isFresh) => (sessionFlagsUnsupported ? []
       : isFresh ? ['--session-id', conv.sessionId] : ['--resume', conv.sessionId]);
+    const callClaude = async (isFresh) => {
+      const prompt = await buildTurnPrompt(conv, agent, { seqAtStart, interrupted, fresh: isFresh, target, notes, dir, deskConfig: ws.deskConfig });
+      return runClaudeP(prompt, dir, sessionArgs(isFresh), {
+        onEvent: (ev) => conversations.appendActivity(id, {
+          ...ev, ...(ev.detail ? { detail: scrubToken(ev.detail) } : {}), ...(ev.text ? { text: scrubToken(ev.text) } : {}),
+        }),
+      });
+    };
+    let isFresh = !conv.sessionStarted || sessionFlagsUnsupported;
+    if (!sessionFlagsUnsupported) conv = conversations.update(id, { sessionStarted: true });
     let out;
-    try {
-      const prompt = await buildTurnPrompt(conv, agent, { seqAtStart, interrupted, fresh, target, notes, dir });
-      if (!sessionFlagsUnsupported) conv = conversations.update(id, { sessionStarted: true });
-      out = await runClaudeP(prompt, dir, sessionArgs(fresh));
-    } catch (e) {
-      const said = `${e.stdout || ''}\n${e.stderr || ''}`;
-      if (!sessionFlagsUnsupported && /unknown option/i.test(said) && /--(session-id|resume)\b/.test(said)) {
-        sessionFlagsUnsupported = true;
-        console.error('[conv] this Claude Code CLI does not support --session-id: conversations run without sessions (whole history every turn) until the CLI is updated (`claude update`)');
-        conv = conversations.update(id, { sessionStarted: false });
-      } else if (!fresh && /no conversation found|session.{0,40}not found/i.test(said)) {
-        // The session is gone (e.g. ~/.claude was wiped, or an older CLI
-        // files sessions per directory and this desk is a different one):
-        // start a new one and hand it the whole history.
-        console.error(`[conv] ${id}: session ${conv.sessionId} not found, starting a new one`);
-        conv = conversations.update(id, { sessionId: crypto.randomUUID() });
-      } else {
-        throw e;
+    for (let attempt = 0; ; attempt++) {
+      try { out = await callClaude(isFresh); break; } catch (e) {
+        const said = e.cliSaid !== undefined ? e.cliSaid : `${e.stdout || ''}\n${e.stderr || ''}`;
+        if (attempt >= 3) throw e;
+        if (!streamJsonUnsupported && /unknown option/i.test(said) && /--(output-format|verbose)\b/.test(said)) {
+          streamJsonUnsupported = true;
+          console.error('[conv] this Claude Code CLI does not support --output-format stream-json: no live activity until it is updated (`claude update`)');
+        } else if (!sessionFlagsUnsupported && /unknown option/i.test(said) && /--(session-id|resume)\b/.test(said)) {
+          sessionFlagsUnsupported = true;
+          console.error('[conv] this Claude Code CLI does not support --session-id: conversations run without sessions (whole history every turn) until the CLI is updated (`claude update`)');
+          conv = conversations.update(id, { sessionStarted: false });
+          isFresh = true;
+        } else if (!isFresh && /no conversation found|session.{0,40}not found/i.test(said)) {
+          // The session is gone (e.g. ~/.claude was wiped, or an older CLI
+          // files sessions per directory and this desk is a different one):
+          // start a new one and hand it the whole history.
+          console.error(`[conv] ${id}: session ${conv.sessionId} not found, starting a new one`);
+          conv = conversations.update(id, { sessionId: crypto.randomUUID() });
+          isFresh = true;
+        } else {
+          throw e;
+        }
       }
-      const prompt = await buildTurnPrompt(conv, agent, { seqAtStart, interrupted, fresh: true, target, notes, dir });
-      out = await runClaudeP(prompt, dir, sessionArgs(true));
     }
 
     const reqs = await absorbRequests(agent,
-      { repo: conv.repo, issue_number: conv.issueNumber, pr_number: conv.prNumber, depth: conv.depth },
+      { repo: conv.repo, issue_number: conv.issueNumber, pr_number: conv.prNumber, depth: conv.depth, id: conv.id },
       absorbNotes(agent, out));
     let reply = await absorbSpinOff(conv, reqs.text);
 
@@ -1229,8 +1441,11 @@ async function runTurn(id) {
     if (delivered.prOpened) reply += `\n\n🔗 Opened PR #${delivered.prOpened}`;
     if (delivered.footer.length) reply += '\n\n' + delivered.footer.join('\n');
     if (reqs.results.length) reply += '\n\n' + reqs.results.join('\n');
-    await postComment(conv.repo, target, reply, agent);
-    conversations.appendMessage(id, { from: { type: 'colleague', login: agent ? agent.name : 'ragent' }, channel: 'github', replyTo: target, text: reply });
+    if (target !== 'web') await postComment(conv.repo, target, reply, agent);
+    conversations.appendMessage(id, {
+      from: { type: 'colleague', login: agent ? agent.name : 'ragent' },
+      channel: target === 'web' ? 'web' : 'github', ...(target === 'web' ? {} : { replyTo: target }), text: reply,
+    });
 
     const firstTurn = conv.turns === 0;
     const closedMeanwhile = (conversations.get(id) || {}).status === 'closed';
@@ -1253,7 +1468,7 @@ async function runTurn(id) {
     console.error(`[conv] ${id} error: ${scrubToken(e.message)}${e.stderr ? ' | stderr: ' + scrubToken(String(e.stderr).slice(-500)) : ''}${e.stdout ? ' | out: ' + scrubToken(String(e.stdout).slice(-300)) : ''}`);
     if (conv.origin) notifyOrigin({ origin: conv.origin, repo: conv.repo, issue_number: conv.issueNumber || target },
       `⚠️ Failed to handle ${conv.repo}#${conv.issueNumber || target}: ${scrubToken(e.message)}`).catch(() => {});
-    reportRunFailure({ repo: conv.repo, number: target, since: conv.lastTurnAt }, e).catch(() => {});
+    if (typeof target === 'number') reportRunFailure({ repo: conv.repo, number: target, since: conv.lastTurnAt }, e).catch(() => {});
     throw e;
   } finally {
     // Success or failure: keep the conversation's commits and edits, then
@@ -1309,7 +1524,7 @@ async function takeConversation(id, signal) {
     desks.setPinned(conv.repo, id, true);
     const pinnedConv = conversations.update(id, { pinned: true });
     console.error(`[conv] ${id}: taken over on ${ws.desk.name}`);
-    return { conv: pinnedConv, desk: ws.desk, notes: ws.notes };
+    return { conv: pinnedConv, desk: ws.desk, notes: ws.notes, test: ws.deskConfig && ws.deskConfig.test };
   }, signal);
 }
 
@@ -1458,7 +1673,7 @@ async function ensurePullRequest(conv, agent) {
     head: conv.branch, base: conv.base,
     body: conv.issueNumber
       ? `Implements #${conv.issueNumber}.\n\nCloses #${conv.issueNumber}\n\n— generated by ${who} from the issue; Probe will verify the preview.`
-      : `— generated by ${who}.`,
+      : `${conv.web ? `From a conversation in the Ragent web view: "${conv.title}"\n\n` : ''}— generated by ${who}.`,
   });
   const r = await githubPost(`/repos/${conv.repo}/pulls`, payload);
   let number = null;
@@ -1647,6 +1862,116 @@ const staticRoot = staticCandidates.find((candidate) => {
 }) || path.join(__dirname, '../frontend');
 
 app.use(express.static(staticRoot));
+
+// ==================== Conversations (web view) ====================
+// Behind basic auth, like everything here. The web view lists conversations,
+// shows each one's messages and the agent's live activity, and lets you write
+// into a conversation or start one; replies to web messages stay in the web
+// view. Live updates arrive over one server-sent event stream.
+
+function webSummary(c) {
+  const msgs = conversations.messages(c.id);
+  const last = msgs[msgs.length - 1];
+  const held = desks.heldBy(c.repo, c.id);
+  return {
+    id: c.id, repo: c.repo, title: c.title, issue: c.issueNumber || null, pr: c.prNumber || null,
+    web: !!c.web, branch: c.branch, status: runningIds.has(c.id) ? 'running' : c.status,
+    queued: queuedIds.has(c.id), pending: (c.lastInboundSeq || 0) > c.processedSeq,
+    pinned: !!c.pinned, desk: held ? held.name : null, lastError: c.lastError || null,
+    updatedAt: c.updatedAt, createdAt: c.createdAt,
+    last: last ? { who: last.from && last.from.type === 'colleague' ? 'colleague' : ((last.from && last.from.login) || 'someone'), text: String(last.text || '').slice(0, 160) } : null,
+  };
+}
+
+function knownRepos() {
+  return [...new Set([...Object.keys(agentRegistry()), ...conversations.list().map((c) => c.repo)])].sort();
+}
+
+// The web view is for people: writing there speaks as one, and reading it
+// shows every repo's conversations. Requests from this machine (loopback or
+// any of its own addresses — an agent can use either) are traced to their
+// process; while a turn runs, those from its process tree, or that cannot
+// be traced, are refused. Requests from elsewhere (the browser, through the
+// proxy) pass on to basic auth. (Not a hard boundary; see localRequestRefusal.)
+function ownAddresses() {
+  const out = new Set(['127.0.0.1', '::1']);
+  for (const list of Object.values(require('os').networkInterfaces())) {
+    for (const a of list || []) out.add(a.address);
+  }
+  return out;
+}
+function refuseAgents(req, res, next) {
+  if (!agentProcessGroups.size) return next();
+  const a = String((req.socket && req.socket.remoteAddress) || '').replace(/^::ffff:/, '');
+  if (!ownAddresses().has(a)) return next();
+  const chain = peerChain(req.socket);
+  if (chain === null) return next(); // no /proc: cannot tell
+  if (!chain.length || chain.some((p) => agentProcessGroups.has(p.pgrp) || agentProcessGroups.has(p.pid))) {
+    console.error(`[web] refused ${req.method} ${req.originalUrl} from ${chain.length ? 'an agent turn' : 'an untraceable local process'}`);
+    return res.status(403).json({ error: 'not available to agents' });
+  }
+  return next();
+}
+app.use('/api/conversations', refuseAgents);
+
+app.get('/api/conversations', (req, res) => {
+  const list = conversations.list().sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
+  res.json({ conversations: list.map(webSummary), repos: knownRepos() });
+});
+
+app.get('/api/conversations/stream', (req, res) => {
+  res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
+  res.write(': connected\n\n');
+  const onChange = (id) => res.write(`event: change\ndata: ${JSON.stringify({ id })}\n\n`);
+  const onActivity = (id, ev) => res.write(`event: activity\ndata: ${JSON.stringify({ id, ev })}\n\n`);
+  conversations.on('change', onChange);
+  conversations.on('activity', onActivity);
+  const ping = setInterval(() => res.write(': ping\n\n'), 25000);
+  req.on('close', () => {
+    clearInterval(ping);
+    conversations.off('change', onChange);
+    conversations.off('activity', onActivity);
+  });
+});
+
+app.get('/api/conversations/:id', (req, res) => {
+  const c = resolveConversation(req.params.id);
+  if (!c) return res.status(404).json({ error: 'conversation not found' });
+  res.json({ conversation: webSummary(c), messages: conversations.messages(c.id), activity: conversations.activity(c.id) });
+});
+
+const webAuthor = (req) => (req.auth && req.auth.user) || 'operator';
+
+
+
+app.post('/api/conversations/:id/messages', (req, res) => {
+  const c = resolveConversation(req.params.id);
+  if (!c) return res.status(404).json({ error: 'conversation not found' });
+  const text = req.body && typeof req.body.text === 'string' ? req.body.text.trim() : '';
+  if (!text) return res.status(400).json({ error: 'empty message' });
+  if (c.status === 'closed') conversations.update(c.id, { status: 'idle' }); // writing to it reopens it
+  conversations.appendMessage(c.id, { from: { type: 'human', login: webAuthor(req) }, channel: 'web', text });
+  scheduleConversation(c.id);
+  res.status(202).json({ conversation: webSummary(conversations.get(c.id)) });
+});
+
+app.post('/api/conversations', async (req, res) => {
+  const repo = req.body && typeof req.body.repo === 'string' ? req.body.repo.trim() : '';
+  const text = req.body && typeof req.body.text === 'string' ? req.body.text.trim() : '';
+  if (!text) return res.status(400).json({ error: 'empty message' });
+  if (!knownRepos().includes(repo)) return res.status(400).json({ error: `unknown repository "${repo}" (register it in agents.json first)` });
+  try {
+    const base = await repoDefaultBranch(repo);
+    let conv = conversations.create({ repo, title: text.split('\n')[0].slice(0, 80), web: true, base, depth: 0, origin: null });
+    conv = conversations.update(conv.id, { branch: `ragent/web-${conv.id.slice(0, 8)}` });
+    conversations.addKey(conv.id, `web:${conv.id}`);
+    conversations.appendMessage(conv.id, { from: { type: 'human', login: webAuthor(req) }, channel: 'web', text });
+    scheduleConversation(conv.id);
+    res.status(201).json({ conversation: webSummary(conversations.get(conv.id)) });
+  } catch (e) {
+    res.status(500).json({ error: scrubToken(e.message) });
+  }
+});
 
 // ==================== Image Paste API ====================
 

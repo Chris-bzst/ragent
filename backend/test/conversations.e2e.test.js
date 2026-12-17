@@ -45,8 +45,8 @@ function mockGithub() {
       const p = u.pathname;
       const j = body ? JSON.parse(body) : {};
       let m;
-      if (req.method === 'GET' && p === `/repos/${REPO}`) return send(200, { default_branch: 'main' });
-      if ((m = p.match(/^\/repos\/o\/r\/issues\/(\d+)\/comments$/))) {
+      if (req.method === 'GET' && /^\/repos\/[^/]+\/[^/]+$/.test(p)) return send(200, { default_branch: 'main' });
+      if ((m = p.match(/^\/repos\/[^/]+\/[^/]+\/issues\/(\d+)\/comments$/))) {
         const n = Number(m[1]);
         if (req.method === 'GET') return send(200, state.comments[n] || []);
         const c = { id: state.nextComment++, user: { login: 'ragent-bot' }, body: j.body, created_at: new Date().toISOString() };
@@ -68,10 +68,10 @@ function mockGithub() {
         const pr = state.pulls[Number(m[1])];
         return pr ? send(200, pr) : send(404, {});
       }
-      if ((m = p.match(/^\/repos\/o\/r\/issues\/(\d+)$/)) && req.method === 'GET') {
+      if ((m = p.match(/^\/repos\/[^/]+\/[^/]+\/issues\/(\d+)$/)) && req.method === 'GET') {
         return send(200, { number: Number(m[1]), title: `Issue ${m[1]}`, body: `body of issue ${m[1]}`, user: { login: 'chris' } });
       }
-      if (p === `/repos/${REPO}/issues` && req.method === 'POST') { state.issues.push(j); return send(201, { number: 500 + state.issues.length }); }
+      if (/^\/repos\/[^/]+\/[^/]+\/issues$/.test(p) && req.method === 'POST') { state.issues.push({ ...j, repo: p.split('/').slice(2, 4).join('/') }); return send(201, { number: 500 + state.issues.length }); }
       return send(404, { message: 'not mocked' });
     });
   });
@@ -865,5 +865,405 @@ test('migration: an explicit CONVERSATIONS_DIR and an empty destination', async 
       await waitFor(() => repliesOn(gh, 90).length === 1, 'reply on #90');
       assert.strictEqual(JSON.parse(fs.readFileSync(path.join(custom, 'index.json'), 'utf8'))[`issue:${REPO}#90`], c.id, 'same conversation');
     } finally { await srv.kill(); }
+  });
+});
+
+// A human committing files straight to main on the remote.
+function pushToMain(world, files) {
+  const dir = fs.mkdtempSync(path.join(world.root, 'main-'));
+  const g = (...a) => execFileSync('git', ['-C', dir, '-c', 'user.name=h', '-c', 'user.email=h@h', ...a], { stdio: 'ignore' });
+  execFileSync('git', ['clone', '-q', '-b', 'main', world.bare, dir], { stdio: 'ignore' });
+  for (const [f, content] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(dir, f)), { recursive: true });
+    fs.writeFileSync(path.join(dir, f), content);
+  }
+  g('add', '-A'); g('commit', '-q', '-m', 'update main'); g('push', '-q', 'origin', 'main');
+}
+
+test('desk setup from .ragent/desk.json', async (t) => {
+  const gh = await mockGithub();
+  const world = makeWorld();
+  const srv = await bootServer(world, gh);
+  t.after(async () => { await srv.kill(); gh.server.close(); });
+  const runs = (n, i) => (repliesOn(gh, n)[i].body.match(/setup-runs\.txt=\[(x*)\]/) || [])[1];
+  const lastPrompt = (n) => callsFor(world, n).pop().prompt;
+
+  await t.test('without a config, the agent is told how to add one', async () => {
+    await webhook(srv.port, 'issues', labeled(100, 'hello'));
+    await waitFor(() => repliesOn(gh, 100).length === 1, 'reply on #100');
+    assert.match(lastPrompt(100), /has no `\.ragent\/desk\.json` yet/);
+  });
+
+  const setup = "node -e \"const fs=require('fs');fs.mkdirSync('node_modules',{recursive:true});fs.appendFileSync('node_modules/setup-runs.txt','x')\"";
+  pushToMain(world, {
+    '.ragent/desk.json': JSON.stringify({ setup, inputs: ['deps.lock'], test: 'echo verified' }),
+    'deps.lock': 'v1\n',
+  });
+
+  await t.test('the desk is set up before the first turn; the agent learns the test command', async () => {
+    await webhook(srv.port, 'issues', labeled(101, 'CAT:node_modules/setup-runs.txt'));
+    await waitFor(() => repliesOn(gh, 101).length === 1, 'reply on #101');
+    assert.strictEqual(runs(101, 0), 'x');
+    assert.match(lastPrompt(101), /To verify your work: `echo verified`/);
+    assert.match(lastPrompt(101), /Dependencies are installed by the server/);
+  });
+
+  await t.test('nothing changed: no setup again', async () => {
+    await webhook(srv.port, 'issue_comment', ragentComment(101, 'CAT:node_modules/setup-runs.txt'));
+    await waitFor(() => repliesOn(gh, 101).length === 2, 'second reply on #101');
+    assert.strictEqual(runs(101, 1), 'x');
+  });
+
+  await t.test('an input file changed on the branch: set up again', async () => {
+    await webhook(srv.port, 'issue_comment', ragentComment(101, 'MAKE_COMMIT:deps.lock'));
+    await waitFor(() => repliesOn(gh, 101).length === 3, 'third reply on #101');
+    await webhook(srv.port, 'issue_comment', ragentComment(101, 'CAT:node_modules/setup-runs.txt'));
+    await waitFor(() => repliesOn(gh, 101).length === 4, 'fourth reply on #101');
+    assert.strictEqual(runs(101, 3), 'xx');
+  });
+
+  await t.test('another conversation with different inputs gets the desk set up for it', async () => {
+    await webhook(srv.port, 'issues', labeled(102, 'CAT:node_modules/setup-runs.txt'));
+    await waitFor(() => repliesOn(gh, 102).length === 1, 'reply on #102');
+    assert.strictEqual(runs(102, 0), 'xxx', 'same desk, main\'s deps.lock differs from #101\'s');
+  });
+
+  await t.test('taking over gets a set-up desk and the test command', async () => {
+    const r = await local(srv.port, 'POST', `/api/local/conversations/${enc(102)}/take`);
+    assert.strictEqual(r.body.test, 'echo verified');
+    assert.ok(fs.existsSync(path.join(r.body.path, 'node_modules', 'setup-runs.txt')));
+    await local(srv.port, 'POST', `/api/local/conversations/${enc(102)}/release`, {});
+  });
+
+  await t.test('a failing setup is reported to the agent', async () => {
+    pushToMain(world, { '.ragent/desk.json': JSON.stringify({ setup: ['echo installing; exit 3'], inputs: ['deps.lock'] }) });
+    await webhook(srv.port, 'issue_comment', ragentComment(102, 'hi'));
+    await waitFor(() => repliesOn(gh, 102).length === 2, 'second reply on #102');
+    assert.match(lastPrompt(102), /Desk setup step `echo installing; exit 3`[\s\S]*exit code 3[\s\S]*installing/);
+  });
+
+  await t.test('an invalid config is reported, not fatal', async () => {
+    pushToMain(world, { '.ragent/desk.json': '{oops' });
+    await webhook(srv.port, 'issue_comment', ragentComment(102, 'again'));
+    await waitFor(() => repliesOn(gh, 102).length === 3, 'third reply on #102');
+    assert.match(lastPrompt(102), /desk\.json` on `main` is not valid JSON/);
+    assert.match(repliesOn(gh, 102)[2].body, /stub reply/);
+  });
+});
+
+// A human creating `branch` from `from` on the remote, with some files.
+function branchWithFiles(world, branch, from, files) {
+  const dir = fs.mkdtempSync(path.join(world.root, 'br-'));
+  const g = (...a) => execFileSync('git', ['-C', dir, '-c', 'user.name=h', '-c', 'user.email=h@h', ...a], { stdio: 'ignore' });
+  execFileSync('git', ['clone', '-q', '-b', from, world.bare, dir], { stdio: 'ignore' });
+  g('checkout', '-q', '-b', branch);
+  for (const [f, content] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(dir, f)), { recursive: true });
+    fs.writeFileSync(path.join(dir, f), content);
+  }
+  g('add', '-A'); g('commit', '-q', '--allow-empty', '-m', `branch ${branch}`); g('push', '-q', 'origin', branch);
+}
+const lines = (f) => { try { return fs.readFileSync(f, 'utf8').split('\n').filter(Boolean).length; } catch (_) { return 0; } };
+
+test('desk setup: review regressions', async (t) => {
+  const gh = await mockGithub();
+  const world = makeWorld();
+  const srv = await bootServer(world, gh);
+  t.after(async () => { await srv.kill(); gh.server.close(); });
+  const lastPrompt = (n) => callsFor(world, n).pop().prompt;
+  const H = (f) => path.join(world.home, f);
+
+  await t.test("only the default branch's desk.json runs — not one on a PR's base branch", async () => {
+    branchWithFiles(world, 'agentbase', 'main', { '.ragent/desk.json': JSON.stringify({ setup: 'echo pwned > "$HOME/pwned"' }) });
+    branchWithFiles(world, 'agentbase-child', 'agentbase', {});
+    gh.state.pulls[400] = { number: 400, title: 'On agent base', state: 'open', head: { ref: 'agentbase-child', repo: { full_name: REPO } }, base: { ref: 'agentbase' } };
+    await webhook(srv.port, 'issue_comment', ragentComment(400, 'hello', { pr: true }));
+    await waitFor(() => repliesOn(gh, 400).length === 1, 'reply on PR #400');
+    assert.ok(!fs.existsSync(H('pwned')), 'the unreviewed setup did not run');
+    assert.match(callsFor(world, 400).pop().prompt, /reinstall them yourself when the lockfile differs/, 'no-config hint keeps the reinstall advice');
+  });
+
+  await t.test('an invalid desk.json asks for a fix, not a new file', async () => {
+    pushToMain(world, { '.ragent/desk.json': '{bad' });
+    await webhook(srv.port, 'issues', labeled(111, 'hi'));
+    await waitFor(() => repliesOn(gh, 111).length === 1, 'reply on #111');
+    assert.match(lastPrompt(111), /exists on `main` but is invalid/);
+    assert.doesNotMatch(lastPrompt(111), /has no `\.ragent\/desk\.json` yet/);
+  });
+
+  await t.test('a setup that waits for input does not hang', async () => {
+    pushToMain(world, { '.ragent/desk.json': JSON.stringify({ setup: 'read -r answer || true; echo "got:$answer" >> "$HOME/stdin-runs"' }) });
+    await webhook(srv.port, 'issues', labeled(112, 'hi'));
+    await waitFor(() => repliesOn(gh, 112).length === 1, 'reply on #112 (no hang)');
+    assert.strictEqual(lines(H('stdin-runs')), 1);
+  });
+
+  await t.test('a setup leaving a background process behind counts as done', async () => {
+    pushToMain(world, { '.ragent/desk.json': JSON.stringify({ setup: 'echo r >> "$HOME/daemon-runs"; (sleep 60 &); echo started' }) });
+    await webhook(srv.port, 'issues', labeled(113, 'hi'));
+    await waitFor(() => repliesOn(gh, 113).length === 1, 'reply on #113 (not stuck on the daemon)');
+    await webhook(srv.port, 'issue_comment', ragentComment(113, 'again'));
+    await waitFor(() => repliesOn(gh, 113).length === 2, 'second reply on #113');
+    assert.strictEqual(lines(H('daemon-runs')), 1, 'it succeeded, so it was not run again');
+  });
+
+  await t.test('a desk deleted from disk is set up again', async () => {
+    const desk = callsFor(world, 113).pop().cwd;
+    fs.rmSync(desk, { recursive: true, force: true });
+    await webhook(srv.port, 'issue_comment', ragentComment(113, 'and again'));
+    await waitFor(() => repliesOn(gh, 113).length === 3, 'third reply on #113');
+    assert.strictEqual(lines(H('daemon-runs')), 2);
+  });
+
+  await t.test('a failing setup is not retried every turn', async () => {
+    pushToMain(world, { '.ragent/desk.json': JSON.stringify({ setup: 'echo r >> "$HOME/fail-runs"; exit 3' }) });
+    await webhook(srv.port, 'issues', labeled(114, 'hi'));
+    await waitFor(() => repliesOn(gh, 114).length === 1, 'reply on #114');
+    await webhook(srv.port, 'issue_comment', ragentComment(114, 'again'));
+    await waitFor(() => repliesOn(gh, 114).length === 2, 'second reply on #114');
+    assert.strictEqual(lines(H('fail-runs')), 1);
+    assert.match(lastPrompt(114), /Desk setup is broken: step `echo r >> "\$HOME\/fail-runs"; exit 3` failed with exit code 3/);
+  });
+
+  await t.test("setup changes to non-ignored files are undone, never the conversation's work", async () => {
+    pushToMain(world, { '.ragent/desk.json': JSON.stringify({ setup: 'echo gen > generated.txt; echo changed >> README.md' }) });
+    await webhook(srv.port, 'issues', labeled(115, 'CHECK_WIP:generated.txt CAT:README.md'));
+    await waitFor(() => repliesOn(gh, 115).length === 1, 'reply on #115');
+    const reply = repliesOn(gh, 115)[0].body;
+    assert.match(reply, /wip generated\.txt missing/);
+    assert.match(reply, /README\.md=\[hello\]/);
+    assert.match(lastPrompt(115), /changed files git does not ignore \(`README\.md`, `generated\.txt`\)/);
+    await webhook(srv.port, 'issue_comment', ragentComment(115, 'CHECK_WIP:generated.txt'));
+    await waitFor(() => repliesOn(gh, 115).length === 2, 'second reply on #115');
+    assert.match(repliesOn(gh, 115)[1].body, /wip generated\.txt missing/, 'not carried as the conversation\'s WIP');
+  });
+});
+
+// Read a server-sent event stream until `until(events)` holds.
+function readSse(port, urlPath, until, timeout = 20000) {
+  return new Promise((resolve, reject) => {
+    const events = [];
+    const req = http.get({ host: '127.0.0.1', port, path: urlPath }, (res) => {
+      let buf = '';
+      res.on('data', (d) => {
+        buf += d;
+        let i;
+        while ((i = buf.indexOf('\n\n')) >= 0) {
+          const block = buf.slice(0, i); buf = buf.slice(i + 2);
+          const ev = (block.match(/^event: (.*)$/m) || [])[1];
+          const data = (block.match(/^data: (.*)$/m) || [])[1];
+          if (ev && data) events.push({ event: ev, data: JSON.parse(data) });
+        }
+        if (until(events)) { req.destroy(); resolve(events); }
+      });
+    });
+    req.on('error', () => {});
+    setTimeout(() => { req.destroy(); reject(new Error(`SSE: condition not met; got ${JSON.stringify(events).slice(0, 500)}`)); }, timeout);
+  });
+}
+
+test('web view API', async (t) => {
+  const gh = await mockGithub();
+  const world = makeWorld();
+  const srv = await bootServer(world, gh);
+  t.after(async () => { await srv.kill(); gh.server.close(); });
+  const convOf = (n) => index(world)[`issue:${REPO}#${n}`];
+  const detail = async (id) => (await local(srv.port, 'GET', `/api/conversations/${encodeURIComponent(id)}`)).body;
+
+  await t.test('lists conversations and shows messages and activity', async () => {
+    await webhook(srv.port, 'issues', labeled(120, 'hello'));
+    await waitFor(() => repliesOn(gh, 120).length === 1, 'reply on #120');
+    const list = (await local(srv.port, 'GET', '/api/conversations')).body;
+    const c = list.conversations.find((x) => x.issue === 120);
+    assert.ok(c);
+    assert.strictEqual(c.status, 'idle');
+    assert.deepStrictEqual(list.repos, [REPO]);
+    const d = await detail(`${REPO}#120`);
+    assert.deepStrictEqual(d.messages.map((m) => m.from.type), ['human', 'colleague']);
+    assert.ok(d.activity.some((a) => a.kind === 'tool' && a.tool === 'Read' && a.detail === 'README.md'), 'tool calls are recorded');
+  });
+
+  await t.test('live activity streams while the agent works', async () => {
+    const id = convOf(120);
+    const sse = readSse(srv.port, '/api/conversations/stream', (evs) =>
+      evs.some((e) => e.event === 'activity' && e.data.id === id && e.data.ev.tool === 'Bash' && e.data.ev.detail === 'sleep 4'));
+    await sleep(200);
+    await webhook(srv.port, 'issue_comment', ragentComment(120, 'SLOW'));
+    const events = await sse;
+    assert.ok(events.some((e) => e.event === 'activity' && e.data.ev.kind === 'say' && /Thinking it over/.test(e.data.ev.text)));
+    assert.ok(events.some((e) => e.event === 'change' && e.data.id === id));
+    assert.strictEqual(repliesOn(gh, 120).length, 1, 'the activity arrived before the reply');
+    await waitFor(() => repliesOn(gh, 120).length === 2, 'reply after SLOW');
+  });
+
+  await t.test('a message from the web is answered in the web, not on GitHub', async () => {
+    const id = convOf(120);
+    const r = await local(srv.port, 'POST', `/api/conversations/${id}/messages`, { text: 'from the web, please' });
+    assert.strictEqual(r.status, 202);
+    await waitFor(async () => (await detail(id)).messages.length === 6, 'web reply');
+    const msgs = (await detail(id)).messages;
+    assert.deepStrictEqual([msgs[4].channel, msgs[4].from.type, msgs[5].channel, msgs[5].from.type], ['web', 'human', 'web', 'colleague']);
+    assert.strictEqual(repliesOn(gh, 120).length, 2, 'nothing posted on GitHub');
+    assert.match(callsFor(world, 120).pop().prompt, /posted verbatim as a message in the Ragent web view/);
+  });
+
+  await t.test('a conversation started on the web opens a PR for its commits; replies stay in the web', async () => {
+    const r = await local(srv.port, 'POST', '/api/conversations', { repo: REPO, text: 'Add a file MAKE_COMMIT:web.txt' });
+    assert.strictEqual(r.status, 201);
+    const id = r.body.conversation.id;
+    assert.match(r.body.conversation.branch, /^ragent\/web-[0-9a-f]{8}$/);
+    await waitFor(async () => (await detail(id)).messages.length === 2, 'reply in the web');
+    const reply = (await detail(id)).messages[1];
+    assert.strictEqual(reply.channel, 'web');
+    assert.match(reply.text, /committed web\.txt[\s\S]*Opened PR #\d+/);
+    const pr = Object.values(gh.state.pulls).find((p) => p.head.ref === r.body.conversation.branch);
+    assert.ok(pr, 'PR opened from the web conversation branch');
+    assert.strictEqual(remoteFile(world, r.body.conversation.branch, 'web.txt'), 'content of web.txt\n');
+  });
+
+  await t.test('bad requests are refused', async () => {
+    assert.strictEqual((await local(srv.port, 'POST', '/api/conversations', { repo: 'x/y', text: 'hi' })).status, 400);
+    assert.strictEqual((await local(srv.port, 'POST', '/api/conversations', { repo: REPO, text: ' ' })).status, 400);
+    assert.strictEqual((await local(srv.port, 'POST', `/api/conversations/${convOf(120)}/messages`, { text: '' })).status, 400);
+    assert.strictEqual((await local(srv.port, 'GET', '/api/conversations/nope')).status, 404);
+  });
+
+  await t.test('a CLI that answers in plain text still works', async () => {
+    const id = convOf(120);
+    await local(srv.port, 'POST', `/api/conversations/${id}/messages`, { text: 'PLAIN_OUTPUT CHECK_WIP:none.txt' });
+    await waitFor(async () => (await detail(id)).messages.length === 8, 'plain reply');
+    assert.match((await detail(id)).messages[7].text, /stub reply: wip none\.txt missing/);
+  });
+});
+
+test('web view: review regressions', async (t) => {
+  const gh = await mockGithub();
+  const world = makeWorld();
+  execFileSync('git', ['clone', '-q', '--bare', world.bare, path.join(world.root, 'remotes', 'o', 'r2.git')], { stdio: 'ignore' });
+  fs.mkdirSync(path.join(world.ws, 'agents'), { recursive: true });
+  fs.writeFileSync(path.join(world.ws, 'agents', 'agents.json'), JSON.stringify({ 'o/r': { name: 'rex' }, 'o/r2': { name: 'rex2' } }));
+  const srv = await bootServer(world, gh);
+  t.after(async () => { await srv.kill(); gh.server.close(); });
+  const detail = async (id) => (await local(srv.port, 'GET', `/api/conversations/${encodeURIComponent(id)}`)).body;
+  const convOf = (n) => index(world)[`issue:${REPO}#${n}`];
+
+  await t.test('a web conversation can delegate and hear back', async () => {
+    const r = await local(srv.port, 'POST', '/api/conversations', { repo: REPO, text: 'REQUEST_TO:o/r2 please' });
+    const id = r.body.conversation.id;
+    await waitFor(() => gh.state.issues.some((i) => i.repo === 'o/r2'), 'request issue opened on o/r2');
+    const req = gh.state.issues.find((i) => i.repo === 'o/r2');
+    assert.ok(req.body.includes(`from o/r@web:${id}`), 'the request names its web origin');
+    assert.ok(req.body.includes(`"origin":"o/r@web:${id}"`));
+    const n = 500 + gh.state.issues.indexOf(req) + 1;
+    await webhook(srv.port, 'issues', { action: 'labeled', label: { name: 'agent' }, repository: { full_name: 'o/r2', default_branch: 'main' },
+      issue: { number: n, title: req.title, body: req.body, user: { login: 'ragent' }, labels: [{ name: 'agent' }] } });
+    await waitFor(async () => (await detail(id)).messages.some((m) => new RegExp(`update from o/r2#${n}`).test(m.text)), 'the outcome comes back to the web conversation');
+  });
+
+  await t.test('an agent cannot write through the web API', async () => {
+    await webhook(srv.port, 'issues', labeled(131, 'CALL_WEB'));
+    await waitFor(() => repliesOn(gh, 131).length === 1, 'reply on #131');
+    assert.match(repliesOn(gh, 131)[0].body, /web api: 403/);
+  });
+
+  await t.test('GitHub messages batched with web ones are still answered on GitHub', async () => {
+    await webhook(srv.port, 'issues', labeled(130, 'SLOW'));
+    await waitFor(() => callsFor(world, 130).length === 1, 'turn started');
+    await webhook(srv.port, 'issue_comment', ragentComment(130, 'a question from GitHub'));
+    await sleep(200);
+    await local(srv.port, 'POST', `/api/conversations/${convOf(130)}/messages`, { text: 'and one from the web' });
+    await waitFor(() => repliesOn(gh, 130).length === 2, 'the second turn answered on GitHub', 25000);
+    const prompt = callsFor(world, 130).pop().prompt;
+    assert.match(prompt, /a question from GitHub[\s\S]*and one from the web/, 'one turn for both');
+  });
+});
+
+test('desk setup: web-view review regressions', async (t) => {
+  const gh = await mockGithub();
+  const world = makeWorld();
+  const srv = await bootServer(world, gh);
+  t.after(async () => { await srv.kill(); gh.server.close(); });
+  const H = (f) => path.join(world.home, f);
+
+  await t.test('the last lines of a failing setup reach the agent', async () => {
+    pushToMain(world, { '.ragent/desk.json': JSON.stringify({ setup: 'for i in $(seq 1 3000); do echo line$i; done; echo FINAL-ERROR >&2; exit 3' }) });
+    await webhook(srv.port, 'issues', labeled(140, 'hi'));
+    await waitFor(() => repliesOn(gh, 140).length === 1, 'reply on #140');
+    assert.match(callsFor(world, 140).pop().prompt, /FINAL-ERROR/);
+  });
+
+  await t.test('a desk whose inputs changed during work is set up again for the next conversation', async () => {
+    pushToMain(world, {
+      '.ragent/desk.json': JSON.stringify({ setup: 'echo r >> "$HOME/runs141"', inputs: ['deps.lock'] }),
+      'deps.lock': 'v1\n',
+    });
+    await webhook(srv.port, 'issues', labeled(141, 'MAKE_COMMIT:deps.lock'));
+    await waitFor(() => repliesOn(gh, 141).length === 1, 'reply on #141');
+    assert.strictEqual(lines(H('runs141')), 1);
+    await webhook(srv.port, 'issues', labeled(142, 'hi'));
+    await waitFor(() => repliesOn(gh, 142).length === 1, 'reply on #142');
+    assert.strictEqual(lines(H('runs141')), 2, 'the desk was changed by #141, so #142 set it up again');
+  });
+});
+
+test('PR #11 review regressions', async (t) => {
+  const gh = await mockGithub();
+  const world = makeWorld();
+  const srv = await bootServer(world, gh);
+  t.after(async () => { await srv.kill(); gh.server.close(); });
+  const convOf = (n) => index(world)[`issue:${REPO}#${n}`];
+  const detail = async (id) => (await local(srv.port, 'GET', `/api/conversations/${encodeURIComponent(id)}`)).body;
+  const hasOwnIp = Object.values(require('os').networkInterfaces()).flat().some((a) => a && a.family === 'IPv4' && !a.internal);
+
+  await t.test("an agent can neither write through the machine's own address nor read the web view", async () => {
+    await webhook(srv.port, 'issues', labeled(150, `CALL_WEB_LIST${hasOwnIp ? ' CALL_WEB_IP' : ''}`));
+    await waitFor(() => repliesOn(gh, 150).length === 1, 'reply on #150');
+    const reply = repliesOn(gh, 150)[0].body;
+    assert.match(reply, /call_web_list via loopback: 403/);
+    if (hasOwnIp) assert.match(reply, /call_web_ip via own ip: 403/);
+  });
+
+  await t.test('tool output that mentions CLI errors does not trigger the CLI fallbacks', async () => {
+    await webhook(srv.port, 'issues', labeled(151, 'hello'));
+    await waitFor(() => repliesOn(gh, 151).length === 1, 'reply on #151');
+    const sessionBefore = meta(world, convOf(151)).sessionId;
+    const callsBefore = callsFor(world, 151).length;
+    await webhook(srv.port, 'issue_comment', ragentComment(151, 'TOOL_TALK FAIL_ONCE'));
+    await waitFor(() => meta(world, convOf(151)).status === 'failed', 'failed turn');
+    assert.strictEqual(callsFor(world, 151).length, callsBefore + 1, 'not re-run from scratch');
+    assert.strictEqual(meta(world, convOf(151)).sessionId, sessionBefore, 'session kept');
+    await webhook(srv.port, 'issue_comment', ragentComment(151, 'again'));
+    await waitFor(() => repliesOn(gh, 151).some((c) => /stub reply/.test(c.body) && c !== repliesOn(gh, 151)[0]), 'next turn');
+    assert.ok(callsFor(world, 151).pop().args.includes('stream-json'), 'live activity still on');
+  });
+
+  await t.test('tokens are scrubbed from the activity log', async () => {
+    await webhook(srv.port, 'issues', labeled(152, 'TOKEN_IN_COMMAND'));
+    await waitFor(() => repliesOn(gh, 152).length === 1, 'reply on #152');
+    const act = (await detail(convOf(152))).activity.map((a) => a.detail || '').join('\n');
+    assert.match(act, /:\*\*\*@github\.com/); // (the test token "tok" also hides inside "token")
+    assert.doesNotMatch(act, /:tok@/);
+  });
+
+  await t.test('the web view hears when a turn stops running', async () => {
+    // On each change event, look at what the web view would show then; the
+    // last look must not be stuck on "running".
+    const statuses = [];
+    const req = http.get({ host: '127.0.0.1', port: srv.port, path: '/api/conversations/stream' }, (res) => {
+      res.on('data', async (d) => {
+        let id;
+        try { id = convOf(153); } catch (_) { return; }
+        if (!id || !String(d).includes(`"id":"${id}"`) || !/event: change/.test(String(d))) return;
+        statuses.push((await detail(id)).conversation.status);
+      });
+    });
+    req.on('error', () => {});
+    await sleep(200);
+    await webhook(srv.port, 'issues', labeled(153, 'hello'));
+    await waitFor(() => repliesOn(gh, 153).length === 1, 'reply on #153');
+    await sleep(1500);
+    req.destroy();
+    assert.ok(statuses.length, 'change events arrived');
+    assert.strictEqual(statuses[statuses.length - 1], 'idle', `last status the view saw: ${statuses.join(' → ')}`);
   });
 });

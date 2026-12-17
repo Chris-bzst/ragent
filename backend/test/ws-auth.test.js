@@ -59,6 +59,8 @@ test('with Basic Auth configured', async (t) => {
 
   await t.test('HTTP without credentials is refused', async () => {
     assert.strictEqual((await get(srv.port, '/')).statusCode, 401);
+    assert.strictEqual((await get(srv.port, '/api/conversations')).statusCode, 401, 'the web view API too');
+    assert.strictEqual((await get(srv.port, '/api/conversations/stream')).statusCode, 401);
   });
   await t.test('terminal WebSocket without credentials is refused', async () => {
     assert.strictEqual(await tryWs(srv.port, '/', {}), 401);

@@ -8,11 +8,16 @@
 //   CHECK_WIP:<file>     report whether <file> exists in the working tree
 //   CAT:<file>           print <file>
 //   CALL_LOCAL           call the local API from a child process; report the status
+//   CALL_WEB             POST to the web API from a child process; report the status
+//   REQUEST_TO:<repo>    end the reply with a ragent-request block to <repo>
 //   INSTALL              "install a dependency": write node_modules/dep.txt (git-ignored)
 //   CHECK_DEPS           report whether node_modules/dep.txt exists
 //   SLOW                 sleep 4s before answering (to kill the server mid-turn)
 //   FAIL_ONCE            exit 1 the first time it is seen (per $HOME)
 //   FAIL                 exit 1 (after SLOW, if both)
+//   PLAIN_OUTPUT         answer in plain text even when asked for stream-json
+// With --output-format stream-json (and no PLAIN_OUTPUT) it speaks that
+// format: a tool call as it starts, then the reply as the final `result`.
 // Sessions: --session-id creates $HOME/stub-sessions/<id>; --resume fails
 // like the real CLI when that file is missing.
 const fs = require('fs');
@@ -43,6 +48,10 @@ process.stdin.on('end', async () => {
   }
   if (sid) fs.writeFileSync(path.join(sessions, sid), 'x');
   const newPart = prompt.split('--- NEW MESSAGES')[1] || '';
+  const stream = args.includes('stream-json') && !/\bPLAIN_OUTPUT\b/.test(newPart);
+  const emit = (m) => { if (stream) process.stdout.write(JSON.stringify(m) + '\n'); };
+  emit({ type: 'system', subtype: 'init', session_id: sid });
+  emit({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Read', input: { file_path: 'README.md' } }] } });
   const said = [];
   for (const m of newPart.matchAll(/REPORT:([\w.-]+)/g)) {
     said.push(`${m[1]} ${fs.existsSync(m[1]) ? 'present' : 'absent'} at start`);
@@ -80,21 +89,52 @@ process.stdin.on('end', async () => {
     const code = `require('http').get('http://127.0.0.1:${port}/api/local/conversations', (r) => { process.stdout.write(String(r.statusCode)); r.resume(); }).on('error', (e) => process.stdout.write('error ' + e.message))`;
     said.push(`local api: ${execFileSync(process.execPath, ['-e', code], { encoding: 'utf8' })}`);
   }
+  for (const [marker, method, pathName, useOwnIp] of [
+    ['CALL_WEB_IP', 'POST', '/api/conversations/nope/messages', true],
+    ['CALL_WEB_LIST', 'GET', '/api/conversations', false],
+  ]) {
+    if (!new RegExp(`\\b${marker}\\b`).test(newPart)) continue;
+    const port = fs.readFileSync(path.join(home, 'server-port'), 'utf8').trim();
+    const ip = useOwnIp ? Object.values(require('os').networkInterfaces()).flat().find((a) => a && a.family === 'IPv4' && !a.internal) : null;
+    const host = ip ? ip.address : '127.0.0.1';
+    const code = `const r=require('http').request({host:'${host}',port:${port},path:'${pathName}',method:'${method}',headers:{'content-type':'application/json'}},(res)=>{process.stdout.write(String(res.statusCode));res.resume();});r.on('error',(e)=>process.stdout.write('error '+e.message));r.end(${method === 'POST' ? `'{"text":"x"}'` : ''})`;
+    said.push(`${marker.toLowerCase()} via ${ip ? 'own ip' : 'loopback'}: ${execFileSync(process.execPath, ['-e', code], { encoding: 'utf8' })}`);
+  }
+  if (/\bTOOL_TALK\b/.test(newPart)) {
+    // Tool output that merely mentions what the server watches for in CLI errors.
+    emit({ type: 'user', message: { content: [{ type: 'tool_result', content: 'No conversation found with session ID: x; error: unknown option \'--verbose\'' }] } });
+  }
+  if (/\bTOKEN_IN_COMMAND\b/.test(newPart)) {
+    emit({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Bash', input: { command: 'git push https://x-access-token:tok@github.com/o/r HEAD' } }] } });
+  }
+  if (/\bCALL_WEB\b/.test(newPart)) {
+    const port = fs.readFileSync(path.join(home, 'server-port'), 'utf8').trim();
+    const code = `const r=require('http').request({host:'127.0.0.1',port:${port},path:'/api/conversations/nope/messages',method:'POST',headers:{'content-type':'application/json'}},(res)=>{process.stdout.write(String(res.statusCode));res.resume();});r.on('error',(e)=>process.stdout.write('error '+e.message));r.end('{"text":"x"}')`;
+    said.push(`web api: ${execFileSync(process.execPath, ['-e', code], { encoding: 'utf8' })}`);
+  }
   if (/\bINSTALL\b/.test(newPart)) {
     fs.mkdirSync('node_modules', { recursive: true });
     fs.writeFileSync('node_modules/dep.txt', 'dep\n');
     said.push('installed deps');
   }
   if (/\bCHECK_DEPS\b/.test(newPart)) said.push(fs.existsSync('node_modules/dep.txt') ? 'deps present' : 'deps absent');
-  for (const m of newPart.matchAll(/CAT:([\w.-]+)/g)) {
+  for (const m of newPart.matchAll(/CAT:([\w./-]+)/g)) {
     said.push(`${m[1]}=[${fs.existsSync(m[1]) ? fs.readFileSync(m[1], 'utf8').trim() : ''}]`);
   }
-  if (/\bSLOW\b/.test(newPart)) await new Promise((r) => setTimeout(r, 4000));
+  if (/\bSLOW\b/.test(newPart)) {
+    emit({ type: 'assistant', message: { content: [{ type: 'text', text: 'Thinking it over slowly.' }, { type: 'tool_use', name: 'Bash', input: { command: 'sleep 4' } }] } });
+    await new Promise((r) => setTimeout(r, 4000));
+  }
   if (/\bFAIL_ONCE\b/.test(newPart) && !fs.existsSync(path.join(home, 'failed-once'))) {
     fs.writeFileSync(path.join(home, 'failed-once'), '');
     process.stderr.write('stub: failing once\n');
     process.exit(1);
   }
   if (/\bFAIL\b/.test(newPart)) { process.stderr.write('stub: asked to fail\n'); process.exit(1); }
-  process.stdout.write(`stub reply: ${said.join(', ') || 'answered'}\n`);
+  let reply = `stub reply: ${said.join(', ') || 'answered'}`;
+  for (const m of newPart.matchAll(/REQUEST_TO:([\w.-]+\/[\w.-]+)/g)) {
+    reply += `\n\n\`\`\`ragent-request\n${JSON.stringify({ repo: m[1], title: 'Need a hand', body: 'Please do the thing.' })}\n\`\`\``;
+  }
+  if (stream) emit({ type: 'result', subtype: 'success', is_error: false, result: reply });
+  else process.stdout.write(`${reply}\n`);
 });

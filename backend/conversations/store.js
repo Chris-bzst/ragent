@@ -1,4 +1,5 @@
 const fs = require('fs');
+const { EventEmitter } = require('events');
 const path = require('path');
 const crypto = require('crypto');
 
@@ -9,6 +10,7 @@ const crypto = require('crypto');
 //   <root>/index.json              "issue:owner/repo#5" / "pr:owner/repo#7" → conversation id
 //   <root>/<id>/meta.json          state of the conversation
 //   <root>/<id>/messages.jsonl     append-only message log
+//   <root>/<id>/activity.jsonl     what the agent did in its latest turn (tool calls)
 //
 // Messages from people and other agents are "inbound"; the colleague's own
 // replies are logged too (from.type 'colleague') but never make work. A
@@ -27,8 +29,12 @@ function readJson(file, fallback) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch (_) { return fallback; }
 }
 
-class ConversationStore {
+// Emits 'change' (id) whenever a conversation's state or messages change,
+// and 'activity' (id, event) as the agent works — the web view listens.
+class ConversationStore extends EventEmitter {
   constructor(root) {
+    super();
+    this.setMaxListeners(0);
     this.root = root;
     fs.mkdirSync(root, { recursive: true });
     this.indexPath = path.join(root, 'index.json');
@@ -96,6 +102,7 @@ class ConversationStore {
     if (!meta) throw new Error(`conversation not found: ${id}`);
     const next = { ...meta, ...patch, id, updatedAt: new Date().toISOString() };
     writeJsonAtomic(path.join(this._dir(id), 'meta.json'), next);
+    this.emit('change', id);
     return next;
   }
 
@@ -121,6 +128,25 @@ class ConversationStore {
     return raw.split('\n').filter(Boolean).map((l) => {
       try { return JSON.parse(l); } catch (_) { return null; }
     }).filter((m) => m && m.seq > afterSeq);
+  }
+
+  // The latest turn's activity, kept to the last `max` events.
+  resetActivity(id) {
+    fs.writeFileSync(path.join(this._dir(id), 'activity.jsonl'), '');
+  }
+
+  appendActivity(id, ev) {
+    const record = { ts: new Date().toISOString(), ...ev };
+    fs.appendFileSync(path.join(this._dir(id), 'activity.jsonl'), JSON.stringify(record) + '\n');
+    this.emit('activity', id, record);
+    return record;
+  }
+
+  activity(id, max = 200) {
+    let raw = '';
+    try { raw = fs.readFileSync(path.join(this._dir(id), 'activity.jsonl'), 'utf8'); } catch (_) { return []; }
+    const all = raw.split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l); } catch (_) { return null; } }).filter(Boolean);
+    return all.slice(-max);
   }
 
   list() {

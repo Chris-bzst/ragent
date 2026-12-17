@@ -10,7 +10,7 @@ const { execFileSync } = require('child_process');
 // virtualenvs, build caches) stay, so installed dependencies are reused.
 // Desks never move: tools that write absolute paths (virtualenvs) keep working.
 //
-//   <root>/<owner-repo>/desks.json   [{ name, path, conv, lastConv, pinned }]
+//   <root>/<owner-repo>/desks.json   [{ name, repo, conv, lastConv, pinned, setupFingerprint }]
 //   <root>/<owner-repo>/desk-<n>/    a git worktree of the repo's cache clone
 //
 // `conv` is the conversation holding the desk (a running turn, or a person
@@ -72,6 +72,8 @@ class DeskPool {
       fs.rmSync(d.path, { recursive: true, force: true });
       fs.mkdirSync(path.dirname(d.path), { recursive: true });
       git(cacheDir, 'worktree', 'add', '--detach', d.path, startRef);
+      d.setupFingerprint = null; // a fresh checkout: nothing installed
+      d.setupFailure = null;
     }
     d.conv = convId;
     d.lastConv = convId;
@@ -104,8 +106,31 @@ class DeskPool {
     fs.rmSync(d.path, { recursive: true, force: true });
     try { git(cacheDir, 'worktree', 'prune'); } catch (_) {}
     git(cacheDir, 'worktree', 'add', '--detach', d.path, startRef);
+    d.setupFingerprint = null; // its installed dependencies went with it
+    d.setupFailure = null;
     this._save(repo, desks);
     return { ...d };
+  }
+
+  // What the desk's ignored files were last set up from (see the server's
+  // desk setup): the setup is skipped while this still matches.
+  setFingerprint(repo, convId, fingerprint, config) {
+    const desks = this._load(repo);
+    const d = desks.find((x) => x.conv === convId);
+    if (!d) return;
+    d.setupFingerprint = fingerprint || null;
+    d.setupConfig = fingerprint ? (config || d.setupConfig || null) : null;
+    if (fingerprint) d.setupFailure = null;
+    this._save(repo, desks);
+  }
+
+  // The last failed setup ({ fp, at, cmd, code, out }), to back off retries.
+  setSetupFailure(repo, convId, failure) {
+    const desks = this._load(repo);
+    const d = desks.find((x) => x.conv === convId);
+    if (!d) return;
+    d.setupFailure = failure || null;
+    this._save(repo, desks);
   }
 
   setPinned(repo, convId, pinned) {
