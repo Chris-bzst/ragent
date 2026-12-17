@@ -42,3 +42,10 @@ test('tool summaries are short and single-line', () => {
   assert.strictEqual(summarizeTool('Grep', { pattern: 'foo\nbar' }), 'foo bar');
   assert.ok(summarizeTool('X', { blob: 'y'.repeat(500) }).length <= 160);
 });
+
+test('not asked for stream-json: JSON-looking lines are just text', () => {
+  const p = new StreamParser(null, { streaming: false });
+  p.push('Set this in package.json:\n{"type": "module"}\n');
+  p.end();
+  assert.strictEqual(p.output(), 'Set this in package.json:\n{"type": "module"}\n');
+});

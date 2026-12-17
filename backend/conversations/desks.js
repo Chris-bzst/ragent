@@ -114,11 +114,12 @@ class DeskPool {
 
   // What the desk's ignored files were last set up from (see the server's
   // desk setup): the setup is skipped while this still matches.
-  setFingerprint(repo, convId, fingerprint) {
+  setFingerprint(repo, convId, fingerprint, config) {
     const desks = this._load(repo);
     const d = desks.find((x) => x.conv === convId);
     if (!d) return;
     d.setupFingerprint = fingerprint || null;
+    d.setupConfig = fingerprint ? (config || d.setupConfig || null) : null;
     if (fingerprint) d.setupFailure = null;
     this._save(repo, desks);
   }

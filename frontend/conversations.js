@@ -140,7 +140,13 @@
     }
     if (activity.length || c.status === 'running') t.append(activityBox(c, activity));
 
-    const input = el('textarea', { rows: 2, placeholder: c.status === 'running' ? 'Write to it — it reads this after the current turn' : 'Write to it…' });
+    // The pane is rebuilt on every update: keep what is being typed.
+    const prev = document.querySelector('#pane .composer textarea');
+    const draft = prev && prev.dataset.conv === c.id
+      ? { value: prev.value, focused: document.activeElement === prev, start: prev.selectionStart, end: prev.selectionEnd }
+      : null;
+    const input = el('textarea', { rows: 2, 'data-conv': c.id, placeholder: c.status === 'running' ? 'Write to it — it reads this after the current turn' : 'Write to it…' });
+    if (draft) input.value = draft.value;
     const send = el('button', { class: 'primary', onclick: () => submit(input, send) }, 'Send');
     input.addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) submit(input, send); });
     const composer = el('div', { class: 'composer' }, el('div', { style: 'flex:1' }, input,
@@ -148,6 +154,7 @@
 
     $('#pane').replaceChildren(head, t, composer);
     t.scrollTop = keepScroll !== null ? keepScroll : t.scrollHeight;
+    if (draft && draft.focused) { input.focus(); input.setSelectionRange(draft.start, draft.end); }
   }
 
   function activityBox(c, activity) {

@@ -18,7 +18,10 @@ function summarizeTool(name, input) {
 }
 
 class StreamParser {
-  constructor(onEvent) {
+  // streaming: whether claude was asked for stream-json. If not, the output
+  // is plain text whatever it looks like (a line of it may well be JSON).
+  constructor(onEvent, { streaming = true } = {}) {
+    this.streaming = streaming;
     this.onEvent = onEvent || (() => {});
     this.buf = '';
     this.raw = '';
@@ -44,6 +47,7 @@ class StreamParser {
   }
 
   _line(line) {
+    if (!this.streaming) return;
     const t = line.trim();
     if (!t.startsWith('{')) return;
     let m;
@@ -67,6 +71,7 @@ class StreamParser {
   // The agent's final message: the `result`, or the whole output when it
   // was not stream-json.
   output() {
+    if (!this.streaming) return this.raw;
     if (this.result !== null) return this.result;
     return this.sawJson ? '' : this.raw;
   }

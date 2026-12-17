@@ -8,6 +8,8 @@
 //   CHECK_WIP:<file>     report whether <file> exists in the working tree
 //   CAT:<file>           print <file>
 //   CALL_LOCAL           call the local API from a child process; report the status
+//   CALL_WEB             POST to the web API from a child process; report the status
+//   REQUEST_TO:<repo>    end the reply with a ragent-request block to <repo>
 //   INSTALL              "install a dependency": write node_modules/dep.txt (git-ignored)
 //   CHECK_DEPS           report whether node_modules/dep.txt exists
 //   SLOW                 sleep 4s before answering (to kill the server mid-turn)
@@ -87,6 +89,11 @@ process.stdin.on('end', async () => {
     const code = `require('http').get('http://127.0.0.1:${port}/api/local/conversations', (r) => { process.stdout.write(String(r.statusCode)); r.resume(); }).on('error', (e) => process.stdout.write('error ' + e.message))`;
     said.push(`local api: ${execFileSync(process.execPath, ['-e', code], { encoding: 'utf8' })}`);
   }
+  if (/\bCALL_WEB\b/.test(newPart)) {
+    const port = fs.readFileSync(path.join(home, 'server-port'), 'utf8').trim();
+    const code = `const r=require('http').request({host:'127.0.0.1',port:${port},path:'/api/conversations/nope/messages',method:'POST',headers:{'content-type':'application/json'}},(res)=>{process.stdout.write(String(res.statusCode));res.resume();});r.on('error',(e)=>process.stdout.write('error '+e.message));r.end('{"text":"x"}')`;
+    said.push(`web api: ${execFileSync(process.execPath, ['-e', code], { encoding: 'utf8' })}`);
+  }
   if (/\bINSTALL\b/.test(newPart)) {
     fs.mkdirSync('node_modules', { recursive: true });
     fs.writeFileSync('node_modules/dep.txt', 'dep\n');
@@ -106,7 +113,10 @@ process.stdin.on('end', async () => {
     process.exit(1);
   }
   if (/\bFAIL\b/.test(newPart)) { process.stderr.write('stub: asked to fail\n'); process.exit(1); }
-  const reply = `stub reply: ${said.join(', ') || 'answered'}`;
+  let reply = `stub reply: ${said.join(', ') || 'answered'}`;
+  for (const m of newPart.matchAll(/REQUEST_TO:([\w.-]+\/[\w.-]+)/g)) {
+    reply += `\n\n\`\`\`ragent-request\n${JSON.stringify({ repo: m[1], title: 'Need a hand', body: 'Please do the thing.' })}\n\`\`\``;
+  }
   if (stream) emit({ type: 'result', subtype: 'success', is_error: false, result: reply });
   else process.stdout.write(`${reply}\n`);
 });

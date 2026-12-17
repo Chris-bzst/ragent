@@ -45,8 +45,8 @@ function mockGithub() {
       const p = u.pathname;
       const j = body ? JSON.parse(body) : {};
       let m;
-      if (req.method === 'GET' && p === `/repos/${REPO}`) return send(200, { default_branch: 'main' });
-      if ((m = p.match(/^\/repos\/o\/r\/issues\/(\d+)\/comments$/))) {
+      if (req.method === 'GET' && /^\/repos\/[^/]+\/[^/]+$/.test(p)) return send(200, { default_branch: 'main' });
+      if ((m = p.match(/^\/repos\/[^/]+\/[^/]+\/issues\/(\d+)\/comments$/))) {
         const n = Number(m[1]);
         if (req.method === 'GET') return send(200, state.comments[n] || []);
         const c = { id: state.nextComment++, user: { login: 'ragent-bot' }, body: j.body, created_at: new Date().toISOString() };
@@ -68,10 +68,10 @@ function mockGithub() {
         const pr = state.pulls[Number(m[1])];
         return pr ? send(200, pr) : send(404, {});
       }
-      if ((m = p.match(/^\/repos\/o\/r\/issues\/(\d+)$/)) && req.method === 'GET') {
+      if ((m = p.match(/^\/repos\/[^/]+\/[^/]+\/issues\/(\d+)$/)) && req.method === 'GET') {
         return send(200, { number: Number(m[1]), title: `Issue ${m[1]}`, body: `body of issue ${m[1]}`, user: { login: 'chris' } });
       }
-      if (p === `/repos/${REPO}/issues` && req.method === 'POST') { state.issues.push(j); return send(201, { number: 500 + state.issues.length }); }
+      if (/^\/repos\/[^/]+\/[^/]+\/issues$/.test(p) && req.method === 'POST') { state.issues.push({ ...j, repo: p.split('/').slice(2, 4).join('/') }); return send(201, { number: 500 + state.issues.length }); }
       return send(404, { message: 'not mocked' });
     });
   });
@@ -1133,5 +1133,75 @@ test('web view API', async (t) => {
     await local(srv.port, 'POST', `/api/conversations/${id}/messages`, { text: 'PLAIN_OUTPUT CHECK_WIP:none.txt' });
     await waitFor(async () => (await detail(id)).messages.length === 8, 'plain reply');
     assert.match((await detail(id)).messages[7].text, /stub reply: wip none\.txt missing/);
+  });
+});
+
+test('web view: review regressions', async (t) => {
+  const gh = await mockGithub();
+  const world = makeWorld();
+  execFileSync('git', ['clone', '-q', '--bare', world.bare, path.join(world.root, 'remotes', 'o', 'r2.git')], { stdio: 'ignore' });
+  fs.mkdirSync(path.join(world.ws, 'agents'), { recursive: true });
+  fs.writeFileSync(path.join(world.ws, 'agents', 'agents.json'), JSON.stringify({ 'o/r': { name: 'rex' }, 'o/r2': { name: 'rex2' } }));
+  const srv = await bootServer(world, gh);
+  t.after(async () => { await srv.kill(); gh.server.close(); });
+  const detail = async (id) => (await local(srv.port, 'GET', `/api/conversations/${encodeURIComponent(id)}`)).body;
+  const convOf = (n) => index(world)[`issue:${REPO}#${n}`];
+
+  await t.test('a web conversation can delegate and hear back', async () => {
+    const r = await local(srv.port, 'POST', '/api/conversations', { repo: REPO, text: 'REQUEST_TO:o/r2 please' });
+    const id = r.body.conversation.id;
+    await waitFor(() => gh.state.issues.some((i) => i.repo === 'o/r2'), 'request issue opened on o/r2');
+    const req = gh.state.issues.find((i) => i.repo === 'o/r2');
+    assert.ok(req.body.includes(`from o/r@web:${id}`), 'the request names its web origin');
+    assert.ok(req.body.includes(`"origin":"o/r@web:${id}"`));
+    const n = 500 + gh.state.issues.indexOf(req) + 1;
+    await webhook(srv.port, 'issues', { action: 'labeled', label: { name: 'agent' }, repository: { full_name: 'o/r2', default_branch: 'main' },
+      issue: { number: n, title: req.title, body: req.body, user: { login: 'ragent' }, labels: [{ name: 'agent' }] } });
+    await waitFor(async () => (await detail(id)).messages.some((m) => new RegExp(`update from o/r2#${n}`).test(m.text)), 'the outcome comes back to the web conversation');
+  });
+
+  await t.test('an agent cannot write through the web API', async () => {
+    await webhook(srv.port, 'issues', labeled(131, 'CALL_WEB'));
+    await waitFor(() => repliesOn(gh, 131).length === 1, 'reply on #131');
+    assert.match(repliesOn(gh, 131)[0].body, /web api: 403/);
+  });
+
+  await t.test('GitHub messages batched with web ones are still answered on GitHub', async () => {
+    await webhook(srv.port, 'issues', labeled(130, 'SLOW'));
+    await waitFor(() => callsFor(world, 130).length === 1, 'turn started');
+    await webhook(srv.port, 'issue_comment', ragentComment(130, 'a question from GitHub'));
+    await sleep(200);
+    await local(srv.port, 'POST', `/api/conversations/${convOf(130)}/messages`, { text: 'and one from the web' });
+    await waitFor(() => repliesOn(gh, 130).length === 2, 'the second turn answered on GitHub', 25000);
+    const prompt = callsFor(world, 130).pop().prompt;
+    assert.match(prompt, /a question from GitHub[\s\S]*and one from the web/, 'one turn for both');
+  });
+});
+
+test('desk setup: web-view review regressions', async (t) => {
+  const gh = await mockGithub();
+  const world = makeWorld();
+  const srv = await bootServer(world, gh);
+  t.after(async () => { await srv.kill(); gh.server.close(); });
+  const H = (f) => path.join(world.home, f);
+
+  await t.test('the last lines of a failing setup reach the agent', async () => {
+    pushToMain(world, { '.ragent/desk.json': JSON.stringify({ setup: 'for i in $(seq 1 3000); do echo line$i; done; echo FINAL-ERROR >&2; exit 3' }) });
+    await webhook(srv.port, 'issues', labeled(140, 'hi'));
+    await waitFor(() => repliesOn(gh, 140).length === 1, 'reply on #140');
+    assert.match(callsFor(world, 140).pop().prompt, /FINAL-ERROR/);
+  });
+
+  await t.test('a desk whose inputs changed during work is set up again for the next conversation', async () => {
+    pushToMain(world, {
+      '.ragent/desk.json': JSON.stringify({ setup: 'echo r >> "$HOME/runs141"', inputs: ['deps.lock'] }),
+      'deps.lock': 'v1\n',
+    });
+    await webhook(srv.port, 'issues', labeled(141, 'MAKE_COMMIT:deps.lock'));
+    await waitFor(() => repliesOn(gh, 141).length === 1, 'reply on #141');
+    assert.strictEqual(lines(H('runs141')), 1);
+    await webhook(srv.port, 'issues', labeled(142, 'hi'));
+    await waitFor(() => repliesOn(gh, 142).length === 1, 'reply on #142');
+    assert.strictEqual(lines(H('runs141')), 2, 'the desk was changed by #141, so #142 set it up again');
   });
 });

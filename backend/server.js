@@ -457,7 +457,7 @@ async function absorbRequests(agent, p, out) {
   const results = [];
   if (!blocks.length) return { text, results };
   const registry = agentRegistry();
-  const srcRef = `${p.repo}#${p.issue_number || p.pr_number}`;
+  const srcRef = conversationRef(p);
   const depth = (Number(p.depth) || 0) + 1;
   for (const b of blocks.slice(0, 3)) { // hard cap on requests per run
     text = text.replace(b[0], '').trim();
@@ -486,8 +486,24 @@ async function absorbRequests(agent, p, out) {
 // outcome on the origin issue. The literal 🤖 Ragent marker keeps the origin
 // repo's webhook from re-triggering on this comment (no comment ping-pong);
 // the origin agent picks it up from the thread on its next run.
+// How other conversations refer to this one: owner/repo#N for an issue or
+// PR, owner/repo@web:<id> for one that lives only in the web view.
+function conversationRef(p) {
+  const n = p.issue_number || p.pr_number || p.issueNumber || p.prNumber;
+  return n ? `${p.repo}#${n}` : `${p.repo}@web:${p.id}`;
+}
+
 async function notifyOrigin(p, message) {
   if (!p.origin) return;
+  const w = String(p.origin).match(/^[\w.-]+\/[\w.-]+@web:([0-9a-f-]{36})$/);
+  if (w) {
+    // Shown in the web conversation, without waking it (like the GitHub case).
+    if (conversations.get(w[1])) {
+      conversations.appendMessage(w[1], { from: { type: 'colleague', login: 'ragent' }, channel: 'web', text: `${message}\n\n— update from ${p.repo}#${p.issue_number}` });
+      console.error(`[request] notified origin ${p.origin}`);
+    }
+    return;
+  }
   const m = String(p.origin).match(/^([\w.-]+\/[\w.-]+)#(\d+)$/);
   if (!m) return;
   const payload = JSON.stringify({ body: `${message}\n\n— 🤖 Ragent (update from ${p.repo}#${p.issue_number})` });
@@ -740,7 +756,7 @@ function runClaudeP(prompt, cwd, extraArgs = [], { onEvent } = {}) {
     // stream-json: tool calls arrive as they happen (the web view shows them);
     // the reply is the final `result` message.
     const streamArgs = streamJsonUnsupported ? [] : ['--output-format', 'stream-json', '--verbose'];
-    const parser = new StreamParser((ev) => { try { if (onEvent) onEvent(ev); } catch (_) {} });
+    const parser = new StreamParser((ev) => { try { if (onEvent) onEvent(ev); } catch (_) {} }, { streaming: streamArgs.length > 0 });
     const child = spawn(claudeBin, ['-p', '--dangerously-skip-permissions', ...streamArgs, ...extraArgs], {
       cwd,
       env: agentEnv(),
@@ -839,16 +855,18 @@ function formatMessage(m) {
   return `[${who}${m.channel ? ` via ${m.channel}` : ''}]: ${m.text}`;
 }
 
-// Where this turn's reply goes: where the newest message came from — the
-// web view ('web'), or an issue/PR number.
+// Where this turn's reply goes. Every reply shows in the web view; it is
+// also posted on GitHub — on the issue/PR of the newest GitHub-borne
+// message — unless the turn only answers messages written in the web view.
 function replyTarget(conv, msgs) {
+  let web = false;
   for (let i = msgs.length - 1; i >= 0; i--) {
     const m = msgs[i];
     if (m.from && m.from.type === 'colleague') continue;
-    if (m.channel === 'web') return 'web';
     if (m.replyTo) return m.replyTo;
+    if (m.channel === 'web') web = true;
   }
-  return conv.issueNumber || conv.prNumber || 'web';
+  return web ? 'web' : (conv.issueNumber || conv.prNumber || 'web');
 }
 
 async function buildTurnPrompt(conv, agent, { seqAtStart, interrupted, fresh, target, notes = [], dir, deskConfig }) {
@@ -906,7 +924,7 @@ async function absorbSpinOff(conv, text) {
   if (!blk) return text;
   const t = blk[1].match(/TITLE:\s*(.+)/i);
   const b = blk[1].match(/BODY:\s*([\s\S]*)/i);
-  const src = `${conv.repo}#${conv.issueNumber || conv.prNumber}`;
+  const src = conversationRef(conv);
   const title = (t && t[1].trim()) || `Task from ${src}`;
   const spinDepth = (Number(conv.depth) || 0) + 1;
   const issueBody = stripMeta((b && b[1].trim()) || '') +
@@ -1033,7 +1051,15 @@ function runInDesk(cmd, cwd, timeoutMs) {
     };
     const timer = setTimeout(() => { keep(`\n[timed out after ${Math.round(timeoutMs / 60000)} min]`); done(124); }, timeoutMs);
     child.on('error', (e) => { keep(String(e.message)); done(127); });
-    child.on('exit', (code, signal) => setImmediate(() => done(code === null ? 128 + (signal === 'SIGKILL' ? 9 : 15) : code)));
+    // 'exit' can come before the pipes are drained (and they never close if
+    // the step left a background process holding them): wait for 'close',
+    // at most a second.
+    let exitCode = null;
+    child.on('exit', (code, signal) => {
+      exitCode = code === null ? 128 + (signal === 'SIGKILL' ? 9 : 15) : code;
+      setTimeout(() => done(exitCode), 1000);
+    });
+    child.on('close', (code) => done(exitCode !== null ? exitCode : (code === null ? 137 : code)));
   });
 }
 
@@ -1086,7 +1112,7 @@ async function setUpDesk(conv, desk, dir, cacheDir, notes) {
     console.error(`[desk] ${conv.repo} ${desk.name}: setup touched ${files.length} non-ignored file(s); undone`);
     return cfg;
   }
-  desks.setFingerprint(conv.repo, conv.id, fp);
+  desks.setFingerprint(conv.repo, conv.id, fp, { setup: cfg.setup, inputs: cfg.inputs });
   console.error(`[desk] ${conv.repo} ${desk.name}: set up (${cfg.setup.join(' && ')}) in ${Math.round((Date.now() - started) / 1000)}s`);
   return cfg;
 }
@@ -1302,6 +1328,13 @@ function releaseDesk(conv, dir, cacheDir) {
     console.error(`[conv] ${conv.id}: could not save ${dir} (${scrubToken(e.message)}); keeping it held`);
     return;
   }
+  // If the setup inputs changed during the work (a lockfile edited, maybe
+  // reinstalled), the desk no longer matches what it was set up with: let
+  // the next conversation set it up again.
+  const held = desks.heldBy(conv.repo, conv.id);
+  if (held && held.setupFingerprint && held.setupConfig && setupFingerprint(dir, held.setupConfig) !== held.setupFingerprint) {
+    desks.setFingerprint(conv.repo, conv.id, null);
+  }
   desks.release(conv.repo, conv.id);
 }
 
@@ -1382,7 +1415,7 @@ async function runTurn(id) {
     }
 
     const reqs = await absorbRequests(agent,
-      { repo: conv.repo, issue_number: conv.issueNumber, pr_number: conv.prNumber, depth: conv.depth },
+      { repo: conv.repo, issue_number: conv.issueNumber, pr_number: conv.prNumber, depth: conv.depth, id: conv.id },
       absorbNotes(agent, out));
     let reply = await absorbSpinOff(conv, reqs.text);
 
@@ -1869,7 +1902,20 @@ app.get('/api/conversations/:id', (req, res) => {
 
 const webAuthor = (req) => (req.auth && req.auth.user) || 'operator';
 
-app.post('/api/conversations/:id/messages', (req, res) => {
+// Writing in the web view speaks as a person: refuse requests coming from
+// a running turn's process tree (see localRequestRefusal).
+function refuseAgentWrites(req, res, next) {
+  const a = (req.socket && req.socket.remoteAddress) || '';
+  if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(a) || !agentProcessGroups.size) return next();
+  const chain = peerChain(req.socket);
+  if (chain && chain.some((p) => agentProcessGroups.has(p.pgrp) || agentProcessGroups.has(p.pid))) {
+    console.error(`[web] refused ${req.method} ${req.originalUrl} from an agent turn`);
+    return res.status(403).json({ error: 'not available to agents' });
+  }
+  return next();
+}
+
+app.post('/api/conversations/:id/messages', refuseAgentWrites, (req, res) => {
   const c = resolveConversation(req.params.id);
   if (!c) return res.status(404).json({ error: 'conversation not found' });
   const text = req.body && typeof req.body.text === 'string' ? req.body.text.trim() : '';
@@ -1880,7 +1926,7 @@ app.post('/api/conversations/:id/messages', (req, res) => {
   res.status(202).json({ conversation: webSummary(conversations.get(c.id)) });
 });
 
-app.post('/api/conversations', async (req, res) => {
+app.post('/api/conversations', refuseAgentWrites, async (req, res) => {
   const repo = req.body && typeof req.body.repo === 'string' ? req.body.repo.trim() : '';
   const text = req.body && typeof req.body.text === 'string' ? req.body.text.trim() : '';
   if (!text) return res.status(400).json({ error: 'empty message' });
