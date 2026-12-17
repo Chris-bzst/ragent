@@ -13,6 +13,7 @@ const { createAuth, isOriginAllowed, rejectUpgrade } = require('./utils/auth');
 const { ConversationStore } = require('./conversations/store');
 const { DeskPool } = require('./conversations/desks');
 const { peerChain } = require('./utils/peer');
+const { StreamParser } = require('./conversations/stream');
 
 // Agent SDK — lazy-loaded since it's an optional ESM module
 let claudeQuery = null;
@@ -630,6 +631,7 @@ async function prConversation(repo, prNumber, title) {
 // one conversation never overlap (one Claude session).
 const TURN_CONCURRENCY = Number(setting('RAGENT_CONCURRENCY', 'DISPATCH_CONCURRENCY', 1));
 let sessionFlagsUnsupported = false; // set once if the installed CLI rejects --session-id
+let streamJsonUnsupported = false;   // set once if it rejects --output-format stream-json --verbose
 let activeTurns = 0;
 const runQueue = [];
 const queuedIds = new Set();
@@ -726,7 +728,7 @@ function scrubToken(s) {
 // the prompt to stdin, resolves stdout; rejects on non-zero exit (with .stdout
 // and .stderr attached) or a 20-minute timeout. extraArgs carries the session
 // flags (--session-id / --resume).
-function runClaudeP(prompt, cwd, extraArgs = []) {
+function runClaudeP(prompt, cwd, extraArgs = [], { onEvent } = {}) {
   const claudeBin = process.env.RAGENT_CLAUDE_BIN ||
     (fs.existsSync('/workspace/.local/bin/claude') ? '/workspace/.local/bin/claude' : 'claude');
   return new Promise((resolve, reject) => {
@@ -735,7 +737,11 @@ function runClaudeP(prompt, cwd, extraArgs = []) {
     // calls, MCP servers, test runners); SIGKILLing only the direct child left
     // those orphaned forever, and with node as the container's PID 1 -- which
     // never reaps -- each one became a permanent zombie holding a pid slot.
-    const child = spawn(claudeBin, ['-p', '--dangerously-skip-permissions', ...extraArgs], {
+    // stream-json: tool calls arrive as they happen (the web view shows them);
+    // the reply is the final `result` message.
+    const streamArgs = streamJsonUnsupported ? [] : ['--output-format', 'stream-json', '--verbose'];
+    const parser = new StreamParser((ev) => { try { if (onEvent) onEvent(ev); } catch (_) {} });
+    const child = spawn(claudeBin, ['-p', '--dangerously-skip-permissions', ...streamArgs, ...extraArgs], {
       cwd,
       env: agentEnv(),
       detached: true,
@@ -745,18 +751,19 @@ function runClaudeP(prompt, cwd, extraArgs = []) {
       try { process.kill(-child.pid, 'SIGKILL'); }
       catch (_) { try { child.kill('SIGKILL'); } catch (_) {} }
     };
-    let out = '', err = '';
+    let err = '';
     const MAX = 64 * 1024 * 1024;
     const timer = setTimeout(() => { killTree(); reject(new Error('claude -p timed out (20m)')); }, 20 * 60 * 1000);
-    child.stdout.on('data', (d) => { out += d; if (out.length > MAX) out = out.slice(-MAX); });
+    child.stdout.on('data', (d) => parser.push(d));
     child.stderr.on('data', (d) => { err += d; if (err.length > MAX) err = err.slice(-MAX); });
     child.on('error', (e) => { clearTimeout(timer); killTree(); agentProcessGroups.delete(child.pid); reject(e); });
     child.on('close', (code) => {
       clearTimeout(timer);
       killTree(); // sweep anything `claude` left behind in its group
       agentProcessGroups.delete(child.pid);
-      if (code === 0) return resolve(out);
-      const e = new Error(`claude -p exited with code ${code}`); e.stdout = out; e.stderr = err; reject(e);
+      parser.end();
+      if (code === 0) return resolve(parser.output());
+      const e = new Error(`claude -p exited with code ${code}`); e.stdout = parser.raw; e.stderr = err; reject(e);
     });
     child.stdin.on('error', () => {}); // ignore EPIPE if the child exits early
     child.stdin.write(prompt); child.stdin.end();
@@ -832,10 +839,16 @@ function formatMessage(m) {
   return `[${who}${m.channel ? ` via ${m.channel}` : ''}]: ${m.text}`;
 }
 
-// Where this turn's reply goes: the issue/PR the newest message came from.
+// Where this turn's reply goes: where the newest message came from — the
+// web view ('web'), or an issue/PR number.
 function replyTarget(conv, msgs) {
-  for (let i = msgs.length - 1; i >= 0; i--) if (msgs[i].replyTo) return msgs[i].replyTo;
-  return conv.issueNumber || conv.prNumber;
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    const m = msgs[i];
+    if (m.from && m.from.type === 'colleague') continue;
+    if (m.channel === 'web') return 'web';
+    if (m.replyTo) return m.replyTo;
+  }
+  return conv.issueNumber || conv.prNumber || 'web';
 }
 
 async function buildTurnPrompt(conv, agent, { seqAtStart, interrupted, fresh, target, notes = [], dir, deskConfig }) {
@@ -850,12 +863,13 @@ async function buildTurnPrompt(conv, agent, { seqAtStart, interrupted, fresh, ta
   // to each other) are context too: all of them on a fresh session, the new
   // ones on a resumed session.
   const known = new Set(all.map((m) => m.ref && m.ref.commentId).filter(Boolean));
-  const thread = (await getIssueThread(conv.repo, target)).filter((c) =>
+  const threadNumber = typeof target === 'number' ? target : (conv.issueNumber || conv.prNumber);
+  const thread = (await getIssueThread(conv.repo, threadNumber)).filter((c) =>
     !/🤖 Ragent/.test(c.body) && !known.has(c.id) && !/^\s*\/ragent\b/i.test(c.body) &&
     (fresh || !conv.lastTurnAt || c.created_at > conv.lastTurnAt));
 
   const peers = agent ? Object.keys(agentRegistry()).filter((r) => r !== conv.repo) : [];
-  const where = `a comment on ${conv.repo}#${target}`;
+  const where = target === 'web' ? 'a message in the Ragent web view (not on GitHub)' : `a comment on ${conv.repo}#${target}`;
   const parts = [];
   parts.push(`You are working in an ongoing conversation about ${conv.repo}: "${conv.title}".${conv.prNumber ? ` Its pull request is #${conv.prNumber}.` : ''}`);
   if (history.length) parts.push(`--- CONVERSATION SO FAR (oldest first) ---\n${history.map(formatMessage).join('\n\n')}`);
@@ -1330,33 +1344,41 @@ async function runTurn(id) {
     const { dir, notes } = ws;
     console.error(`[conv] ${id}: on ${ws.desk.name} (${conv.branch})`);
 
-    // Old CLIs have no --session-id: then every turn runs without a session
-    // and gets the whole history, as before conversations existed.
-    const fresh = !conv.sessionStarted || sessionFlagsUnsupported;
+    // Old CLIs: without --session-id every turn runs without a session and
+    // gets the whole history; without stream-json the reply is plain stdout.
+    conversations.resetActivity(id);
     const sessionArgs = (isFresh) => (sessionFlagsUnsupported ? []
       : isFresh ? ['--session-id', conv.sessionId] : ['--resume', conv.sessionId]);
+    const callClaude = async (isFresh) => {
+      const prompt = await buildTurnPrompt(conv, agent, { seqAtStart, interrupted, fresh: isFresh, target, notes, dir, deskConfig: ws.deskConfig });
+      return runClaudeP(prompt, dir, sessionArgs(isFresh), { onEvent: (ev) => conversations.appendActivity(id, ev) });
+    };
+    let isFresh = !conv.sessionStarted || sessionFlagsUnsupported;
+    if (!sessionFlagsUnsupported) conv = conversations.update(id, { sessionStarted: true });
     let out;
-    try {
-      const prompt = await buildTurnPrompt(conv, agent, { seqAtStart, interrupted, fresh, target, notes, dir, deskConfig: ws.deskConfig });
-      if (!sessionFlagsUnsupported) conv = conversations.update(id, { sessionStarted: true });
-      out = await runClaudeP(prompt, dir, sessionArgs(fresh));
-    } catch (e) {
-      const said = `${e.stdout || ''}\n${e.stderr || ''}`;
-      if (!sessionFlagsUnsupported && /unknown option/i.test(said) && /--(session-id|resume)\b/.test(said)) {
-        sessionFlagsUnsupported = true;
-        console.error('[conv] this Claude Code CLI does not support --session-id: conversations run without sessions (whole history every turn) until the CLI is updated (`claude update`)');
-        conv = conversations.update(id, { sessionStarted: false });
-      } else if (!fresh && /no conversation found|session.{0,40}not found/i.test(said)) {
-        // The session is gone (e.g. ~/.claude was wiped, or an older CLI
-        // files sessions per directory and this desk is a different one):
-        // start a new one and hand it the whole history.
-        console.error(`[conv] ${id}: session ${conv.sessionId} not found, starting a new one`);
-        conv = conversations.update(id, { sessionId: crypto.randomUUID() });
-      } else {
-        throw e;
+    for (let attempt = 0; ; attempt++) {
+      try { out = await callClaude(isFresh); break; } catch (e) {
+        const said = `${e.stdout || ''}\n${e.stderr || ''}`;
+        if (attempt >= 3) throw e;
+        if (!streamJsonUnsupported && /unknown option/i.test(said) && /--(output-format|verbose)\b/.test(said)) {
+          streamJsonUnsupported = true;
+          console.error('[conv] this Claude Code CLI does not support --output-format stream-json: no live activity until it is updated (`claude update`)');
+        } else if (!sessionFlagsUnsupported && /unknown option/i.test(said) && /--(session-id|resume)\b/.test(said)) {
+          sessionFlagsUnsupported = true;
+          console.error('[conv] this Claude Code CLI does not support --session-id: conversations run without sessions (whole history every turn) until the CLI is updated (`claude update`)');
+          conv = conversations.update(id, { sessionStarted: false });
+          isFresh = true;
+        } else if (!isFresh && /no conversation found|session.{0,40}not found/i.test(said)) {
+          // The session is gone (e.g. ~/.claude was wiped, or an older CLI
+          // files sessions per directory and this desk is a different one):
+          // start a new one and hand it the whole history.
+          console.error(`[conv] ${id}: session ${conv.sessionId} not found, starting a new one`);
+          conv = conversations.update(id, { sessionId: crypto.randomUUID() });
+          isFresh = true;
+        } else {
+          throw e;
+        }
       }
-      const prompt = await buildTurnPrompt(conv, agent, { seqAtStart, interrupted, fresh: true, target, notes, dir, deskConfig: ws.deskConfig });
-      out = await runClaudeP(prompt, dir, sessionArgs(true));
     }
 
     const reqs = await absorbRequests(agent,
@@ -1373,8 +1395,11 @@ async function runTurn(id) {
     if (delivered.prOpened) reply += `\n\n🔗 Opened PR #${delivered.prOpened}`;
     if (delivered.footer.length) reply += '\n\n' + delivered.footer.join('\n');
     if (reqs.results.length) reply += '\n\n' + reqs.results.join('\n');
-    await postComment(conv.repo, target, reply, agent);
-    conversations.appendMessage(id, { from: { type: 'colleague', login: agent ? agent.name : 'ragent' }, channel: 'github', replyTo: target, text: reply });
+    if (target !== 'web') await postComment(conv.repo, target, reply, agent);
+    conversations.appendMessage(id, {
+      from: { type: 'colleague', login: agent ? agent.name : 'ragent' },
+      channel: target === 'web' ? 'web' : 'github', ...(target === 'web' ? {} : { replyTo: target }), text: reply,
+    });
 
     const firstTurn = conv.turns === 0;
     const closedMeanwhile = (conversations.get(id) || {}).status === 'closed';
@@ -1397,7 +1422,7 @@ async function runTurn(id) {
     console.error(`[conv] ${id} error: ${scrubToken(e.message)}${e.stderr ? ' | stderr: ' + scrubToken(String(e.stderr).slice(-500)) : ''}${e.stdout ? ' | out: ' + scrubToken(String(e.stdout).slice(-300)) : ''}`);
     if (conv.origin) notifyOrigin({ origin: conv.origin, repo: conv.repo, issue_number: conv.issueNumber || target },
       `⚠️ Failed to handle ${conv.repo}#${conv.issueNumber || target}: ${scrubToken(e.message)}`).catch(() => {});
-    reportRunFailure({ repo: conv.repo, number: target, since: conv.lastTurnAt }, e).catch(() => {});
+    if (typeof target === 'number') reportRunFailure({ repo: conv.repo, number: target, since: conv.lastTurnAt }, e).catch(() => {});
     throw e;
   } finally {
     // Success or failure: keep the conversation's commits and edits, then
@@ -1602,7 +1627,7 @@ async function ensurePullRequest(conv, agent) {
     head: conv.branch, base: conv.base,
     body: conv.issueNumber
       ? `Implements #${conv.issueNumber}.\n\nCloses #${conv.issueNumber}\n\n— generated by ${who} from the issue; Probe will verify the preview.`
-      : `— generated by ${who}.`,
+      : `${conv.web ? `From a conversation in the Ragent web view: "${conv.title}"\n\n` : ''}— generated by ${who}.`,
   });
   const r = await githubPost(`/repos/${conv.repo}/pulls`, payload);
   let number = null;
@@ -1791,6 +1816,87 @@ const staticRoot = staticCandidates.find((candidate) => {
 }) || path.join(__dirname, '../frontend');
 
 app.use(express.static(staticRoot));
+
+// ==================== Conversations (web view) ====================
+// Behind basic auth, like everything here. The web view lists conversations,
+// shows each one's messages and the agent's live activity, and lets you write
+// into a conversation or start one; replies to web messages stay in the web
+// view. Live updates arrive over one server-sent event stream.
+
+function webSummary(c) {
+  const msgs = conversations.messages(c.id);
+  const last = msgs[msgs.length - 1];
+  const held = desks.heldBy(c.repo, c.id);
+  return {
+    id: c.id, repo: c.repo, title: c.title, issue: c.issueNumber || null, pr: c.prNumber || null,
+    web: !!c.web, branch: c.branch, status: runningIds.has(c.id) ? 'running' : c.status,
+    queued: queuedIds.has(c.id), pending: (c.lastInboundSeq || 0) > c.processedSeq,
+    pinned: !!c.pinned, desk: held ? held.name : null, lastError: c.lastError || null,
+    updatedAt: c.updatedAt, createdAt: c.createdAt,
+    last: last ? { who: last.from && last.from.type === 'colleague' ? 'colleague' : ((last.from && last.from.login) || 'someone'), text: String(last.text || '').slice(0, 160) } : null,
+  };
+}
+
+function knownRepos() {
+  return [...new Set([...Object.keys(agentRegistry()), ...conversations.list().map((c) => c.repo)])].sort();
+}
+
+app.get('/api/conversations', (req, res) => {
+  const list = conversations.list().sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
+  res.json({ conversations: list.map(webSummary), repos: knownRepos() });
+});
+
+app.get('/api/conversations/stream', (req, res) => {
+  res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
+  res.write(': connected\n\n');
+  const onChange = (id) => res.write(`event: change\ndata: ${JSON.stringify({ id })}\n\n`);
+  const onActivity = (id, ev) => res.write(`event: activity\ndata: ${JSON.stringify({ id, ev })}\n\n`);
+  conversations.on('change', onChange);
+  conversations.on('activity', onActivity);
+  const ping = setInterval(() => res.write(': ping\n\n'), 25000);
+  req.on('close', () => {
+    clearInterval(ping);
+    conversations.off('change', onChange);
+    conversations.off('activity', onActivity);
+  });
+});
+
+app.get('/api/conversations/:id', (req, res) => {
+  const c = resolveConversation(req.params.id);
+  if (!c) return res.status(404).json({ error: 'conversation not found' });
+  res.json({ conversation: webSummary(c), messages: conversations.messages(c.id), activity: conversations.activity(c.id) });
+});
+
+const webAuthor = (req) => (req.auth && req.auth.user) || 'operator';
+
+app.post('/api/conversations/:id/messages', (req, res) => {
+  const c = resolveConversation(req.params.id);
+  if (!c) return res.status(404).json({ error: 'conversation not found' });
+  const text = req.body && typeof req.body.text === 'string' ? req.body.text.trim() : '';
+  if (!text) return res.status(400).json({ error: 'empty message' });
+  if (c.status === 'closed') conversations.update(c.id, { status: 'idle' }); // writing to it reopens it
+  conversations.appendMessage(c.id, { from: { type: 'human', login: webAuthor(req) }, channel: 'web', text });
+  scheduleConversation(c.id);
+  res.status(202).json({ conversation: webSummary(conversations.get(c.id)) });
+});
+
+app.post('/api/conversations', async (req, res) => {
+  const repo = req.body && typeof req.body.repo === 'string' ? req.body.repo.trim() : '';
+  const text = req.body && typeof req.body.text === 'string' ? req.body.text.trim() : '';
+  if (!text) return res.status(400).json({ error: 'empty message' });
+  if (!knownRepos().includes(repo)) return res.status(400).json({ error: `unknown repository "${repo}" (register it in agents.json first)` });
+  try {
+    const base = await repoDefaultBranch(repo);
+    let conv = conversations.create({ repo, title: text.split('\n')[0].slice(0, 80), web: true, base, depth: 0, origin: null });
+    conv = conversations.update(conv.id, { branch: `ragent/web-${conv.id.slice(0, 8)}` });
+    conversations.addKey(conv.id, `web:${conv.id}`);
+    conversations.appendMessage(conv.id, { from: { type: 'human', login: webAuthor(req) }, channel: 'web', text });
+    scheduleConversation(conv.id);
+    res.status(201).json({ conversation: webSummary(conversations.get(conv.id)) });
+  } catch (e) {
+    res.status(500).json({ error: scrubToken(e.message) });
+  }
+});
 
 // ==================== Image Paste API ====================
 

@@ -67,6 +67,8 @@ Each registered agent gets:
 
 Before each turn (and when you take a conversation over) the server runs `setup` on the desk if the setup commands or the contents of the `inputs` files changed since that desk was last set up; failures are reported to the agent. `test` tells the agent (and `ragent take`) how to verify. Only the default branch's copy counts, so merging it is the confirmation; the agent proposes one in a PR when a repo has none. `RAGENT_SETUP_TIMEOUT_MIN` (default 15) bounds each setup step.
 
+**Web view**: `/conversations.html` (linked from the terminal header, behind the same basic auth) lists conversations with their status, shows each one's messages and — live, while a turn runs — what the agent is doing (files read, commands run). Write into any conversation there, or start one on a registered repo; replies to messages written in the web view stay in the web view (commits still go to a branch and a PR).
+
 **Taking over**: from the instance's terminal, step into a conversation's working copy and hand it back:
 
 ```bash

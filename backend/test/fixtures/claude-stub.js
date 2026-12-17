@@ -13,6 +13,9 @@
 //   SLOW                 sleep 4s before answering (to kill the server mid-turn)
 //   FAIL_ONCE            exit 1 the first time it is seen (per $HOME)
 //   FAIL                 exit 1 (after SLOW, if both)
+//   PLAIN_OUTPUT         answer in plain text even when asked for stream-json
+// With --output-format stream-json (and no PLAIN_OUTPUT) it speaks that
+// format: a tool call as it starts, then the reply as the final `result`.
 // Sessions: --session-id creates $HOME/stub-sessions/<id>; --resume fails
 // like the real CLI when that file is missing.
 const fs = require('fs');
@@ -43,6 +46,10 @@ process.stdin.on('end', async () => {
   }
   if (sid) fs.writeFileSync(path.join(sessions, sid), 'x');
   const newPart = prompt.split('--- NEW MESSAGES')[1] || '';
+  const stream = args.includes('stream-json') && !/\bPLAIN_OUTPUT\b/.test(newPart);
+  const emit = (m) => { if (stream) process.stdout.write(JSON.stringify(m) + '\n'); };
+  emit({ type: 'system', subtype: 'init', session_id: sid });
+  emit({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Read', input: { file_path: 'README.md' } }] } });
   const said = [];
   for (const m of newPart.matchAll(/REPORT:([\w.-]+)/g)) {
     said.push(`${m[1]} ${fs.existsSync(m[1]) ? 'present' : 'absent'} at start`);
@@ -89,12 +96,17 @@ process.stdin.on('end', async () => {
   for (const m of newPart.matchAll(/CAT:([\w./-]+)/g)) {
     said.push(`${m[1]}=[${fs.existsSync(m[1]) ? fs.readFileSync(m[1], 'utf8').trim() : ''}]`);
   }
-  if (/\bSLOW\b/.test(newPart)) await new Promise((r) => setTimeout(r, 4000));
+  if (/\bSLOW\b/.test(newPart)) {
+    emit({ type: 'assistant', message: { content: [{ type: 'text', text: 'Thinking it over slowly.' }, { type: 'tool_use', name: 'Bash', input: { command: 'sleep 4' } }] } });
+    await new Promise((r) => setTimeout(r, 4000));
+  }
   if (/\bFAIL_ONCE\b/.test(newPart) && !fs.existsSync(path.join(home, 'failed-once'))) {
     fs.writeFileSync(path.join(home, 'failed-once'), '');
     process.stderr.write('stub: failing once\n');
     process.exit(1);
   }
   if (/\bFAIL\b/.test(newPart)) { process.stderr.write('stub: asked to fail\n'); process.exit(1); }
-  process.stdout.write(`stub reply: ${said.join(', ') || 'answered'}\n`);
+  const reply = `stub reply: ${said.join(', ') || 'answered'}`;
+  if (stream) emit({ type: 'result', subtype: 'success', is_error: false, result: reply });
+  else process.stdout.write(`${reply}\n`);
 });

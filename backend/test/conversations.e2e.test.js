@@ -1038,3 +1038,100 @@ test('desk setup: review regressions', async (t) => {
     assert.match(repliesOn(gh, 115)[1].body, /wip generated\.txt missing/, 'not carried as the conversation\'s WIP');
   });
 });
+
+// Read a server-sent event stream until `until(events)` holds.
+function readSse(port, urlPath, until, timeout = 20000) {
+  return new Promise((resolve, reject) => {
+    const events = [];
+    const req = http.get({ host: '127.0.0.1', port, path: urlPath }, (res) => {
+      let buf = '';
+      res.on('data', (d) => {
+        buf += d;
+        let i;
+        while ((i = buf.indexOf('\n\n')) >= 0) {
+          const block = buf.slice(0, i); buf = buf.slice(i + 2);
+          const ev = (block.match(/^event: (.*)$/m) || [])[1];
+          const data = (block.match(/^data: (.*)$/m) || [])[1];
+          if (ev && data) events.push({ event: ev, data: JSON.parse(data) });
+        }
+        if (until(events)) { req.destroy(); resolve(events); }
+      });
+    });
+    req.on('error', () => {});
+    setTimeout(() => { req.destroy(); reject(new Error(`SSE: condition not met; got ${JSON.stringify(events).slice(0, 500)}`)); }, timeout);
+  });
+}
+
+test('web view API', async (t) => {
+  const gh = await mockGithub();
+  const world = makeWorld();
+  const srv = await bootServer(world, gh);
+  t.after(async () => { await srv.kill(); gh.server.close(); });
+  const convOf = (n) => index(world)[`issue:${REPO}#${n}`];
+  const detail = async (id) => (await local(srv.port, 'GET', `/api/conversations/${encodeURIComponent(id)}`)).body;
+
+  await t.test('lists conversations and shows messages and activity', async () => {
+    await webhook(srv.port, 'issues', labeled(120, 'hello'));
+    await waitFor(() => repliesOn(gh, 120).length === 1, 'reply on #120');
+    const list = (await local(srv.port, 'GET', '/api/conversations')).body;
+    const c = list.conversations.find((x) => x.issue === 120);
+    assert.ok(c);
+    assert.strictEqual(c.status, 'idle');
+    assert.deepStrictEqual(list.repos, [REPO]);
+    const d = await detail(`${REPO}#120`);
+    assert.deepStrictEqual(d.messages.map((m) => m.from.type), ['human', 'colleague']);
+    assert.ok(d.activity.some((a) => a.kind === 'tool' && a.tool === 'Read' && a.detail === 'README.md'), 'tool calls are recorded');
+  });
+
+  await t.test('live activity streams while the agent works', async () => {
+    const id = convOf(120);
+    const sse = readSse(srv.port, '/api/conversations/stream', (evs) =>
+      evs.some((e) => e.event === 'activity' && e.data.id === id && e.data.ev.tool === 'Bash' && e.data.ev.detail === 'sleep 4'));
+    await sleep(200);
+    await webhook(srv.port, 'issue_comment', ragentComment(120, 'SLOW'));
+    const events = await sse;
+    assert.ok(events.some((e) => e.event === 'activity' && e.data.ev.kind === 'say' && /Thinking it over/.test(e.data.ev.text)));
+    assert.ok(events.some((e) => e.event === 'change' && e.data.id === id));
+    assert.strictEqual(repliesOn(gh, 120).length, 1, 'the activity arrived before the reply');
+    await waitFor(() => repliesOn(gh, 120).length === 2, 'reply after SLOW');
+  });
+
+  await t.test('a message from the web is answered in the web, not on GitHub', async () => {
+    const id = convOf(120);
+    const r = await local(srv.port, 'POST', `/api/conversations/${id}/messages`, { text: 'from the web, please' });
+    assert.strictEqual(r.status, 202);
+    await waitFor(async () => (await detail(id)).messages.length === 6, 'web reply');
+    const msgs = (await detail(id)).messages;
+    assert.deepStrictEqual([msgs[4].channel, msgs[4].from.type, msgs[5].channel, msgs[5].from.type], ['web', 'human', 'web', 'colleague']);
+    assert.strictEqual(repliesOn(gh, 120).length, 2, 'nothing posted on GitHub');
+    assert.match(callsFor(world, 120).pop().prompt, /posted verbatim as a message in the Ragent web view/);
+  });
+
+  await t.test('a conversation started on the web opens a PR for its commits; replies stay in the web', async () => {
+    const r = await local(srv.port, 'POST', '/api/conversations', { repo: REPO, text: 'Add a file MAKE_COMMIT:web.txt' });
+    assert.strictEqual(r.status, 201);
+    const id = r.body.conversation.id;
+    assert.match(r.body.conversation.branch, /^ragent\/web-[0-9a-f]{8}$/);
+    await waitFor(async () => (await detail(id)).messages.length === 2, 'reply in the web');
+    const reply = (await detail(id)).messages[1];
+    assert.strictEqual(reply.channel, 'web');
+    assert.match(reply.text, /committed web\.txt[\s\S]*Opened PR #\d+/);
+    const pr = Object.values(gh.state.pulls).find((p) => p.head.ref === r.body.conversation.branch);
+    assert.ok(pr, 'PR opened from the web conversation branch');
+    assert.strictEqual(remoteFile(world, r.body.conversation.branch, 'web.txt'), 'content of web.txt\n');
+  });
+
+  await t.test('bad requests are refused', async () => {
+    assert.strictEqual((await local(srv.port, 'POST', '/api/conversations', { repo: 'x/y', text: 'hi' })).status, 400);
+    assert.strictEqual((await local(srv.port, 'POST', '/api/conversations', { repo: REPO, text: ' ' })).status, 400);
+    assert.strictEqual((await local(srv.port, 'POST', `/api/conversations/${convOf(120)}/messages`, { text: '' })).status, 400);
+    assert.strictEqual((await local(srv.port, 'GET', '/api/conversations/nope')).status, 404);
+  });
+
+  await t.test('a CLI that answers in plain text still works', async () => {
+    const id = convOf(120);
+    await local(srv.port, 'POST', `/api/conversations/${id}/messages`, { text: 'PLAIN_OUTPUT CHECK_WIP:none.txt' });
+    await waitFor(async () => (await detail(id)).messages.length === 8, 'plain reply');
+    assert.match((await detail(id)).messages[7].text, /stub reply: wip none\.txt missing/);
+  });
+});
