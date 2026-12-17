@@ -5,19 +5,20 @@
 //   ```ragent-worknotes   this conversation's work notes (full replacement)
 //   ```ragent-status      status / waiting for / wake / wake reason
 //   ```ragent-request     a cross-repo request (JSON)
+//   ```ragent:open-issue  a spin-off issue (TITLE:/BODY:)
 //
 // They are peeled off the END of the message, in any order. Peeling from the
 // end lets notes contain fenced code of their own: a block runs from its
 // header to the message's final fence.
 
-const KINDS = ['notes', 'worknotes', 'status', 'request'];
+const KINDS = ['notes', 'worknotes', 'status', 'request', 'open-issue'];
 const FENCE_INSIDE = /^\s*```/m;
 
 function peelTrailingBlocks(message) {
   let rest = String(message || '').replace(/\s+$/, '');
   const blocks = [];
   for (let guard = 0; guard < 10 && rest.endsWith('```'); guard++) {
-    const header = /(^|\n)```ragent-(notes|worknotes|status|request)[ \t]*\n/g;
+    const header = /(^|\n)```ragent(?:-(notes|worknotes|status|request)|:(open-issue))[ \t]*\n/g;
     let m, last = null;
     while ((m = header.exec(rest))) last = m;
     if (!last) break;
@@ -25,8 +26,9 @@ function peelTrailingBlocks(message) {
     const body = rest.slice(last.index + last[0].length, rest.length - 3).replace(/\n$/, '');
     // Only notes may hold fences; anything else with one inside is not a
     // trailing block of ours (say, a reply ending in a code sample).
-    if (!['notes', 'worknotes'].includes(last[2]) && FENCE_INSIDE.test(body)) break;
-    blocks.unshift({ kind: last[2], body });
+    const kind = last[2] || last[3];
+    if (!['notes', 'worknotes'].includes(kind) && FENCE_INSIDE.test(body)) break;
+    blocks.unshift({ kind, body });
     rest = rest.slice(0, start).replace(/\s+$/, '');
   }
   return { text: rest, blocks };
@@ -43,6 +45,8 @@ function parseWake(value, now = Date.now()) {
     const ms = { s: 1000, m: 60000, h: 3600000, d: 86400000 }[unit];
     return now + n * ms;
   }
+  // Dates only in ISO form: Date.parse also takes a bare "3" (as 2001-03-01).
+  if (!/^\d{4}-\d{2}-\d{2}/.test(String(value).trim())) return null;
   const t = Date.parse(value);
   return Number.isFinite(t) ? t : null;
 }

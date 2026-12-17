@@ -146,6 +146,7 @@ process.stdin.on('end', async () => {
   if (status.length) tail.push(`\`\`\`ragent-status\n${status.join('\n')}\n\`\`\``);
   if ((m1 = newPart.match(/WORKNOTES:([\w.-]+)/))) tail.push(`\`\`\`ragent-worknotes\n# Plan\n- ${m1[1]}\n\`\`\`bash\nnpm test\n\`\`\`\n\`\`\``);
   if ((m1 = newPart.match(/PROJECT_NOTES:([\w.-]+)/))) tail.push(`\`\`\`ragent-notes\nconvention: ${m1[1]}\n\`\`\``);
+  if ((m1 = newPart.match(/OPEN_ISSUE:([\w.-]+)/))) tail.push(`\`\`\`ragent:open-issue\nTITLE: ${m1[1]}\nBODY: spun off\n\`\`\``);
   if (tail.length) reply += `\n\n${tail.join('\n')}`;
   for (const m of newPart.matchAll(/REQUEST_TO:([\w.-]+\/[\w.-]+)/g)) {
     reply += `\n\n\`\`\`ragent-request\n${JSON.stringify({ repo: m[1], title: 'Need a hand', body: 'Please do the thing.' })}\n\`\`\``;

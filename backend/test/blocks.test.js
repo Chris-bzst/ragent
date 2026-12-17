@@ -49,3 +49,18 @@ test('wake times', () => {
   assert.strictEqual(parseWake('2026-12-18T09:00:00Z', now), Date.parse('2026-12-18T09:00:00Z'));
   assert.strictEqual(parseWake('soon', now), null);
 });
+
+test('a spin-off issue block peels with the others, in any order', () => {
+  const msg = ['Done.', `${fence}ragent-worknotes`, 'plan', fence, `${fence}ragent-status`, 'status: done', fence,
+    `${fence}ragent:open-issue`, 'TITLE: next', 'BODY: do it', fence].join('\n');
+  const r = peelTrailingBlocks(msg);
+  assert.strictEqual(r.text, 'Done.');
+  assert.deepStrictEqual(r.blocks.map((b) => b.kind), ['worknotes', 'status', 'open-issue']);
+  assert.strictEqual(r.blocks[2].body, 'TITLE: next\nBODY: do it');
+});
+
+test('a bare number is not a wake time', () => {
+  assert.strictEqual(parseWake('3'), null);
+  assert.strictEqual(parseWake('0'), null);
+  assert.strictEqual(parseStatus('wake: 3').wakeUnreadable, '3');
+});

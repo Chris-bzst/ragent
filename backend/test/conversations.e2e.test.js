@@ -1339,3 +1339,48 @@ test('work notes, status and wake-ups', async (t) => {
     assert.strictEqual((await detail(convOf(163))).conversation.wakeAt, null);
   });
 });
+
+test('work notes and wake-ups: review regressions', async (t) => {
+  const gh = await mockGithub();
+  const world = makeWorld();
+  const env = { RAGENT_MIN_WAKE_SEC: '1', RAGENT_WAKE_POLL_MS: '200' };
+  const srv = await bootServer(world, gh, env);
+  t.after(async () => { await srv.kill(); gh.server.close(); });
+  const convOf = (n) => index(world)[`issue:${REPO}#${n}`];
+  const detail = async (id) => (await local(srv.port, 'GET', `/api/conversations/${encodeURIComponent(id)}`)).body;
+
+  await t.test('a spin-off placed after the status and work notes still works, and nothing leaks', async () => {
+    await webhook(srv.port, 'issues', labeled(170, 'WORKNOTES:plan170 STATUS:done OPEN_ISSUE:followup170'));
+    await waitFor(() => repliesOn(gh, 170).length === 1, 'reply on #170');
+    const reply = repliesOn(gh, 170)[0].body;
+    assert.doesNotMatch(reply, /ragent-(status|worknotes)|ragent:open-issue/);
+    assert.match(reply, /📋/, 'the spin-off was opened');
+    assert.ok(gh.state.issues.some((i) => i.title === 'followup170'));
+    const d = await detail(convOf(170));
+    assert.match(d.workNotes, /plan170/);
+    assert.doesNotMatch(d.workNotes, /open-issue/);
+    assert.strictEqual(d.conversation.stage, 'done');
+  });
+
+  await t.test('a message before the wake-up cancels it (unless the turn asks again)', async () => {
+    await webhook(srv.port, 'issues', labeled(171, 'STATUS:waiting:chris WAKE:3s'));
+    await waitFor(() => repliesOn(gh, 171).length === 1, 'reply on #171');
+    await webhook(srv.port, 'issue_comment', ragentComment(171, 'here is the answer'));
+    await waitFor(() => repliesOn(gh, 171).length === 2, 'answer handled');
+    await sleep(4000);
+    assert.strictEqual(repliesOn(gh, 171).length, 2, 'no stale wake-up');
+    assert.strictEqual((await detail(convOf(171))).conversation.wakeAt, null);
+  });
+
+  await t.test('closing drops the wake-up; reopening does not fire it', async () => {
+    await webhook(srv.port, 'issues', labeled(172, 'WAKE:3s'));
+    await waitFor(() => repliesOn(gh, 172).length === 1, 'reply on #172');
+    await webhook(srv.port, 'issues', issueEvent('closed', 172));
+    await sleep(4000);
+    await webhook(srv.port, 'issue_comment', ragentComment(172, 'back again'));
+    await waitFor(() => repliesOn(gh, 172).length === 2, 'reply after reopening');
+    assert.doesNotMatch(callsFor(world, 172).pop().prompt, /The wake-up you scheduled/);
+    await sleep(1000);
+    assert.strictEqual(repliesOn(gh, 172).length, 2);
+  });
+});

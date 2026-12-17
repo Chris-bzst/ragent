@@ -269,7 +269,7 @@ async function handleGithubEvent(event, pl) {
     if (pl.action === 'closed' || pl.action === 'reopened') {
       const c = conversations.findByKey(issueKey(repo, issue.number));
       if (!c) return;
-      conversations.update(c.id, { status: pl.action === 'closed' ? 'closed' : 'idle' });
+      conversations.update(c.id, pl.action === 'closed' ? { status: 'closed', wakeAt: null, wakeReason: null } : { status: 'idle' });
       if (pl.action === 'reopened') scheduleConversation(c.id);
       return;
     }
@@ -653,7 +653,8 @@ const MAX_AUTO_WAKES = 10;
 function checkWakes() {
   const now = Date.now();
   for (const c of conversations.list()) {
-    if (!c.wakeAt || c.status === 'closed' || c.pinned) continue;
+    if (!c.wakeAt || c.pinned) continue;
+    if (c.status === 'closed') { conversations.update(c.id, { wakeAt: null, wakeReason: null }); continue; }
     if (Date.parse(c.wakeAt) > now) continue;
     if ((c.autoWakes || 0) >= MAX_AUTO_WAKES) {
       conversations.update(c.id, { wakeAt: null, wakeReason: null });
@@ -955,7 +956,7 @@ waiting for: <who, and what you need from them>
 wake: 1d
 wake reason: <what to do when woken>
 \`\`\`
-  Leave out the lines that do not apply; without a status block the conversation counts as still working.
+  Leave out the lines that do not apply; without a status block the conversation counts as still working. A wake-up lasts until your next turn: if something wakes you earlier, set it again when still needed.
 - Only if someone explicitly asks you to open a separate issue, append at the very end:
 \`\`\`ragent:open-issue
 TITLE: <a concise issue title>
@@ -1415,8 +1416,11 @@ async function runTurn(id) {
   conv = conversations.update(id, {
     status: 'running', turnSeq: seqAtStart, failures: (conv.failures || 0) + 1,
     // Whatever it was waiting for or had finished, it was written to (or its
-    // timer fired): it is working again until it says otherwise.
+    // timer fired): it is working again until it says otherwise. A pending
+    // wake-up was for the situation before this message: it is dropped, and
+    // the turn's status block sets a new one if still needed.
     ...(conv.stage && conv.stage !== 'active' ? { stage: 'active', waitingFor: null } : {}),
+    wakeAt: null, wakeReason: null,
   });
 
   const agent = getAgent(conv.repo);
@@ -1481,6 +1485,7 @@ async function runTurn(id) {
       if (b.kind === 'notes') saveProjectNotes(agent, b.body);
       else if (b.kind === 'worknotes') conversations.setWorkNotes(id, b.body.slice(0, WORKNOTES_MAX));
       else if (b.kind === 'request') replyText += `\n\n\`\`\`ragent-request\n${b.body}\n\`\`\``;
+      else if (b.kind === 'open-issue') replyText += `\n\n\`\`\`ragent:open-issue\n${b.body}\n\`\`\``;
       else if (b.kind === 'status') {
         const st = parseStatus(b.body);
         const patch = { stage: st.stage || 'active', waitingFor: st.stage === 'waiting' ? st.waitingFor : null, wakeAt: null, wakeReason: null };
