@@ -3,6 +3,7 @@
 // and acts on markers in the NEW MESSAGES part of the prompt:
 //   REPORT:<file>        report whether <file> exists when the turn starts
 //   MAKE_COMMIT:<file>   write <file> and commit it (skipped if already committed)
+//   BRANCH_COMMIT:<file> commit <file> on a new side branch
 //   LEAVE_DIRTY:<file>   write <file> and leave it uncommitted
 //   CHECK_WIP:<file>     report whether <file> exists in the working tree
 //   CAT:<file>           print <file>
@@ -56,6 +57,15 @@ process.stdin.on('end', async () => {
     execFileSync('git', ['add', m[1]]);
     execFileSync('git', ['commit', '-q', '-m', `Add ${m[1]}`]);
     said.push(`committed ${m[1]}`);
+  }
+  for (const m of newPart.matchAll(/BRANCH_COMMIT:([\w.-]+)/g)) {
+    // Commit on a side branch, off the conversation's branch.
+    if (fs.existsSync(m[1])) { said.push(`${m[1]} already committed`); continue; }
+    execFileSync('git', ['checkout', '-q', '-B', `side-${m[1]}`]);
+    fs.writeFileSync(m[1], `content of ${m[1]}\n`);
+    execFileSync('git', ['add', m[1]]);
+    execFileSync('git', ['commit', '-q', '-m', `Add ${m[1]} on a side branch`]);
+    said.push(`committed ${m[1]} on a side branch`);
   }
   for (const m of newPart.matchAll(/LEAVE_DIRTY:([\w.-]+)/g)) {
     fs.writeFileSync(m[1], 'work in progress\n');

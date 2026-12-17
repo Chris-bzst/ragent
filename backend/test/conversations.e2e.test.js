@@ -791,3 +791,78 @@ test('take-over: review regressions', async (t) => {
     assert.match(repliesOn(gh, 78)[1].body, /a78\.txt=\[content of a78\.txt\nedited\]/);
   });
 });
+
+test('PR #9 review regressions', async (t) => {
+  const gh = await mockGithub();
+  const world = makeWorld();
+  const srv = await bootServer(world, gh);
+  t.after(async () => { await srv.kill(); gh.server.close(); });
+  const convOf = (n) => index(world)[`issue:${REPO}#${n}`];
+
+  await t.test('a person who pushes themselves still gets a PR on hand-back', async () => {
+    await webhook(srv.port, 'issues', labeled(80, 'just a question'));
+    await waitFor(() => repliesOn(gh, 80).length === 1, 'reply on #80');
+    const { body } = await local(srv.port, 'POST', `/api/local/conversations/${enc(80)}/take`);
+    const g = (...a) => execFileSync('git', ['-C', body.path, '-c', 'user.name=me', '-c', 'user.email=me@x', ...a], { stdio: 'ignore' });
+    fs.writeFileSync(path.join(body.path, 'mine80.txt'), 'mine\n');
+    g('add', '.'); g('commit', '-qm', 'mine'); g('push', '-q', 'origin', 'ragent/issue-80');
+    const r = await local(srv.port, 'POST', `/api/local/conversations/${enc(80)}/release`, {});
+    assert.strictEqual(r.status, 200);
+    assert.ok(r.body.prOpened, 'a PR was opened');
+    assert.strictEqual(gh.state.pulls[r.body.prOpened].head.ref, 'ragent/issue-80');
+  });
+
+  await t.test("a person's commits in a taken-over desk are not attributed to the bot", async () => {
+    await webhook(srv.port, 'issues', labeled(81, 'MAKE_COMMIT:bot81.txt'));
+    await waitFor(() => repliesOn(gh, 81).length === 1, 'reply on #81');
+    assert.strictEqual(execFileSync('git', ['-C', world.bare, 'log', '-1', '--format=%an', 'ragent/issue-81'], { encoding: 'utf8' }).trim(), 'ragent', 'the agent commits as ragent');
+    const { body } = await local(srv.port, 'POST', `/api/local/conversations/${enc(81)}/take`);
+    let local81 = '';
+    try { local81 = execFileSync('git', ['-C', body.path, 'config', 'user.name'], { encoding: 'utf8' }).trim(); } catch (_) {}
+    assert.notStrictEqual(local81, 'ragent', 'no bot identity in the shared repo config');
+    await local(srv.port, 'POST', `/api/local/conversations/${enc(81)}/release`, {});
+  });
+
+  await t.test('commits made on a side branch in a failed turn are kept', async () => {
+    await webhook(srv.port, 'issues', labeled(82, 'BRANCH_COMMIT:side82.txt FAIL_ONCE'));
+    await waitFor(() => meta(world, convOf(82)).status === 'failed', 'failed turn');
+    await webhook(srv.port, 'issue_comment', ragentComment(82, 'REPORT:side82.txt'));
+    await waitFor(() => repliesOn(gh, 82).some((c) => /stub reply/.test(c.body)), 'reply on #82');
+    assert.match(repliesOn(gh, 82).find((c) => /stub reply/.test(c.body)).body, /side82\.txt present at start/);
+  });
+});
+
+test('migration: an explicit CONVERSATIONS_DIR and an empty destination', async (t) => {
+  const { ConversationStore } = require('../conversations/store');
+  const gh = await mockGithub();
+  const world = makeWorld();
+  // Old store at /workspace/conversations, and an empty new one from an earlier boot.
+  const old = path.join(world.ws, 'conversations');
+  const store = new ConversationStore(old);
+  const c = store.create({ repo: REPO, title: 'Issue 90', keys: [`issue:${REPO}#90`], branch: 'ragent/issue-90', base: 'main', issueNumber: 90 });
+  store.appendMessage(c.id, { from: { type: 'human', login: 'chris' }, channel: 'github', replyTo: 90, text: 'ISSUE #90' });
+  store.update(c.id, { processedSeq: 1 });
+  fs.mkdirSync(path.join(world.ws, '.ragent', 'conversations'), { recursive: true });
+
+  await t.test('an empty destination does not block the move', async () => {
+    const srv = await bootServer(world, gh);
+    try {
+      assert.ok(fs.existsSync(path.join(world.ws, '.ragent', 'conversations', 'index.json')));
+      assert.ok(!fs.existsSync(old));
+      assert.strictEqual(index(world)[`issue:${REPO}#90`], c.id);
+    } finally { await srv.kill(); }
+  });
+
+  await t.test('an explicit CONVERSATIONS_DIR is used where it is, not moved', async () => {
+    const custom = path.join(world.root, 'my-conversations');
+    fs.renameSync(path.join(world.ws, '.ragent', 'conversations'), custom);
+    fs.mkdirSync(old); // a stray old-style dir must not be touched either
+    const srv = await bootServer(world, gh, { CONVERSATIONS_DIR: custom });
+    try {
+      assert.ok(fs.existsSync(path.join(custom, 'index.json')), 'still there');
+      await webhook(srv.port, 'issue_comment', ragentComment(90, 'hello again'));
+      await waitFor(() => repliesOn(gh, 90).length === 1, 'reply on #90');
+      assert.strictEqual(JSON.parse(fs.readFileSync(path.join(custom, 'index.json'), 'utf8'))[`issue:${REPO}#90`], c.id, 'same conversation');
+    } finally { await srv.kill(); gh.server.close(); }
+  });
+});

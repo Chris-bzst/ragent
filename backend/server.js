@@ -92,8 +92,10 @@ app.get('/health', (req, res) => {
 // which a CLI has no credentials. Agents run on the same machine as the same
 // user, so loopback alone would let an agent (say, one steered by text in an
 // issue) speak as the operator in another conversation: requests from inside
-// a running turn's process tree are refused. (A process that deliberately
-// leaves the tree is not caught; separating users is the real boundary.)
+// a running turn's process tree are refused. Not a hard boundary: a process
+// that leaves the tree is not caught — notably, an agent can reach the web
+// terminal's tmux server (same user) and run commands from there. The real
+// boundary is running agents as a separate OS user (see the design doc).
 const agentProcessGroups = new Set(); // pgid of each running `claude -p` (it leads its own group)
 function localRequestRefusal(req) {
   const a = (req.socket && req.socket.remoteAddress) || '';
@@ -506,31 +508,50 @@ async function notifyOrigin(p, message) {
 // edits under refs/ragent/). Older instances kept these at /workspace/
 // conversations and /workspace/dispatch/.cache; they are moved on boot.
 const REPOS_DIR = path.join(RAGENT_STATE_DIR, 'repos');
-migrateLayout();
-const CONVERSATIONS_DIR = process.env.CONVERSATIONS_DIR || path.join(RAGENT_STATE_DIR, 'conversations');
+const layout = migrateLayout();
+const CONVERSATIONS_DIR = process.env.CONVERSATIONS_DIR || layout.conversations;
 const conversations = new ConversationStore(CONVERSATIONS_DIR);
 const desks = new DeskPool(process.env.DESKS_DIR || path.join(RAGENT_STATE_DIR, 'desks'));
 
+// Move the older layout into RAGENT_STATE_DIR. A move that does not happen
+// (rename failed, e.g. across mounts) leaves the data where it was and the
+// server keeps using it there — never an empty new directory over it. An
+// empty destination (say, from an earlier boot) does not block the move.
+// Locations given explicitly by env are left alone.
 function migrateLayout() {
-  const moves = [
-    [path.join(WORKSPACE_DIR, 'conversations'), path.join(RAGENT_STATE_DIR, 'conversations')],
-    [path.join(WORKSPACE_DIR, 'dispatch', 'desks'), path.join(RAGENT_STATE_DIR, 'desks')],
-  ];
-  const oldCache = path.join(WORKSPACE_DIR, 'dispatch', '.cache');
-  let slugs = [];
-  try { slugs = fs.readdirSync(oldCache); } catch (_) {}
-  for (const slug of slugs) moves.push([path.join(oldCache, slug), path.join(REPOS_DIR, slug)]);
-  const movedRepos = [];
-  for (const [from, to] of moves) {
-    if (!fs.existsSync(from) || fs.existsSync(to)) continue;
+  const isEmptyDir = (p) => { try { return fs.readdirSync(p).length === 0; } catch (_) { return false; } };
+  const move = (from, to) => {
+    if (!fs.existsSync(from)) return true;
+    if (fs.existsSync(to)) {
+      if (!isEmptyDir(to)) return false;
+      fs.rmdirSync(to);
+    }
     try {
       fs.mkdirSync(path.dirname(to), { recursive: true });
       fs.renameSync(from, to);
       console.error(`[migrate] ${from} → ${to}`);
-      if (to.startsWith(REPOS_DIR)) movedRepos.push(to);
+      return true;
     } catch (e) {
-      console.error(`[migrate] could not move ${from}: ${e.message}`);
+      console.error(`[migrate] could not move ${from} (${e.message}); still using it there`);
+      return false;
     }
+  };
+  const oldConversations = path.join(WORKSPACE_DIR, 'conversations');
+  const newConversations = path.join(RAGENT_STATE_DIR, 'conversations');
+  let conversationsDir = newConversations;
+  if (!process.env.CONVERSATIONS_DIR && fs.existsSync(path.join(oldConversations, 'index.json')) &&
+      !fs.existsSync(path.join(newConversations, 'index.json'))) {
+    if (!move(oldConversations, newConversations)) conversationsDir = oldConversations;
+  }
+  if (!process.env.DESKS_DIR) move(path.join(WORKSPACE_DIR, 'dispatch', 'desks'), path.join(RAGENT_STATE_DIR, 'desks'));
+  const oldCache = path.join(WORKSPACE_DIR, 'dispatch', '.cache');
+  let slugs = [];
+  try { slugs = fs.readdirSync(oldCache); } catch (_) {}
+  const movedRepos = [];
+  for (const slug of slugs) {
+    const to = path.join(REPOS_DIR, slug);
+    if (fs.existsSync(path.join(to, '.git'))) continue;
+    if (move(path.join(oldCache, slug), to)) movedRepos.push(to);
   }
   // Worktrees still on disk (a turn's conv-<id> dir left by a crash, desks)
   // point at the old clone location: re-link both directions.
@@ -542,6 +563,7 @@ function migrateLayout() {
     if (wts.length) tryGit(repoDir, 'worktree', 'repair', ...wts);
     tryGit(repoDir, 'worktree', 'prune');
   }
+  return { conversations: conversationsDir };
 }
 
 function issueKey(repo, n) { return `issue:${repo}#${n}`; }
@@ -673,7 +695,14 @@ const AGENT_ENV_KEYS = ['HOME', 'TERM', 'LANG', 'LC_ALL', 'USER',
   'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'no_proxy',
   'NODE_EXTRA_CA_CERTS'];
 function agentEnv() {
-  const env = { PATH: `/workspace/.local/bin:${process.env.PATH || ''}` };
+  const env = {
+    PATH: `/workspace/.local/bin:${process.env.PATH || ''}`,
+    // The agent's commit identity. Not written to git config: desks share
+    // the cache clone's config, and a person who takes a conversation over
+    // must commit as themselves.
+    GIT_AUTHOR_NAME: GIT_AUTHOR_NAME, GIT_AUTHOR_EMAIL: GIT_AUTHOR_EMAIL,
+    GIT_COMMITTER_NAME: GIT_AUTHOR_NAME, GIT_COMMITTER_EMAIL: GIT_AUTHOR_EMAIL,
+  };
   for (const k of AGENT_ENV_KEYS) if (process.env[k]) env[k] = process.env[k];
   return env;
 }
@@ -737,15 +766,28 @@ function runClaudeP(prompt, cwd, extraArgs = []) {
 // Per-repo cache clone, created once; later turns only fetch (incremental,
 // reuses the object store). Origin is the authenticated URL (re-set every
 // time so token changes take effect); worktrees share this config.
-function prepareCache(repo) {
+function repoCacheDir(repo) {
   const slug = repo.replace('/', '-');
-  const cacheDir = path.join(REPOS_DIR, slug);
+  const dir = path.join(REPOS_DIR, slug);
+  // A clone the migration could not move stays in use where it is: it holds
+  // the conversations' saved commits and edits.
+  const old = path.join(WORKSPACE_DIR, 'dispatch', '.cache', slug);
+  if (!fs.existsSync(path.join(dir, '.git')) && fs.existsSync(path.join(old, '.git'))) return old;
+  return dir;
+}
+
+function prepareCache(repo) {
+  const cacheDir = repoCacheDir(repo);
   if (!fs.existsSync(path.join(cacheDir, '.git'))) {
     execSync(`rm -rf '${shellEscape(cacheDir)}'`, { stdio: 'ignore' });
     execSync(`mkdir -p '${shellEscape(path.dirname(cacheDir))}'`, { stdio: 'ignore' });
     execSync(`git clone --filter=blob:none --no-checkout '${shellEscape(authUrl(repo))}' '${shellEscape(cacheDir)}'`, { stdio: 'ignore' });
   }
   execSync(`git -C '${shellEscape(cacheDir)}' remote set-url origin '${shellEscape(authUrl(repo))}'`, { stdio: 'ignore' });
+  // Earlier versions wrote the agent's identity into this shared config,
+  // which made people's commits in a taken-over desk look like the bot's.
+  tryGit(cacheDir, 'config', '--unset', 'user.name');
+  tryGit(cacheDir, 'config', '--unset', 'user.email');
   return cacheDir;
 }
 
@@ -753,6 +795,15 @@ function prepareCache(repo) {
 // remote branch may have been rewritten.
 function fetchBranch(cacheDir, branch) {
   execSync(`git -C '${shellEscape(cacheDir)}' fetch --no-tags origin '+refs/heads/${shellEscape(branch)}:refs/remotes/origin/${shellEscape(branch)}'`, { stdio: 'ignore' });
+}
+
+// git as the agent, for the commits the server itself rewrites (rebase,
+// cherry-pick) — without touching any config.
+function gitAs(dir, ...args) {
+  return git(dir, '-c', `user.name=${GIT_AUTHOR_NAME}`, '-c', `user.email=${GIT_AUTHOR_EMAIL}`, ...args);
+}
+function tryGitAs(dir, ...args) {
+  try { return gitAs(dir, ...args); } catch (_) { return null; }
 }
 
 // git without a shell: arguments are passed verbatim, no escaping needed.
@@ -862,10 +913,22 @@ function saveDeskState(dir, cacheDir, conv) {
   tryGit(dir, 'merge', '--abort');
   tryGit(dir, 'cherry-pick', '--abort');
   // The branch tip, wherever HEAD is (the branch ref is shared by all
-  // worktrees of the cache clone).
+  // worktrees of the cache clone) — and HEAD itself, in case commits were
+  // made on another branch or a detached HEAD.
+  const aheadOfBase = (c) => !!c && Number(tryGit(cacheDir, 'rev-list', '--count', `refs/remotes/origin/${conv.base}..${c}`) || 0) > 0;
   const tip = tryGit(cacheDir, 'rev-parse', '--verify', '-q', `refs/heads/${conv.branch}`);
-  const ahead = tip && Number(tryGit(cacheDir, 'rev-list', '--count', `refs/remotes/origin/${conv.base}..${tip}`) || 0) > 0;
-  if (ahead) { git(cacheDir, 'update-ref', `refs/ragent/conv/${conv.id}`, tip); saved = true; }
+  const head = tryGit(dir, 'rev-parse', 'HEAD');
+  const strayHead = head && head !== tip && aheadOfBase(head) && !(tip && isAncestor(cacheDir, head, tip));
+  if (aheadOfBase(tip)) {
+    git(cacheDir, 'update-ref', `refs/ragent/conv/${conv.id}`, tip); saved = true;
+    if (strayHead) {
+      // Work on the side, next to the branch's own: keep it and say so next turn.
+      git(cacheDir, 'update-ref', `refs/ragent/stray/${conv.id}`, head);
+      conversations.update(conv.id, { strayCommits: head });
+    }
+  } else if (strayHead) {
+    git(cacheDir, 'update-ref', `refs/ragent/conv/${conv.id}`, head); saved = true; // the conversation's work, just not on its branch
+  }
   return saved;
 }
 
@@ -882,6 +945,7 @@ const repoWaiters = new Map(); // repo → number of withRepoLock callers waitin
 async function withRepoLock(repo, fn, signal) {
   const cancelled = () => Object.assign(new Error('cancelled'), { status: 499 });
   repoWaiters.set(repo, (repoWaiters.get(repo) || 0) + 1);
+  let acquired = false;
   try {
     while (activeRepos.has(repo)) {
       if (signal && signal.aborted) throw cancelled();
@@ -889,9 +953,11 @@ async function withRepoLock(repo, fn, signal) {
     }
     if (signal && signal.aborted) throw cancelled();
     activeRepos.add(repo);
+    acquired = true;
   } finally {
     const n = (repoWaiters.get(repo) || 1) - 1;
     if (n > 0) repoWaiters.set(repo, n); else repoWaiters.delete(repo);
+    if (!acquired) pumpConversations(); // turns held back for this waiter may go now
   }
   try { return await fn(); } finally { activeRepos.delete(repo); pumpConversations(); }
 }
@@ -992,9 +1058,7 @@ async function prepareDesk(conv, { interrupted = false } = {}) {
     ready(desk.path);
   }
   const dir = desk.path;
-  git(dir, 'config', 'user.name', GIT_AUTHOR_NAME);
-  if (GIT_AUTHOR_EMAIL) git(dir, 'config', 'user.email', GIT_AUTHOR_EMAIL);
-  if (rebaseOnto && tryGit(dir, 'rebase', '-q', rebaseOnto) === null) {
+  if (rebaseOnto && tryGitAs(dir, 'rebase', '-q', rebaseOnto) === null) {
     tryGit(dir, 'rebase', '--abort');
     const keep = `refs/ragent/unpushed/${id}`;
     git(cacheDir, 'update-ref', keep, localHead);
@@ -1002,11 +1066,15 @@ async function prepareDesk(conv, { interrupted = false } = {}) {
     notes.push(`Your earlier commits on \`${conv.branch}\` (up to ${localHead.slice(0, 8)}) were never pushed, and they conflict with commits someone else pushed to the branch since. The branch now starts from the remote; your commits are saved at \`${keep}\`. Cherry-pick what is still needed.`);
     console.error(`[conv] ${id}: unpushed commits conflict with the remote; kept at ${keep}`);
   }
-  if (carry && tryGit(dir, 'cherry-pick', `${carry.from}..${carry.to}`) === null) {
+  if (carry && tryGitAs(dir, 'cherry-pick', `${carry.from}..${carry.to}`) === null) {
     tryGit(dir, 'cherry-pick', '--abort');
     const keep = `refs/ragent/unpushed/${id}`;
     git(cacheDir, 'update-ref', keep, carry.to);
     notes.push(`Commits made after the last push (${carry.from.slice(0, 8)}..${carry.to.slice(0, 8)}) could not be moved onto the fresh branch \`${conv.branch}\`; they are saved at \`${keep}\`. Cherry-pick what is still needed.`);
+  }
+  if (conv.strayCommits) {
+    notes.push(`Commits you made off \`${conv.branch}\` last time (up to ${conv.strayCommits.slice(0, 8)}) are saved at \`refs/ragent/stray/${id}\`. Bring over what belongs to this work.`);
+    conv = conversations.update(id, { strayCommits: null });
   }
   const startHead = git(dir, 'rev-parse', 'HEAD');
   const wipSha = tryGit(cacheDir, 'rev-parse', '--verify', '-q', wipRef);
@@ -1042,7 +1110,7 @@ async function deliverDesk(conv, dir, cacheDir, remoteHead, agent) {
       // Usually the branch moved on the remote meanwhile: rebase and retry once.
       try {
         fetchBranch(cacheDir, conv.branch);
-        git(dir, 'rebase', '-q', '--autostash', `refs/remotes/origin/${conv.branch}`);
+        gitAs(dir, 'rebase', '-q', '--autostash', `refs/remotes/origin/${conv.branch}`);
         git(dir, 'push', 'origin', `HEAD:refs/heads/${conv.branch}`);
         pushedNow = true;
       } catch (e2) {
@@ -1052,6 +1120,8 @@ async function deliverDesk(conv, dir, cacheDir, remoteHead, agent) {
     }
     head = git(dir, 'rev-parse', 'HEAD');
     if (pushedNow) pushedHead = head;
+  } else if (ahead && head === remoteHead) {
+    pushedHead = head; // already there (e.g. the person who took it over pushed)
   }
   // Remember the branch head only while the branch carries its own commits;
   // otherwise the next turn starts from a freshly fetched base.
@@ -1085,7 +1155,7 @@ function releaseOrphanDesks() {
   for (const d of desks.held()) {
     const c = conversations.get(d.conv);
     if (c && (c.pinned || pending.has(c.id))) continue; // its next turn (or its person) needs it as it is
-    if (c) releaseDesk(c, d.path, path.join(REPOS_DIR, c.repo.replace('/', '-')));
+    if (c) releaseDesk(c, d.path, repoCacheDir(c.repo));
     else desks.release(d.repo, d.conv);
     console.error(`[conv] freed ${d.repo} ${d.name}, left held by ${d.conv}`);
   }
@@ -1193,7 +1263,7 @@ async function runTurn(id) {
     else {
       // prepareDesk failed, possibly after taking a desk.
       const held = desks.heldBy(latest.repo, id);
-      if (held) releaseDesk(latest, held.path, path.join(REPOS_DIR, latest.repo.replace('/', '-')));
+      if (held) releaseDesk(latest, held.path, repoCacheDir(latest.repo));
     }
   }
 }
@@ -1223,7 +1293,19 @@ async function takeConversation(id, signal) {
       const held = desks.heldBy(conv.repo, id);
       if (held) return { conv, desk: held, already: true };
     }
-    const ws = await prepareDesk(conv);
+    let ws;
+    try {
+      ws = await prepareDesk(conv);
+    } catch (e) {
+      const held = desks.heldBy(conv.repo, id);
+      if (held) releaseDesk(conversations.get(id) || conv, held.path, repoCacheDir(conv.repo));
+      throw e;
+    }
+    if (signal && signal.aborted) {
+      // The person gave up while the copy was being prepared: do not pin.
+      releaseDesk(ws.conv, ws.dir, ws.cacheDir);
+      throw Object.assign(new Error('cancelled'), { status: 499 });
+    }
     desks.setPinned(conv.repo, id, true);
     const pinnedConv = conversations.update(id, { pinned: true });
     console.error(`[conv] ${id}: taken over on ${ws.desk.name}`);
