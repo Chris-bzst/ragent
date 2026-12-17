@@ -10,6 +10,9 @@
 //   CALL_LOCAL           call the local API from a child process; report the status
 //   CALL_WEB             POST to the web API from a child process; report the status
 //   REQUEST_TO:<repo>    end the reply with a ragent-request block to <repo>
+//   WORKNOTES:<w> STATUS:waiting:<who> STATUS:done WAKE:<dur> PROJECT_NOTES:<w>
+//                        end the reply with work notes / status / project notes blocks
+//   ($HOME/keep-waking: always ask to be woken in 1s)
 //   INSTALL              "install a dependency": write node_modules/dep.txt (git-ignored)
 //   CHECK_DEPS           report whether node_modules/dep.txt exists
 //   SLOW                 sleep 4s before answering (to kill the server mid-turn)
@@ -132,6 +135,18 @@ process.stdin.on('end', async () => {
   }
   if (/\bFAIL\b/.test(newPart)) { process.stderr.write('stub: asked to fail\n'); process.exit(1); }
   let reply = `stub reply: ${said.join(', ') || 'answered'}`;
+  // Trailing blocks, deliberately in a jumbled order.
+  const tail = [];
+  const status = [];
+  let m1;
+  if ((m1 = newPart.match(/STATUS:waiting:([\w.-]+)/))) status.push('status: waiting', `waiting for: ${m1[1]}`);
+  if (/STATUS:done/.test(newPart)) status.push('status: done');
+  if ((m1 = newPart.match(/WAKE:([\w.:-]+)/))) status.push(`wake: ${m1[1]}`, 'wake reason: follow up');
+  if (fs.existsSync(path.join(home, 'keep-waking')) && !status.length) status.push('wake: 1s', 'wake reason: keep going');
+  if (status.length) tail.push(`\`\`\`ragent-status\n${status.join('\n')}\n\`\`\``);
+  if ((m1 = newPart.match(/WORKNOTES:([\w.-]+)/))) tail.push(`\`\`\`ragent-worknotes\n# Plan\n- ${m1[1]}\n\`\`\`bash\nnpm test\n\`\`\`\n\`\`\``);
+  if ((m1 = newPart.match(/PROJECT_NOTES:([\w.-]+)/))) tail.push(`\`\`\`ragent-notes\nconvention: ${m1[1]}\n\`\`\``);
+  if (tail.length) reply += `\n\n${tail.join('\n')}`;
   for (const m of newPart.matchAll(/REQUEST_TO:([\w.-]+\/[\w.-]+)/g)) {
     reply += `\n\n\`\`\`ragent-request\n${JSON.stringify({ repo: m[1], title: 'Need a hand', body: 'Please do the thing.' })}\n\`\`\``;
   }

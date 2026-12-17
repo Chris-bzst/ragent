@@ -49,6 +49,12 @@
   .badge.waiting { color: var(--amber); border-color: var(--amber); }
   .badge.failed { color: var(--red); border-color: var(--red); }
   .badge.taken { color: var(--purple); border-color: var(--purple); }
+  .badge.done { color: #6a9955; border-color: #6a9955; }
+  .badge { max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
+  .worknotes { margin-top: 8px; }
+  .worknotes summary { cursor: pointer; color: var(--dim); font-size: 12px; }
+  .worknotes .body { white-space: pre-wrap; font-size: 13px; margin-top: 6px; padding: 8px 10px; background: #1b1b1b;
+    border: 1px solid var(--line); border-radius: 8px; max-height: 240px; overflow-y: auto; }
   .empty { color: var(--dim); padding: 40px 20px; text-align: center; }
 
   .head { padding: 12px 18px; border-bottom: 1px solid var(--line); }

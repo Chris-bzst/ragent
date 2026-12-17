@@ -14,6 +14,7 @@ const { ConversationStore } = require('./conversations/store');
 const { DeskPool } = require('./conversations/desks');
 const { peerChain } = require('./utils/peer');
 const { StreamParser } = require('./conversations/stream');
+const { peelTrailingBlocks, parseStatus } = require('./conversations/blocks');
 
 // Agent SDK — lazy-loaded since it's an optional ESM module
 let claudeQuery = null;
@@ -120,6 +121,7 @@ function conversationSummary(c) {
   return {
     id: c.id, repo: c.repo, issue: c.issueNumber || null, pr: c.prNumber || null, title: c.title,
     branch: c.branch, status: c.status, pinned: !!c.pinned, desk: held ? held.path : null,
+    stage: c.stage || 'active', waitingFor: c.waitingFor || null, wakeAt: c.wakeAt || null,
     pending: (c.lastInboundSeq || 0) > c.processedSeq, updatedAt: c.updatedAt,
   };
 }
@@ -342,6 +344,7 @@ async function handleGithubEvent(event, pl) {
 const AGENTS_DIR = path.join(WORKSPACE_DIR, 'agents');
 const NOTES_INJECT_MAX = 8 * 1024;   // prompt budget
 const NOTES_STORE_MAX = 16 * 1024;   // on-disk cap
+const WORKNOTES_MAX = 16 * 1024;     // a conversation's work notes, on disk and in the prompt
 
 function agentRegistry() {
   try { return JSON.parse(fs.readFileSync(path.join(AGENTS_DIR, 'agents.json'), 'utf8')) || {}; }
@@ -395,26 +398,17 @@ Otherwise omit the block entirely.
 `;
 }
 
-// Extract a ```ragent-notes``` block from the agent's output: persist it (if
-// the repo has a registered agent) and return the output with the block
-// stripped, so it never leaks into issue replies.
-function absorbNotes(agent, out) {
-  const s = String(out || '');
-  // End-anchored: the notes block is instructed to be last, and the anchor
-  // makes the match run to the FINAL fence — notes containing inner ``` fences
-  // would otherwise be truncated at the first one and leak into the reply.
-  const m = s.match(/```ragent-notes\s*\n([\s\S]*?)\n?```\s*$/i);
-  if (!m) return s;
-  const stripped = (s.slice(0, m.index) + s.slice(m.index + m[0].length)).trim();
-  if (!agent) return stripped;
+// Persist the project notes an agent hands back in a ```ragent-notes``` block
+// (see conversations/blocks.js). Only the server writes notes files.
+function saveProjectNotes(agent, text) {
+  if (!agent) return;
   try {
     fs.mkdirSync(path.dirname(agent.notesPath), { recursive: true });
-    fs.writeFileSync(agent.notesPath, m[1].slice(0, NOTES_STORE_MAX));
-    console.error(`[agent] ${agent.name}: notes updated (${m[1].length}B)`);
+    fs.writeFileSync(agent.notesPath, String(text).slice(0, NOTES_STORE_MAX));
+    console.error(`[agent] ${agent.name}: notes updated (${String(text).length}B)`);
   } catch (e) {
     console.error(`[agent] ${agent.name}: notes write failed: ${e.message}`);
   }
-  return stripped;
 }
 
 // ── Cross-repo requests: GitHub as the message bus ──────────────────────────
@@ -646,6 +640,38 @@ async function prConversation(repo, prNumber, title) {
 // the same repo never overlap (they share the repo's cache clone); turns of
 // one conversation never overlap (one Claude session).
 const TURN_CONCURRENCY = Number(setting('RAGENT_CONCURRENCY', 'DISPATCH_CONCURRENCY', 1));
+// ── Waking up: a conversation can ask to be woken later ───────────────────
+// The agent's ragent-status block may name a time; when it comes, a timer
+// message is added to the conversation, which runs a turn like any message.
+// Kept in the conversation's meta, so restarts do not lose it. Chains of
+// wake-ups with nobody else speaking are capped.
+const WAKE_POLL_MS = Number(setting('RAGENT_WAKE_POLL_MS', null, 30000));
+const MIN_WAKE_MS = Number(setting('RAGENT_MIN_WAKE_SEC', null, 60)) * 1000;
+const MAX_WAKE_MS = 7 * 24 * 3600 * 1000;
+const MAX_AUTO_WAKES = 10;
+
+function checkWakes() {
+  const now = Date.now();
+  for (const c of conversations.list()) {
+    if (!c.wakeAt || c.status === 'closed' || c.pinned) continue;
+    if (Date.parse(c.wakeAt) > now) continue;
+    if ((c.autoWakes || 0) >= MAX_AUTO_WAKES) {
+      conversations.update(c.id, { wakeAt: null, wakeReason: null });
+      console.error(`[wake] ${c.id}: ${MAX_AUTO_WAKES} wake-ups in a row with nobody else speaking; not waking again`);
+      continue;
+    }
+    const reason = c.wakeReason || '(no reason given)';
+    conversations.update(c.id, { wakeAt: null, wakeReason: null, autoWakes: (c.autoWakes || 0) + 1 });
+    const home = c.issueNumber || c.prNumber;
+    conversations.appendMessage(c.id, {
+      from: { type: 'system', login: 'timer' }, channel: 'timer', ...(home ? { replyTo: home } : {}),
+      text: `⏰ The wake-up you scheduled: ${reason}`,
+    });
+    console.error(`[wake] ${c.id}: woken (${reason})`);
+    scheduleConversation(c.id);
+  }
+}
+
 let sessionFlagsUnsupported = false; // set once if the installed CLI rejects --session-id
 let streamJsonUnsupported = false;   // set once if it rejects --output-format stream-json --verbose
 let activeTurns = 0;
@@ -901,6 +927,8 @@ async function buildTurnPrompt(conv, agent, { seqAtStart, interrupted, fresh, ta
   parts.push(`You are working in an ongoing conversation about ${conv.repo}: "${conv.title}".${conv.prNumber ? ` Its pull request is #${conv.prNumber}.` : ''}`);
   if (history.length) parts.push(`--- CONVERSATION SO FAR (oldest first) ---\n${history.map(formatMessage).join('\n\n')}`);
   if (thread.length) parts.push(`--- ${fresh ? 'OTHER COMMENTS ON THE THREAD' : 'OTHER COMMENTS ON THE THREAD SINCE YOUR LAST TURN'} (context, not addressed to you) ---\n${thread.map((c) => `[@${c.author}]: ${c.body}`).join('\n\n')}`);
+  const workNotes = conversations.workNotes(conv.id).trim();
+  parts.push(`--- YOUR WORK NOTES FOR THIS CONVERSATION (plan, progress, decisions — your memory of this work across turns) ---\n${workNotes || '(none yet)'}`);
   if (interrupted) parts.push('NOTE: your previous turn in this conversation was cut off (server restart) before it finished. Its commits and uncommitted edits were kept: check the working tree and continue where you left off.');
   for (const n of notes) parts.push(`NOTE: ${n}`);
   parts.push(`--- NEW MESSAGES (respond to these) ---\n${newMsgs.map(formatMessage).join('\n\n') || '(none — continue your previous work)'}`);
@@ -916,6 +944,18 @@ ${deskSetupHint(deskConfig)}
   • an ambiguous request → ask the questions you need answered instead of guessing.
 - Your FINAL message is posted verbatim as ${where}. Write it straight to the reader: the answer, or what you changed and how you verified it. No preamble or meta-commentary ("here is my answer", "this is a question").
 - THIS repository is your only scope — never use your git credentials against any other repository.${peers.length ? ' If a change is needed in a peer repository, file a ragent-request (see above).' : ' If the task needs changes elsewhere, say so.'}
+- Keep your work notes current: when the plan, progress or a decision changes, end your final message with the COMPLETE updated notes (they replace the old ones; stay under ${WORKNOTES_MAX} bytes):
+\`\`\`ragent-worknotes
+<full work notes>
+\`\`\`
+- Say where the work stands with a status block at the very end. \`status\` is one of working, waiting, done, abandoned; when waiting, say for whom and what; \`wake\` (e.g. 2h, 1d, or an ISO time) has you woken then even if nobody writes — use it to follow up or to continue long work:
+\`\`\`ragent-status
+status: waiting
+waiting for: <who, and what you need from them>
+wake: 1d
+wake reason: <what to do when woken>
+\`\`\`
+  Leave out the lines that do not apply; without a status block the conversation counts as still working.
 - Only if someone explicitly asks you to open a separate issue, append at the very end:
 \`\`\`ragent:open-issue
 TITLE: <a concise issue title>
@@ -1372,7 +1412,12 @@ async function runTurn(id) {
   // Count the attempt up front: a turn that takes the whole process down
   // (an OOM-killed node is PID 1) never reaches the catch below, and would
   // otherwise run again on every boot, forever.
-  conv = conversations.update(id, { status: 'running', turnSeq: seqAtStart, failures: (conv.failures || 0) + 1 });
+  conv = conversations.update(id, {
+    status: 'running', turnSeq: seqAtStart, failures: (conv.failures || 0) + 1,
+    // Whatever it was waiting for or had finished, it was written to (or its
+    // timer fired): it is working again until it says otherwise.
+    ...(conv.stage && conv.stage !== 'active' ? { stage: 'active', waitingFor: null } : {}),
+  });
 
   const agent = getAgent(conv.repo);
   const msgsInTurn = conversations.messages(id, { afterSeq: conv.processedSeq }).filter((m) => m.seq <= seqAtStart);
@@ -1427,9 +1472,32 @@ async function runTurn(id) {
       }
     }
 
+    // Structured blocks at the end of the message: notes, work notes, status,
+    // requests. What is left is the reply.
+    const peeled = peelTrailingBlocks(out);
+    let replyText = peeled.text;
+    const statusFooter = [];
+    for (const b of peeled.blocks) {
+      if (b.kind === 'notes') saveProjectNotes(agent, b.body);
+      else if (b.kind === 'worknotes') conversations.setWorkNotes(id, b.body.slice(0, WORKNOTES_MAX));
+      else if (b.kind === 'request') replyText += `\n\n\`\`\`ragent-request\n${b.body}\n\`\`\``;
+      else if (b.kind === 'status') {
+        const st = parseStatus(b.body);
+        const patch = { stage: st.stage || 'active', waitingFor: st.stage === 'waiting' ? st.waitingFor : null, wakeAt: null, wakeReason: null };
+        if (st.wakeAt !== null) {
+          const at = Math.min(Math.max(st.wakeAt, Date.now() + MIN_WAKE_MS), Date.now() + MAX_WAKE_MS);
+          patch.wakeAt = new Date(at).toISOString();
+          patch.wakeReason = st.wakeReason;
+          statusFooter.push(`⏰ Next check-in: ${patch.wakeAt.slice(0, 16).replace('T', ' ')} UTC${st.wakeReason ? ` — ${st.wakeReason}` : ''}`);
+        } else if (st.wakeUnreadable) {
+          statusFooter.push(`⚠️ Could not read the wake-up time "${st.wakeUnreadable}"; no check-in scheduled.`);
+        }
+        conv = conversations.update(id, patch);
+      }
+    }
     const reqs = await absorbRequests(agent,
       { repo: conv.repo, issue_number: conv.issueNumber, pr_number: conv.prNumber, depth: conv.depth, id: conv.id },
-      absorbNotes(agent, out));
+      replyText);
     let reply = await absorbSpinOff(conv, reqs.text);
 
     const delivered = await deliverDesk(conv, dir, ws.cacheDir, ws.remoteHead, agent);
@@ -1440,6 +1508,7 @@ async function runTurn(id) {
     reply = reply.trim() || '(no response)';
     if (delivered.prOpened) reply += `\n\n🔗 Opened PR #${delivered.prOpened}`;
     if (delivered.footer.length) reply += '\n\n' + delivered.footer.join('\n');
+    if (statusFooter.length) reply += '\n\n' + statusFooter.join('\n');
     if (reqs.results.length) reply += '\n\n' + reqs.results.join('\n');
     if (target !== 'web') await postComment(conv.repo, target, reply, agent);
     conversations.appendMessage(id, {
@@ -1878,6 +1947,7 @@ function webSummary(c) {
     web: !!c.web, branch: c.branch, status: runningIds.has(c.id) ? 'running' : c.status,
     queued: queuedIds.has(c.id), pending: (c.lastInboundSeq || 0) > c.processedSeq,
     pinned: !!c.pinned, desk: held ? held.name : null, lastError: c.lastError || null,
+    stage: c.stage || 'active', waitingFor: c.waitingFor || null, wakeAt: c.wakeAt || null, wakeReason: c.wakeReason || null,
     updatedAt: c.updatedAt, createdAt: c.createdAt,
     last: last ? { who: last.from && last.from.type === 'colleague' ? 'colleague' : ((last.from && last.from.login) || 'someone'), text: String(last.text || '').slice(0, 160) } : null,
   };
@@ -1937,7 +2007,7 @@ app.get('/api/conversations/stream', (req, res) => {
 app.get('/api/conversations/:id', (req, res) => {
   const c = resolveConversation(req.params.id);
   if (!c) return res.status(404).json({ error: 'conversation not found' });
-  res.json({ conversation: webSummary(c), messages: conversations.messages(c.id), activity: conversations.activity(c.id) });
+  res.json({ conversation: webSummary(c), messages: conversations.messages(c.id), activity: conversations.activity(c.id), workNotes: conversations.workNotes(c.id) });
 });
 
 const webAuthor = (req) => (req.auth && req.auth.user) || 'operator';
@@ -2412,6 +2482,7 @@ const server = app.listen(PORT, '0.0.0.0', () => {
   console.log(`Serving static assets from: ${staticRoot}`);
   try { releaseOrphanDesks(); } catch (e) { console.error(`[conv] freeing orphan desks failed: ${e.message}`); }
   resumePendingConversations();
+  setInterval(() => { try { checkWakes(); } catch (e) { console.error(`[wake] ${e.message}`); } }, WAKE_POLL_MS);
   setTimeout(() => {
     reconcileSweep().catch((e) => console.error('[reconcile] sweep failed:', scrubToken(e.message)));
   }, 5000);

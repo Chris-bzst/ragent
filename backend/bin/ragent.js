@@ -41,8 +41,10 @@ async function main() {
     const { conversations } = await call('GET', '/api/local/conversations');
     if (!conversations.length) return console.log('No conversations yet.');
     for (const c of conversations) {
-      const flags = [c.status, c.pinned ? 'TAKEN' : '', c.pending ? 'pending' : ''].filter(Boolean).join(', ');
-      console.log(`${c.id.slice(0, 8)}  ${label(c).padEnd(28)} ${flags.padEnd(24)} ${c.title}`);
+      const flags = [c.status, c.pinned ? 'TAKEN' : '', c.pending ? 'pending' : '',
+        c.stage && c.stage !== 'active' ? (c.stage === 'waiting' && c.waitingFor ? `waiting: ${c.waitingFor}` : c.stage) : '',
+        c.wakeAt ? `wakes ${c.wakeAt.slice(0, 16).replace('T', ' ')}` : ''].filter(Boolean).join(', ');
+      console.log(`${c.id.slice(0, 8)}  ${label(c).padEnd(28)} ${flags.padEnd(32)} ${c.title}`);
     }
   } else if (cmd === 'take' && ref) {
     const r = await call('POST', `/api/local/conversations/${encodeURIComponent(ref)}/take`);

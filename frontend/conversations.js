@@ -51,7 +51,19 @@
     if (c.queued || c.pending) return el('span', { class: 'badge waiting' }, 'queued');
     if (c.status === 'failed') return el('span', { class: 'badge failed' }, 'failed');
     if (c.status === 'closed') return el('span', { class: 'badge' }, 'closed');
+    if (c.stage === 'waiting') return el('span', { class: 'badge waiting', title: c.waitingFor || '' }, c.waitingFor ? `waiting: ${c.waitingFor}` : 'waiting');
+    if (c.stage === 'done') return el('span', { class: 'badge done' }, 'done');
+    if (c.stage === 'abandoned') return el('span', { class: 'badge' }, 'abandoned');
     return el('span', { class: 'badge' }, 'idle');
+  }
+
+  function when(iso) {
+    const d = new Date(iso);
+    const mins = Math.round((d.getTime() - Date.now()) / 60000);
+    if (mins < 1) return 'any moment';
+    if (mins < 60) return `in ${mins}m`;
+    if (mins < 1440) return `in ${Math.round(mins / 60)}h`;
+    return d.toLocaleString();
   }
 
   async function api(method, path, body) {
@@ -83,7 +95,7 @@
       const last = c.last ? `${c.last.who === 'colleague' ? 'Ragent' : c.last.who}: ${c.last.text}` : '';
       list.append(el('div', { class: `item${state.current === c.id ? ' sel' : ''}`, onclick: () => open(c.id) },
         el('div', { class: 'top' }, el('span', { class: 'title' }, c.title || where(c)), badge(c)),
-        el('div', { class: 'sub' }, `${where(c)}${c.web ? ' · web' : ''} · ${ago(c.updatedAt)}`),
+        el('div', { class: 'sub' }, `${where(c)}${c.web ? ' · web' : ''} · ${ago(c.updatedAt)}${c.wakeAt ? ` · ⏰ ${when(c.wakeAt)}` : ''}`),
         last ? el('div', { class: 'sub' }, last) : null));
     }
   }
@@ -118,7 +130,7 @@
   }
 
   function renderDetail() {
-    const { conversation: c, messages, activity } = state.detail;
+    const { conversation: c, messages, activity, workNotes } = state.detail;
     const thread = $('#thread');
     const keepScroll = thread && thread.scrollHeight - thread.scrollTop - thread.clientHeight > 80 ? thread.scrollTop : null;
     const meta = el('div', { class: 'meta' },
@@ -127,12 +139,18 @@
       el('span', {}, 'branch ', el('code', {}, c.branch)),
       c.web && !c.issue ? el('span', {}, 'started here') : null,
       el('span', {}, 'take over: ', el('code', {}, `ragent take ${c.id.slice(0, 8)}`)),
+      c.wakeAt ? el('span', {}, `⏰ next check-in ${when(c.wakeAt)}${c.wakeReason ? ` — ${c.wakeReason}` : ''}`) : null,
       c.lastError && c.status === 'failed' ? el('span', { class: 'err' }, c.lastError) : null);
+    const notesOpen = document.querySelector('#worknotes') ? document.querySelector('#worknotes').open : false;
+    const notes = workNotes && workNotes.trim()
+      ? el('details', { class: 'worknotes', id: 'worknotes', ...(notesOpen ? { open: '' } : {}) },
+        el('summary', {}, 'Work notes — its plan and progress'), el('div', { class: 'body' }, workNotes))
+      : null;
     const head = el('div', { class: 'head' },
       el('div', { class: 'title' },
         el('button', { class: 'back', onclick: back }, '‹'),
         el('span', {}, c.title || where(c)), badge(c)),
-      meta);
+      meta, notes);
 
     const t = el('div', { id: 'thread' });
     for (const m of messages) {

@@ -1267,3 +1267,75 @@ test('PR #11 review regressions', async (t) => {
     assert.strictEqual(statuses[statuses.length - 1], 'idle', `last status the view saw: ${statuses.join(' → ')}`);
   });
 });
+
+test('work notes, status and wake-ups', async (t) => {
+  const gh = await mockGithub();
+  const world = makeWorld();
+  fs.mkdirSync(path.join(world.ws, 'agents'), { recursive: true });
+  fs.writeFileSync(path.join(world.ws, 'agents', 'agents.json'), JSON.stringify({ 'o/r': { name: 'rex' } }));
+  const env = { RAGENT_MIN_WAKE_SEC: '1', RAGENT_WAKE_POLL_MS: '200' };
+  let srv = await bootServer(world, gh, env);
+  t.after(async () => { await srv.kill(); gh.server.close(); });
+  const convOf = (n) => index(world)[`issue:${REPO}#${n}`];
+  const detail = async (id) => (await local(srv.port, 'GET', `/api/conversations/${encodeURIComponent(id)}`)).body;
+  const lastPrompt = (n) => callsFor(world, n).pop().prompt;
+
+  await t.test('blocks are taken off the reply: work notes, status, project notes — in any order', async () => {
+    await webhook(srv.port, 'issues', labeled(160, 'WORKNOTES:migrate-db STATUS:waiting:chris PROJECT_NOTES:no-orm'));
+    await waitFor(() => repliesOn(gh, 160).length === 1, 'reply on #160');
+    const reply = repliesOn(gh, 160)[0].body;
+    assert.doesNotMatch(reply, /ragent-(status|worknotes|notes)/);
+    assert.match(reply, /^stub reply: answered/);
+    const d = await detail(convOf(160));
+    assert.match(d.workNotes, /# Plan\n- migrate-db\n```bash\nnpm test\n```/, 'work notes kept, inner fence and all');
+    assert.strictEqual(d.conversation.stage, 'waiting');
+    assert.strictEqual(d.conversation.waitingFor, 'chris');
+    assert.match(fs.readFileSync(path.join(world.ws, 'agents', 'o-r', 'notes.md'), 'utf8'), /convention: no-orm/);
+    const ls = execFileSync(process.execPath, [path.join(__dirname, '..', 'bin', 'ragent.js'), 'ls'], { encoding: 'utf8', env: { ...process.env, RAGENT_PORT: String(srv.port) } });
+    assert.match(ls, /waiting: chris/);
+  });
+
+  await t.test('the next turn sees the work notes, and is working again', async () => {
+    await webhook(srv.port, 'issue_comment', ragentComment(160, 'here is my answer'));
+    await waitFor(() => repliesOn(gh, 160).length === 2, 'second reply on #160');
+    assert.match(lastPrompt(160), /YOUR WORK NOTES FOR THIS CONVERSATION[^\n]*\n# Plan\n- migrate-db/);
+    assert.strictEqual((await detail(convOf(160))).conversation.stage, 'active');
+  });
+
+  await t.test('done', async () => {
+    await webhook(srv.port, 'issue_comment', ragentComment(160, 'STATUS:done'));
+    await waitFor(() => repliesOn(gh, 160).length === 3, 'third reply on #160');
+    assert.strictEqual((await detail(convOf(160))).conversation.stage, 'done');
+  });
+
+  await t.test('a requested wake-up wakes the conversation, and survives a restart', async () => {
+    await webhook(srv.port, 'issues', labeled(161, 'STATUS:waiting:chris WAKE:3s'));
+    await waitFor(() => repliesOn(gh, 161).length === 1, 'reply on #161');
+    assert.match(repliesOn(gh, 161)[0].body, /⏰ Next check-in: .* — follow up/);
+    assert.ok((await detail(convOf(161))).conversation.wakeAt);
+    await srv.kill();
+    srv = await bootServer(world, gh, env);
+    await waitFor(() => repliesOn(gh, 161).length === 2, 'woken after the restart', 15000);
+    assert.match(lastPrompt(161), /⏰ The wake-up you scheduled: follow up/);
+    const c = (await detail(convOf(161))).conversation;
+    assert.strictEqual(c.wakeAt, null);
+    assert.strictEqual(c.stage, 'active');
+  });
+
+  await t.test('a conversation cannot keep waking itself forever', async () => {
+    fs.writeFileSync(path.join(world.home, 'keep-waking'), '');
+    await webhook(srv.port, 'issues', labeled(162, 'go'));
+    await waitFor(() => repliesOn(gh, 162).length >= 11, 'ten wake-ups', 40000);
+    await sleep(2500);
+    fs.rmSync(path.join(world.home, 'keep-waking'));
+    assert.strictEqual(repliesOn(gh, 162).length, 11, 'the first turn plus ten wake-ups, then it stops');
+    assert.strictEqual((await detail(convOf(162))).conversation.wakeAt, null);
+  });
+
+  await t.test('an unreadable wake time is reported, not guessed', async () => {
+    await webhook(srv.port, 'issues', labeled(163, 'WAKE:someday'));
+    await waitFor(() => repliesOn(gh, 163).length === 1, 'reply on #163');
+    assert.match(repliesOn(gh, 163)[0].body, /Could not read the wake-up time "someday"/);
+    assert.strictEqual((await detail(convOf(163))).conversation.wakeAt, null);
+  });
+});

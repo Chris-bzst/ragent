@@ -1,0 +1,51 @@
+const test = require('node:test');
+const assert = require('node:assert');
+const { peelTrailingBlocks, parseStatus, parseWake } = require('../conversations/blocks');
+
+const fence = '```';
+
+test('peels trailing blocks in any order, notes with inner fences intact', () => {
+  const msg = [
+    'Here is what I did.',
+    '',
+    `${fence}ragent-status`, 'status: waiting', 'waiting for: chris to pick A or B', fence,
+    `${fence}ragent-worknotes`, '# Plan', '1. migrate', `${fence}js`, 'const x = 1;', fence, '2. test', fence,
+    `${fence}ragent-notes`, 'Build: npm ci', fence,
+  ].join('\n');
+  const r = peelTrailingBlocks(msg);
+  assert.strictEqual(r.text, 'Here is what I did.');
+  assert.deepStrictEqual(r.blocks.map((b) => b.kind), ['status', 'worknotes', 'notes']);
+  assert.strictEqual(r.blocks[1].body, `# Plan\n1. migrate\n${fence}js\nconst x = 1;\n${fence}\n2. test`);
+  assert.strictEqual(r.blocks[2].body, 'Build: npm ci');
+});
+
+test('a reply that ends with an ordinary code sample keeps it', () => {
+  const msg = `Run this:\n\n${fence}bash\nnpm test\n${fence}`;
+  assert.deepStrictEqual(peelTrailingBlocks(msg), { text: msg, blocks: [] });
+});
+
+test('a mid-text request followed by a code sample is not swallowed', () => {
+  const msg = `${fence}ragent-request\n{"repo":"o/b"}\n${fence}\n\nThen:\n${fence}bash\nls\n${fence}`;
+  const r = peelTrailingBlocks(msg);
+  assert.strictEqual(r.text, msg);
+  assert.strictEqual(r.blocks.length, 0);
+});
+
+test('status lines', () => {
+  const now = Date.parse('2026-12-17T10:00:00Z');
+  assert.deepStrictEqual(parseStatus('status: waiting\nwaiting for: chris\nwake: 2h\nwake reason: ask again', now),
+    { stage: 'waiting', waitingFor: 'chris', wakeAt: now + 7200000, wakeReason: 'ask again', wakeUnreadable: null });
+  assert.strictEqual(parseStatus('Status: Done').stage, 'done');
+  assert.strictEqual(parseStatus('status: abandoned').stage, 'abandoned');
+  assert.strictEqual(parseStatus('status: working').stage, 'active');
+  assert.strictEqual(parseStatus('wake: someday').wakeUnreadable, 'someday');
+});
+
+test('wake times', () => {
+  const now = Date.parse('2026-12-17T10:00:00Z');
+  assert.strictEqual(parseWake('30m', now), now + 1800000);
+  assert.strictEqual(parseWake('in 1 day', now), now + 86400000);
+  assert.strictEqual(parseWake('90s', now), now + 90000);
+  assert.strictEqual(parseWake('2026-12-18T09:00:00Z', now), Date.parse('2026-12-18T09:00:00Z'));
+  assert.strictEqual(parseWake('soon', now), null);
+});
