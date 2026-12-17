@@ -3,10 +3,15 @@
 // and acts on markers in the NEW MESSAGES part of the prompt:
 //   REPORT:<file>        report whether <file> exists when the turn starts
 //   MAKE_COMMIT:<file>   write <file> and commit it (skipped if already committed)
+//   BRANCH_COMMIT:<file> commit <file> on a new side branch
 //   LEAVE_DIRTY:<file>   write <file> and leave it uncommitted
 //   CHECK_WIP:<file>     report whether <file> exists in the working tree
 //   CAT:<file>           print <file>
+//   CALL_LOCAL           call the local API from a child process; report the status
+//   INSTALL              "install a dependency": write node_modules/dep.txt (git-ignored)
+//   CHECK_DEPS           report whether node_modules/dep.txt exists
 //   SLOW                 sleep 4s before answering (to kill the server mid-turn)
+//   FAIL_ONCE            exit 1 the first time it is seen (per $HOME)
 //   FAIL                 exit 1 (after SLOW, if both)
 // Sessions: --session-id creates $HOME/stub-sessions/<id>; --resume fails
 // like the real CLI when that file is missing.
@@ -53,6 +58,15 @@ process.stdin.on('end', async () => {
     execFileSync('git', ['commit', '-q', '-m', `Add ${m[1]}`]);
     said.push(`committed ${m[1]}`);
   }
+  for (const m of newPart.matchAll(/BRANCH_COMMIT:([\w.-]+)/g)) {
+    // Commit on a side branch, off the conversation's branch.
+    if (fs.existsSync(m[1])) { said.push(`${m[1]} already committed`); continue; }
+    execFileSync('git', ['checkout', '-q', '-B', `side-${m[1]}`]);
+    fs.writeFileSync(m[1], `content of ${m[1]}\n`);
+    execFileSync('git', ['add', m[1]]);
+    execFileSync('git', ['commit', '-q', '-m', `Add ${m[1]} on a side branch`]);
+    said.push(`committed ${m[1]} on a side branch`);
+  }
   for (const m of newPart.matchAll(/LEAVE_DIRTY:([\w.-]+)/g)) {
     fs.writeFileSync(m[1], 'work in progress\n');
     said.push(`left ${m[1]} uncommitted`);
@@ -60,10 +74,27 @@ process.stdin.on('end', async () => {
   for (const m of newPart.matchAll(/CHECK_WIP:([\w.-]+)/g)) {
     said.push(fs.existsSync(m[1]) ? `wip ${m[1]} present` : `wip ${m[1]} missing`);
   }
+  if (/\bCALL_LOCAL\b/.test(newPart)) {
+    // A child of the agent (like `curl` run from a Bash tool call) calls the local API.
+    const port = fs.readFileSync(path.join(home, 'server-port'), 'utf8').trim();
+    const code = `require('http').get('http://127.0.0.1:${port}/api/local/conversations', (r) => { process.stdout.write(String(r.statusCode)); r.resume(); }).on('error', (e) => process.stdout.write('error ' + e.message))`;
+    said.push(`local api: ${execFileSync(process.execPath, ['-e', code], { encoding: 'utf8' })}`);
+  }
+  if (/\bINSTALL\b/.test(newPart)) {
+    fs.mkdirSync('node_modules', { recursive: true });
+    fs.writeFileSync('node_modules/dep.txt', 'dep\n');
+    said.push('installed deps');
+  }
+  if (/\bCHECK_DEPS\b/.test(newPart)) said.push(fs.existsSync('node_modules/dep.txt') ? 'deps present' : 'deps absent');
   for (const m of newPart.matchAll(/CAT:([\w.-]+)/g)) {
     said.push(`${m[1]}=[${fs.existsSync(m[1]) ? fs.readFileSync(m[1], 'utf8').trim() : ''}]`);
   }
   if (/\bSLOW\b/.test(newPart)) await new Promise((r) => setTimeout(r, 4000));
+  if (/\bFAIL_ONCE\b/.test(newPart) && !fs.existsSync(path.join(home, 'failed-once'))) {
+    fs.writeFileSync(path.join(home, 'failed-once'), '');
+    process.stderr.write('stub: failing once\n');
+    process.exit(1);
+  }
   if (/\bFAIL\b/.test(newPart)) { process.stderr.write('stub: asked to fail\n'); process.exit(1); }
   process.stdout.write(`stub reply: ${said.join(', ') || 'answered'}\n`);
 });

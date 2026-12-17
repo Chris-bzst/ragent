@@ -55,13 +55,25 @@ Each registered agent gets:
 - **Own-repo autonomy** — each agent owns the full git workflow for its repository: it commits, pushes, and resolves conflicts itself (its worktree's remote is authenticated). Cross-repo discipline is structural — a job's worktree contains only its own repo — plus an explicit prompt contract; server secrets (webhook secret, basic-auth) never enter the agent's env. This model assumes the instance manages **your own private repos with trusted issue authors**; if a repo goes public, move that repo to its own fine-grained per-repo token.
 - **Cross-repo requests** — an agent never touches a peer repo. It emits a ` ```ragent-request {"repo", "title", "body"} ` block; the server opens a labeled issue in the target repo, waking that repo's agent, and reports the outcome back on the origin issue. Delegation chains carry `ragent-meta` origin/depth metadata and stop at `RAGENT_MAX_DEPTH` (default 3).
 
-**Conversations**: every piece of work is a persistent conversation (`/workspace/conversations/`), not a one-shot job. A labeled issue opens one; each `/ragent <message>` on the issue — or on the PR it produced — and each Probe report continues the same conversation, resuming the same Claude Code session, so the agent never starts from scratch. In every turn the agent decides whether to answer, ask a clarifying question, or change code; commits land on the conversation's branch (`probe/issue-<N>`), which the server pushes and opens a PR for. The agent reacts 👀 as soon as a message arrives. Conversations survive restarts: a turn cut off by a redeploy runs again on boot, and uncommitted work is kept between turns.
+**Conversations**: every piece of work is a persistent conversation (`/workspace/.ragent/conversations/`), not a one-shot job. A labeled issue opens one; each `/ragent <message>` on the issue — or on the PR it produced — and each Probe report continues the same conversation, resuming the same Claude Code session, so the agent never starts from scratch. In every turn the agent decides whether to answer, ask a clarifying question, or change code; commits land on the conversation's branch (`ragent/issue-<N>`), which the server pushes and opens a PR for. The agent reacts 👀 as soon as a message arrives. Conversations survive restarts: a turn cut off by a redeploy runs again on boot, and uncommitted work is kept between turns.
 
-Turns for the same repo run one at a time; different repos run in parallel up to `DISPATCH_CONCURRENCY`.
+**Desks**: turns run on reusable working copies, a pool per repo (`/workspace/.ragent/desks/`). Between conversations a desk is reset to a clean checkout but keeps files git ignores, so installed dependencies and build caches are reused. A conversation's commits and uncommitted edits are saved when its turn ends — even a failed one — and restored the next time it gets a desk.
 
-**Configuration**: the GitHub token and webhook secret come from env vars (`DISPATCH_GITHUB_TOKEN`, `GITHUB_WEBHOOK_SECRET`) or, as a fallback, from `/workspace/.ragent/config.json` (`{ "github_token", "webhook_secret" }`) — the file is read lazily, so it can be edited from the instance's own terminal without a restart, and the webhook secret is auto-generated there on first boot. Everything else (labels, webhooks, the registry) can be set up conversationally: the web-terminal Claude session acts as the instance's orchestrator (see `ORCHESTRATOR.md`, seeded into `/workspace`) — tell it to "onboard owner/repo" and it creates the label, the webhook, and the registry entry.
+**Taking over**: from the instance's terminal, step into a conversation's working copy and hand it back:
 
-Tuning env: `DISPATCH_ISSUE_LABEL` (default `agent`), `RAGENT_MAX_DEPTH` (default 3), `DISPATCH_CONCURRENCY` (default 1).
+```bash
+ragent ls                                   # conversations, their status
+ragent take you/repo#12                     # check it out for you; prints the path; the agent waits
+ragent release you/repo#12 "now add tests"  # pushes your commits, keeps your edits, wakes the agent
+```
+
+Turns for the same repo run one at a time; different repos run in parallel up to `RAGENT_CONCURRENCY`.
+
+Everything Ragent manages lives under `/workspace/.ragent/`: `config.json`, `conversations/`, `desks/`, and `repos/` (a cache clone per repo, which also holds each conversation's saved commits and edits). Instances that predate this layout are migrated on boot.
+
+**Configuration**: the GitHub token and webhook secret come from env vars (`RAGENT_GITHUB_TOKEN`, `GITHUB_WEBHOOK_SECRET`) or, as a fallback, from `/workspace/.ragent/config.json` (`{ "github_token", "webhook_secret" }`) — the file is read lazily, so it can be edited from the instance's own terminal without a restart, and the webhook secret is auto-generated there on first boot. Everything else (labels, webhooks, the registry) can be set up conversationally: the web-terminal Claude session acts as the instance's orchestrator (see `ORCHESTRATOR.md`, seeded into `/workspace`) — tell it to "onboard owner/repo" and it creates the label, the webhook, and the registry entry.
+
+Tuning env: `RAGENT_ISSUE_LABEL` (default `agent`), `RAGENT_MAX_DEPTH` (default 3), `RAGENT_CONCURRENCY` (default 1), `RAGENT_GIT_AUTHOR_NAME` / `RAGENT_GIT_AUTHOR_EMAIL`. Probe (the acceptance agent) posts its findings to `/api/probe` (also served at its historical path `/api/dispatch`), signed with `RAGENT_PROBE_SECRET`. The older `DISPATCH_*` / `PROBE_DISPATCH_SECRET` names are still read.
 
 ## Features
 

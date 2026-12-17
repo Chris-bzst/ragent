@@ -100,14 +100,24 @@ if [ ! -f /workspace/.claude/CLAUDE.md ]; then
 
 - Orchestration here is a capability of the workspace, not a resident agent:
   any interactive session (cwd under `/workspace`, but NOT under
-  `/workspace/dispatch/`) can act for the operator. When the user asks to
-  delegate work to per-repo agents, onboard a repo, or plan multi-repo tasks,
-  FIRST read `/workspace/ORCHESTRATOR.md`, and keep
+  `/workspace/.ragent/`) can act for the operator. When the user asks to
+  delegate work, onboard a repo, or plan multi-repo tasks, FIRST read
+  `/workspace/ORCHESTRATOR.md`, and keep
   `/workspace/agents/_orchestrator/notes.md` current while doing that work —
   it is the only continuity between sessions.
-- If you are a dispatch run (cwd under `/workspace/dispatch/`): ignore the
-  line above; your instructions are in your prompt.
+- If you are a colleague session (cwd under `/workspace/.ragent/`, working on
+  one conversation): ignore the line above; your instructions are in your
+  prompt.
 EOF
+else
+    # Instances seeded before conversations: their notes exempt sessions under
+    # /workspace/dispatch/, where agents no longer work. Retarget the
+    # exemption (the phrases below appear in every earlier seeded version).
+    sed -i -e 's#`/workspace/dispatch/`#`/workspace/.ragent/`#g' \
+           -e 's#a dispatch run#a colleague session#g' /workspace/.claude/CLAUDE.md
+fi
+if [ -f /workspace/ORCHESTRATOR.md ]; then
+    sed -i -e 's#`/workspace/dispatch/.cache/`#`/workspace/.ragent/repos/`#g' /workspace/ORCHESTRATOR.md
 fi
 
 echo "Configuration completed"
