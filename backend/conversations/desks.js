@@ -75,8 +75,24 @@ class DeskPool {
     }
     d.conv = convId;
     d.lastConv = convId;
+    d.repo = repo;
     this._save(repo, desks);
     return { ...d };
+  }
+
+  // Every held desk, across repos: [{ repo, name, path, conv, ... }].
+  held() {
+    let dirs = [];
+    try { dirs = fs.readdirSync(this.root); } catch (_) { return []; }
+    const out = [];
+    for (const slug of dirs) {
+      let desks = [];
+      try { desks = JSON.parse(fs.readFileSync(path.join(this.root, slug, 'desks.json'), 'utf8')) || []; } catch (_) { continue; }
+      for (const d of desks) {
+        if (d.conv && d.repo) out.push({ ...d, path: path.join(this.root, slug, d.name) });
+      }
+    }
+    return out;
   }
 
   // Throw a desk away and check it out afresh (it lost its ignored files).

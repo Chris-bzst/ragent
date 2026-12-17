@@ -130,12 +130,14 @@ app.post('/api/local/conversations/:ref/take', async (req, res) => {
   const c = resolveConversation(req.params.ref);
   if (!c) return res.status(404).json({ error: `no conversation matches "${req.params.ref}"` });
   if (c.status === 'closed') return res.status(409).json({ error: 'the conversation is closed' });
+  const ac = new AbortController();
+  res.on('close', () => { if (!res.writableEnded) ac.abort(); });
   try {
-    const r = await takeConversation(c.id);
+    const r = await takeConversation(c.id, ac.signal);
     res.json({ conversation: conversationSummary(r.conv), path: r.desk.path, already: !!r.already, notes: r.notes || [] });
   } catch (e) {
     console.error(`[conv] take ${c.id} failed: ${scrubToken(e.message)}`);
-    res.status(500).json({ error: scrubToken(e.message) });
+    if (!res.headersSent) res.status(e.status || 500).json({ error: scrubToken(e.message) });
   }
 });
 
@@ -145,11 +147,13 @@ app.post('/api/local/conversations/:ref/release', express.json(), async (req, re
   if (!c.pinned) return res.status(409).json({ error: 'the conversation is not taken over' });
   try {
     const message = req.body && typeof req.body.message === 'string' ? req.body.message.trim() : '';
-    const r = await releaseConversation(c.id, message);
+    const ac = new AbortController();
+    res.on('close', () => { if (!res.writableEnded) ac.abort(); });
+    const r = await releaseConversation(c.id, message, ac.signal);
     res.json({ conversation: conversationSummary(r.conv), prOpened: r.prOpened || null, notes: r.footer || [] });
   } catch (e) {
     console.error(`[conv] release ${c.id} failed: ${scrubToken(e.message)}`);
-    res.status(e.status || 500).json({ error: scrubToken(e.message) });
+    if (!res.headersSent) res.status(e.status || 500).json({ error: scrubToken(e.message) });
   }
 });
 
@@ -585,7 +589,10 @@ async function prConversation(repo, prNumber, title) {
     if (issue && issue.number) {
       const { conv } = issueConversation(repo, issue, pr.base);
       conversations.addKey(conv.id, prKey(repo, prNumber));
-      return conversations.update(conv.id, { prNumber });
+      // The PR's branch is where this issue's work is, unless the
+      // conversation already pushed elsewhere.
+      const branch = conv.branch !== pr.branch && !conv.pushedHead ? { branch: pr.branch, legacyBranchChecked: true } : {};
+      return conversations.update(conv.id, { prNumber, ...branch });
     }
   }
   return conversations.create({
@@ -622,7 +629,7 @@ function pumpConversations() {
     const id = runQueue[i];
     const conv = conversations.get(id);
     if (!conv) { runQueue.splice(i, 1); queuedIds.delete(id); continue; }
-    if (activeRepos.has(conv.repo)) { i++; continue; }
+    if (activeRepos.has(conv.repo) || repoWaiters.has(conv.repo)) { i++; continue; }
     runQueue.splice(i, 1);
     queuedIds.delete(id);
     runningIds.add(id);
@@ -843,20 +850,22 @@ async function absorbSpinOff(conv, text) {
 // and edits are kept whichever branch is checked out.
 function saveDeskState(dir, cacheDir, conv) {
   if (!dir || !fs.existsSync(path.join(dir, '.git'))) return false;
-  tryGit(dir, 'rebase', '--abort');
-  tryGit(dir, 'merge', '--abort');
-  tryGit(dir, 'cherry-pick', '--abort');
   let saved = false;
-  // The branch tip, wherever HEAD is (the branch ref is shared by all
-  // worktrees of the cache clone).
-  const tip = tryGit(cacheDir, 'rev-parse', '--verify', '-q', `refs/heads/${conv.branch}`);
-  const ahead = tip && Number(tryGit(cacheDir, 'rev-list', '--count', `refs/remotes/origin/${conv.base}..${tip}`) || 0) > 0;
-  if (ahead) { git(cacheDir, 'update-ref', `refs/ragent/conv/${conv.id}`, tip); saved = true; }
+  // Edits first, before an abort below resets the tree. Mid-merge or
+  // mid-rebase, `add -A` records conflicted files as they are.
   if (tryGit(dir, 'status', '--porcelain')) {
     tryGit(dir, 'add', '-A');
     const sha = tryGit(dir, 'stash', 'create');
     if (sha) { git(cacheDir, 'update-ref', `refs/ragent/wip/${conv.id}`, sha); saved = true; }
   }
+  tryGit(dir, 'rebase', '--abort');
+  tryGit(dir, 'merge', '--abort');
+  tryGit(dir, 'cherry-pick', '--abort');
+  // The branch tip, wherever HEAD is (the branch ref is shared by all
+  // worktrees of the cache clone).
+  const tip = tryGit(cacheDir, 'rev-parse', '--verify', '-q', `refs/heads/${conv.branch}`);
+  const ahead = tip && Number(tryGit(cacheDir, 'rev-list', '--count', `refs/remotes/origin/${conv.base}..${tip}`) || 0) > 0;
+  if (ahead) { git(cacheDir, 'update-ref', `refs/ragent/conv/${conv.id}`, tip); saved = true; }
   return saved;
 }
 
@@ -866,9 +875,24 @@ function isAncestor(dir, a, b) {
 
 // Hold a repo's cache clone for git work outside a turn (taking a
 // conversation over, handing it back). Turns of the same repo hold it too.
-async function withRepoLock(repo, fn) {
-  while (activeRepos.has(repo)) await new Promise((r) => setTimeout(r, 300));
-  activeRepos.add(repo);
+// A waiting person goes before queued turns (the scheduler leaves a repo
+// alone while someone waits for it). `signal` cancels the wait — e.g. the
+// CLI was interrupted — so a forgotten request never takes effect later.
+const repoWaiters = new Map(); // repo → number of withRepoLock callers waiting
+async function withRepoLock(repo, fn, signal) {
+  const cancelled = () => Object.assign(new Error('cancelled'), { status: 499 });
+  repoWaiters.set(repo, (repoWaiters.get(repo) || 0) + 1);
+  try {
+    while (activeRepos.has(repo)) {
+      if (signal && signal.aborted) throw cancelled();
+      await new Promise((r) => setTimeout(r, 300));
+    }
+    if (signal && signal.aborted) throw cancelled();
+    activeRepos.add(repo);
+  } finally {
+    const n = (repoWaiters.get(repo) || 1) - 1;
+    if (n > 0) repoWaiters.set(repo, n); else repoWaiters.delete(repo);
+  }
   try { return await fn(); } finally { activeRepos.delete(repo); pumpConversations(); }
 }
 
@@ -881,6 +905,7 @@ async function prepareDesk(conv, { interrupted = false } = {}) {
   const convRef = `refs/ragent/conv/${id}`;
   const wipRef = `refs/ragent/wip/${id}`;
   const notes = [];
+  let carry = null;
   const cacheDir = prepareCache(conv.repo);
 
   // A desk this conversation still holds was left by a turn that died with
@@ -904,9 +929,26 @@ async function prepareDesk(conv, { interrupted = false } = {}) {
       const root = conv.branchRoot || conv.branch;
       const gen = (conv.branchGen || 1) + 1;
       console.error(`[conv] ${id}: PR #${conv.prNumber} is ${pr.state}; next work goes on ${root}-${gen}`);
+      // Commits made after the last push (e.g. by a person who had taken the
+      // conversation over) are not in the finished PR: carry them over.
+      const oldLocal = tryGit(cacheDir, 'rev-parse', '--verify', '-q', convRef);
+      if (oldLocal && conv.pushedHead && oldLocal !== conv.pushedHead && isAncestor(cacheDir, conv.pushedHead, oldLocal)) {
+        carry = { from: conv.pushedHead, to: oldLocal };
+      }
       conv = conversations.update(id, { branchRoot: root, branchGen: gen, branch: `${root}-${gen}`, prNumber: null, pushedHead: null });
       tryGit(cacheDir, 'update-ref', '-d', convRef);
     }
+  }
+
+  // An issue handled before conversations has its work (and maybe its PR)
+  // on probe/issue-N: keep working there rather than starting a second branch.
+  if (!conv.legacyBranchChecked && conv.issueNumber && !conv.pushedHead &&
+      conv.branch === `ragent/issue-${conv.issueNumber}` && !tryGit(cacheDir, 'rev-parse', '--verify', '-q', convRef)) {
+    const legacy = `probe/issue-${conv.issueNumber}`;
+    let found = false;
+    try { fetchBranch(cacheDir, legacy); found = true; } catch (_) {}
+    conv = conversations.update(id, { legacyBranchChecked: true, ...(found ? { branch: legacy } : {}) });
+    if (found) console.error(`[conv] ${id}: continuing on the existing ${legacy}`);
   }
 
   fetchBranch(cacheDir, conv.base);
@@ -960,6 +1002,12 @@ async function prepareDesk(conv, { interrupted = false } = {}) {
     notes.push(`Your earlier commits on \`${conv.branch}\` (up to ${localHead.slice(0, 8)}) were never pushed, and they conflict with commits someone else pushed to the branch since. The branch now starts from the remote; your commits are saved at \`${keep}\`. Cherry-pick what is still needed.`);
     console.error(`[conv] ${id}: unpushed commits conflict with the remote; kept at ${keep}`);
   }
+  if (carry && tryGit(dir, 'cherry-pick', `${carry.from}..${carry.to}`) === null) {
+    tryGit(dir, 'cherry-pick', '--abort');
+    const keep = `refs/ragent/unpushed/${id}`;
+    git(cacheDir, 'update-ref', keep, carry.to);
+    notes.push(`Commits made after the last push (${carry.from.slice(0, 8)}..${carry.to.slice(0, 8)}) could not be moved onto the fresh branch \`${conv.branch}\`; they are saved at \`${keep}\`. Cherry-pick what is still needed.`);
+  }
   const startHead = git(dir, 'rev-parse', 'HEAD');
   const wipSha = tryGit(cacheDir, 'rev-parse', '--verify', '-q', wipRef);
   if (wipSha) {
@@ -994,7 +1042,7 @@ async function deliverDesk(conv, dir, cacheDir, remoteHead, agent) {
       // Usually the branch moved on the remote meanwhile: rebase and retry once.
       try {
         fetchBranch(cacheDir, conv.branch);
-        git(dir, 'rebase', '-q', `refs/remotes/origin/${conv.branch}`);
+        git(dir, 'rebase', '-q', '--autostash', `refs/remotes/origin/${conv.branch}`);
         git(dir, 'push', 'origin', `HEAD:refs/heads/${conv.branch}`);
         pushedNow = true;
       } catch (e2) {
@@ -1019,10 +1067,28 @@ async function deliverDesk(conv, dir, cacheDir, remoteHead, agent) {
   return { conv, footer, prOpened };
 }
 
-// Give the desk back to the pool, after saving what is on it.
+// Give the desk back to the pool, after saving what is on it. If saving
+// fails, the desk stays held: the conversation's next turn salvages it.
 function releaseDesk(conv, dir, cacheDir) {
-  saveDeskState(dir, cacheDir, conv);
+  try { saveDeskState(dir, cacheDir, conv); } catch (e) {
+    console.error(`[conv] ${conv.id}: could not save ${dir} (${scrubToken(e.message)}); keeping it held`);
+    return;
+  }
   desks.release(conv.repo, conv.id);
+}
+
+// Boot: a desk still held by a conversation that will not run again soon
+// (its turn died after the bookkeeping, it was closed, it gave up after
+// repeated failures) would stay held forever. Save it and free it.
+function releaseOrphanDesks() {
+  const pending = new Set(conversations.pending().map((c) => c.id));
+  for (const d of desks.held()) {
+    const c = conversations.get(d.conv);
+    if (c && (c.pinned || pending.has(c.id))) continue; // its next turn (or its person) needs it as it is
+    if (c) releaseDesk(c, d.path, path.join(REPOS_DIR, c.repo.replace('/', '-')));
+    else desks.release(d.repo, d.conv);
+    console.error(`[conv] freed ${d.repo} ${d.name}, left held by ${d.conv}`);
+  }
 }
 
 // One turn of a conversation.
@@ -1122,7 +1188,13 @@ async function runTurn(id) {
   } finally {
     // Success or failure: keep the conversation's commits and edits, then
     // free the desk (ignored files such as installed dependencies stay).
-    if (ws) releaseDesk(conversations.get(id) || conv, ws.dir, ws.cacheDir);
+    const latest = conversations.get(id) || conv;
+    if (ws) releaseDesk(latest, ws.dir, ws.cacheDir);
+    else {
+      // prepareDesk failed, possibly after taking a desk.
+      const held = desks.heldBy(latest.repo, id);
+      if (held) releaseDesk(latest, held.path, path.join(REPOS_DIR, latest.repo.replace('/', '-')));
+    }
   }
 }
 
@@ -1142,7 +1214,7 @@ function resolveConversation(ref) {
   return null;
 }
 
-async function takeConversation(id) {
+async function takeConversation(id, signal) {
   const c0 = conversations.get(id);
   return withRepoLock(c0.repo, async () => {
     while (runningIds.has(id)) await new Promise((r) => setTimeout(r, 300));
@@ -1156,26 +1228,36 @@ async function takeConversation(id) {
     const pinnedConv = conversations.update(id, { pinned: true });
     console.error(`[conv] ${id}: taken over on ${ws.desk.name}`);
     return { conv: pinnedConv, desk: ws.desk, notes: ws.notes };
-  });
+  }, signal);
 }
 
-async function releaseConversation(id, message) {
+async function releaseConversation(id, message, signal) {
   const c0 = conversations.get(id);
   return withRepoLock(c0.repo, async () => {
     let conv = conversations.get(id);
     const held = desks.heldBy(conv.repo, id);
-    if (held && conv.pinned && fs.existsSync(path.join(held.path, '.git')) &&
-        tryGit(held.path, 'symbolic-ref', '-q', '--short', 'HEAD') !== conv.branch) {
-      const e = new Error(`the working copy is not on \`${conv.branch}\` (switched branches, or a rebase/merge in progress). Finish it and check out ${conv.branch}, then hand it back.`);
-      e.status = 409;
-      throw e;
+    if (held && conv.pinned && fs.existsSync(path.join(held.path, '.git'))) {
+      const inProgress = ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REBASE_HEAD', 'REVERT_HEAD']
+        .find((r) => tryGit(held.path, 'rev-parse', '-q', '--verify', r) !== null);
+      const onBranch = tryGit(held.path, 'symbolic-ref', '-q', '--short', 'HEAD') === conv.branch;
+      if (inProgress || !onBranch) {
+        const why = inProgress ? `a ${inProgress.replace('_HEAD', '').toLowerCase().replace('_', '-')} is in progress` : `the working copy is not on \`${conv.branch}\``;
+        const e = new Error(`${why}. Finish it (or abort it) and be on ${conv.branch}, then hand it back.`);
+        e.status = 409;
+        throw e;
+      }
     }
     let delivered = { footer: [], prOpened: null };
     if (held && conv.pinned) {
       const cacheDir = prepareCache(conv.repo);
       let remoteHead = null;
       try { fetchBranch(cacheDir, conv.branch); remoteHead = git(cacheDir, 'rev-parse', `refs/remotes/origin/${conv.branch}`); } catch (_) {}
-      if (fs.existsSync(path.join(held.path, '.git'))) {
+      const pr = conv.prNumber ? await getPull(conv.repo, conv.prNumber) : null;
+      if (pr && pr.state !== 'open') {
+        // Its branch is finished: the next turn moves these commits onto a
+        // fresh branch (prepareDesk) instead.
+        delivered.footer.push(`PR #${conv.prNumber} is already closed or merged, so nothing was pushed to \`${conv.branch}\`. Your commits are kept; the agent's next turn moves them onto a fresh branch${message ? '.' : ' (send it a message to wake it).'}`);
+      } else if (fs.existsSync(path.join(held.path, '.git'))) {
         // Commits are delivered now; uncommitted edits are saved by releaseDesk.
         delivered = await deliverDesk(conv, held.path, cacheDir, remoteHead, getAgent(conv.repo));
         conv = delivered.conv;
@@ -1191,7 +1273,7 @@ async function releaseConversation(id, message) {
     }
     console.error(`[conv] ${id}: handed back`);
     return { conv: conversations.get(id), ...delivered };
-  }).finally(() => {
+  }, signal).finally(() => {
     const after = conversations.get(id);
     if (after && after.status !== 'closed' && after.lastInboundSeq > after.processedSeq) scheduleConversation(id);
   });
@@ -1921,6 +2003,7 @@ const server = app.listen(PORT, '0.0.0.0', () => {
   console.log(`Frontend: http://localhost:${PORT}`);
   console.log(`Health: http://localhost:${PORT}/health`);
   console.log(`Serving static assets from: ${staticRoot}`);
+  try { releaseOrphanDesks(); } catch (e) { console.error(`[conv] freeing orphan desks failed: ${e.message}`); }
   resumePendingConversations();
   setTimeout(() => {
     reconcileSweep().catch((e) => console.error('[reconcile] sweep failed:', scrubToken(e.message)));

@@ -652,3 +652,142 @@ test('an older layout on the volume is migrated on boot', async (t) => {
   assert.deepStrictEqual(callsFor(world, 50).pop().args.slice(-2), ['--resume', a.id]);
   assert.strictEqual(meta(world, a.id).branch, 'probe/issue-50');
 });
+
+// A human creating a new branch on the remote (from main).
+function humanBranch(world, branch, file, content) {
+  const dir = fs.mkdtempSync(path.join(world.root, 'human-'));
+  const g = (...a) => execFileSync('git', ['-C', dir, '-c', 'user.name=h', '-c', 'user.email=h@h', ...a], { stdio: 'ignore' });
+  execFileSync('git', ['clone', '-q', world.bare, dir], { stdio: 'ignore' });
+  g('checkout', '-q', '-b', branch);
+  fs.writeFileSync(path.join(dir, file), content);
+  g('add', '.'); g('commit', '-q', '-m', `human ${file}`); g('push', '-q', 'origin', branch);
+}
+const remoteHas = (world, branch) => {
+  try { execFileSync('git', ['-C', world.bare, 'rev-parse', '--verify', '-q', `refs/heads/${branch}`], { stdio: 'ignore' }); return true; } catch (_) { return false; }
+};
+
+test('take-over: review regressions', async (t) => {
+  const gh = await mockGithub();
+  const world = makeWorld();
+  let srv = await bootServer(world, gh);
+  t.after(async () => { await srv.kill(); gh.server.close(); });
+  const convOf = (n) => index(world)[`issue:${REPO}#${n}`];
+  const inDesk = (dir) => (...a) => execFileSync('git', ['-C', dir, '-c', 'user.name=me', '-c', 'user.email=me@x', ...a], { stdio: 'ignore' });
+
+  await t.test('hand-back refuses during a merge; nothing is lost', async () => {
+    await webhook(srv.port, 'issues', labeled(70, 'MAKE_COMMIT:m.txt'));
+    await waitFor(() => repliesOn(gh, 70).length === 1, 'reply on #70');
+    const { body } = await local(srv.port, 'POST', `/api/local/conversations/${enc(70)}/take`);
+    const g = inDesk(body.path);
+    g('checkout', '-q', '-b', 'other', 'HEAD~1');
+    fs.writeFileSync(path.join(body.path, 'README.md'), 'B\n'); g('commit', '-qam', 'B');
+    g('checkout', '-q', 'ragent/issue-70');
+    fs.writeFileSync(path.join(body.path, 'README.md'), 'A\n'); g('commit', '-qam', 'A');
+    try { g('merge', 'other'); } catch (_) { /* conflict, as intended */ }
+    fs.writeFileSync(path.join(body.path, 'README.md'), 'half resolved\n');
+    const r = await local(srv.port, 'POST', `/api/local/conversations/${enc(70)}/release`, {});
+    assert.strictEqual(r.status, 409);
+    assert.match(r.body.error, /merge is in progress/);
+    assert.strictEqual(fs.readFileSync(path.join(body.path, 'README.md'), 'utf8'), 'half resolved\n', 'the resolution is untouched');
+    g('merge', '--abort');
+    assert.strictEqual((await local(srv.port, 'POST', `/api/local/conversations/${enc(70)}/release`, {})).status, 200);
+  });
+
+  await t.test('a PR on a pre-conversation probe/ branch gets the commits', async () => {
+    humanBranch(world, 'probe/issue-71', 'old71.txt', 'old\n');
+    gh.state.pulls[310] = { number: 310, title: 'Old', state: 'open', head: { ref: 'probe/issue-71', repo: { full_name: REPO } }, base: { ref: 'main' } };
+    await webhook(srv.port, 'issue_comment', ragentComment(310, 'MAKE_COMMIT:f71.txt', { pr: true }));
+    await waitFor(() => repliesOn(gh, 310).length === 1, 'reply on PR #310');
+    assert.strictEqual(remoteFile(world, 'probe/issue-71', 'f71.txt'), 'content of f71.txt\n');
+    assert.ok(!remoteHas(world, 'ragent/issue-71'));
+  });
+
+  await t.test('an old issue with a probe/ branch keeps working on it', async () => {
+    humanBranch(world, 'probe/issue-72', 'old72.txt', 'old\n');
+    await webhook(srv.port, 'issue_comment', ragentComment(72, 'MAKE_COMMIT:f72.txt'));
+    await waitFor(() => repliesOn(gh, 72).length === 1, 'reply on #72');
+    assert.strictEqual(remoteFile(world, 'probe/issue-72', 'f72.txt'), 'content of f72.txt\n');
+    assert.strictEqual(remoteFile(world, 'probe/issue-72', 'old72.txt'), 'old\n');
+    assert.ok(!remoteHas(world, 'ragent/issue-72'));
+  });
+
+  await t.test('a take goes before queued turns of the repo', async () => {
+    await webhook(srv.port, 'issues', labeled(73, 'SLOW'));
+    await waitFor(() => callsFor(world, 73).length === 1, 'turn of #73 started');
+    await webhook(srv.port, 'issues', labeled(74, 'SLOW'));
+    await sleep(300);
+    const r = await local(srv.port, 'POST', `/api/local/conversations/${enc(70)}/take`);
+    assert.strictEqual(r.status, 200);
+    assert.strictEqual(callsFor(world, 74).length, 0, 'the queued turn waited for the take');
+    await local(srv.port, 'POST', `/api/local/conversations/${enc(70)}/release`, {});
+    await waitFor(() => repliesOn(gh, 74).length === 1, 'reply on #74', 20000);
+  });
+
+  await t.test('an abandoned take never happens', async () => {
+    await webhook(srv.port, 'issues', labeled(75, 'SLOW'));
+    await waitFor(() => callsFor(world, 75).length === 1, 'turn of #75 started');
+    const req = http.request({ host: '127.0.0.1', port: srv.port, path: `/api/local/conversations/${enc(70)}/take`, method: 'POST' });
+    req.on('error', () => {});
+    req.end();
+    await sleep(300);
+    req.destroy(); // Ctrl-C
+    await waitFor(() => repliesOn(gh, 75).length === 1, 'reply on #75', 20000);
+    await sleep(800);
+    assert.strictEqual(meta(world, convOf(70)).pinned, false);
+  });
+
+  await t.test('on boot, a desk left held by a finished turn is saved and freed', async () => {
+    await webhook(srv.port, 'issues', labeled(76, 'MAKE_COMMIT:o.txt LEAVE_DIRTY:o2.txt SLOW'));
+    await waitFor(() => callsFor(world, 76).length === 1, 'turn started');
+    await sleep(1500);
+    await srv.kill();
+    writeMeta(world, convOf(76), { status: 'idle', processedSeq: meta(world, convOf(76)).lastInboundSeq, failures: 0 });
+    srv = await bootServer(world, gh);
+    const deskFile = path.join(world.ws, '.ragent', 'desks', 'o-r', 'desks.json');
+    await waitFor(() => !JSON.parse(fs.readFileSync(deskFile, 'utf8')).some((d) => d.conv === convOf(76)), 'desk freed');
+    await webhook(srv.port, 'issue_comment', ragentComment(76, 'REPORT:o.txt CHECK_WIP:o2.txt'));
+    await waitFor(() => repliesOn(gh, 76).length === 1, 'reply on #76');
+    assert.match(repliesOn(gh, 76)[0].body, /o\.txt present at start/);
+    assert.match(repliesOn(gh, 76)[0].body, /wip o2\.txt present/);
+  });
+
+  await t.test('hand-back after the PR was merged: nothing pushed to it; commits move to a fresh branch', async () => {
+    await webhook(srv.port, 'issues', labeled(77, 'MAKE_COMMIT:a77.txt'));
+    await waitFor(() => repliesOn(gh, 77).length === 1, 'reply on #77');
+    const prNum = meta(world, convOf(77)).prNumber;
+    const { body } = await local(srv.port, 'POST', `/api/local/conversations/${enc(77)}/take`);
+    fs.writeFileSync(path.join(body.path, 'h77.txt'), 'by hand\n');
+    inDesk(body.path)('add', 'h77.txt'); inDesk(body.path)('commit', '-qm', 'h77');
+    gh.state.pulls[prNum].state = 'closed';
+    const prsBefore = Object.keys(gh.state.pulls).length;
+    const r = await local(srv.port, 'POST', `/api/local/conversations/${enc(77)}/release`, {});
+    assert.strictEqual(r.status, 200);
+    assert.match(r.body.notes.join('\n'), /already closed or merged/);
+    assert.strictEqual(remoteFile(world, 'ragent/issue-77', 'h77.txt'), null, 'not pushed onto the finished branch');
+    assert.strictEqual(Object.keys(gh.state.pulls).length, prsBefore, 'no duplicate PR');
+    await webhook(srv.port, 'issue_comment', ragentComment(77, 'REPORT:h77.txt MAKE_COMMIT:b77.txt'));
+    await waitFor(() => repliesOn(gh, 77).length === 2, 'second reply on #77');
+    assert.match(repliesOn(gh, 77)[1].body, /h77\.txt present at start/);
+    assert.strictEqual(remoteFile(world, 'ragent/issue-77-2', 'h77.txt'), 'by hand\n');
+    assert.strictEqual(remoteFile(world, 'ragent/issue-77-2', 'b77.txt'), 'content of b77.txt\n');
+    assert.strictEqual(remoteFile(world, 'ragent/issue-77-2', 'a77.txt'), null, 'the merged work is not carried again');
+  });
+
+  await t.test('hand-back with uncommitted edits after the remote moved still pushes', async () => {
+    await webhook(srv.port, 'issues', labeled(78, 'MAKE_COMMIT:a78.txt'));
+    await waitFor(() => repliesOn(gh, 78).length === 1, 'reply on #78');
+    const { body } = await local(srv.port, 'POST', `/api/local/conversations/${enc(78)}/take`);
+    fs.writeFileSync(path.join(body.path, 'h78.txt'), 'by hand\n');
+    inDesk(body.path)('add', 'h78.txt'); inDesk(body.path)('commit', '-qm', 'h78');
+    fs.appendFileSync(path.join(body.path, 'a78.txt'), 'edited\n');
+    humanPush(world, 'ragent/issue-78', 'theirs78.txt', 'theirs\n');
+    const r = await local(srv.port, 'POST', `/api/local/conversations/${enc(78)}/release`, {});
+    assert.strictEqual(r.status, 200);
+    assert.deepStrictEqual(r.body.notes, []);
+    assert.strictEqual(remoteFile(world, 'ragent/issue-78', 'h78.txt'), 'by hand\n');
+    assert.strictEqual(remoteFile(world, 'ragent/issue-78', 'theirs78.txt'), 'theirs\n');
+    await webhook(srv.port, 'issue_comment', ragentComment(78, 'CAT:a78.txt'));
+    await waitFor(() => repliesOn(gh, 78).length === 2, 'second reply on #78');
+    assert.match(repliesOn(gh, 78)[1].body, /a78\.txt=\[content of a78\.txt\nedited\]/);
+  });
+});

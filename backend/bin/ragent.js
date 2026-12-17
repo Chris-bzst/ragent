@@ -56,7 +56,8 @@ async function main() {
     const r = await call('POST', `/api/local/conversations/${encodeURIComponent(ref)}/release`, { message });
     console.log(`Handed back: ${label(r.conversation)}${r.prOpened ? ` — opened PR #${r.prOpened}` : ''}`);
     for (const n of r.notes) console.log(n);
-    console.log(message ? 'The agent picks up your message now.' : 'Your commits are pushed; uncommitted edits are kept for the agent.');
+    if (!r.notes.length) console.log('Your commits are pushed; uncommitted edits are kept for the agent.');
+    if (message) console.log('The agent picks up your message now.');
   } else {
     console.log('usage:\n  ragent ls\n  ragent take <owner/repo#N | id>\n  ragent release <owner/repo#N | id> [message for the agent]');
     process.exit(cmd ? 1 : 0);
