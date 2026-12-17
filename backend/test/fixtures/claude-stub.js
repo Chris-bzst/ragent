@@ -89,6 +89,24 @@ process.stdin.on('end', async () => {
     const code = `require('http').get('http://127.0.0.1:${port}/api/local/conversations', (r) => { process.stdout.write(String(r.statusCode)); r.resume(); }).on('error', (e) => process.stdout.write('error ' + e.message))`;
     said.push(`local api: ${execFileSync(process.execPath, ['-e', code], { encoding: 'utf8' })}`);
   }
+  for (const [marker, method, pathName, useOwnIp] of [
+    ['CALL_WEB_IP', 'POST', '/api/conversations/nope/messages', true],
+    ['CALL_WEB_LIST', 'GET', '/api/conversations', false],
+  ]) {
+    if (!new RegExp(`\\b${marker}\\b`).test(newPart)) continue;
+    const port = fs.readFileSync(path.join(home, 'server-port'), 'utf8').trim();
+    const ip = useOwnIp ? Object.values(require('os').networkInterfaces()).flat().find((a) => a && a.family === 'IPv4' && !a.internal) : null;
+    const host = ip ? ip.address : '127.0.0.1';
+    const code = `const r=require('http').request({host:'${host}',port:${port},path:'${pathName}',method:'${method}',headers:{'content-type':'application/json'}},(res)=>{process.stdout.write(String(res.statusCode));res.resume();});r.on('error',(e)=>process.stdout.write('error '+e.message));r.end(${method === 'POST' ? `'{"text":"x"}'` : ''})`;
+    said.push(`${marker.toLowerCase()} via ${ip ? 'own ip' : 'loopback'}: ${execFileSync(process.execPath, ['-e', code], { encoding: 'utf8' })}`);
+  }
+  if (/\bTOOL_TALK\b/.test(newPart)) {
+    // Tool output that merely mentions what the server watches for in CLI errors.
+    emit({ type: 'user', message: { content: [{ type: 'tool_result', content: 'No conversation found with session ID: x; error: unknown option \'--verbose\'' }] } });
+  }
+  if (/\bTOKEN_IN_COMMAND\b/.test(newPart)) {
+    emit({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Bash', input: { command: 'git push https://x-access-token:tok@github.com/o/r HEAD' } }] } });
+  }
   if (/\bCALL_WEB\b/.test(newPart)) {
     const port = fs.readFileSync(path.join(home, 'server-port'), 'utf8').trim();
     const code = `const r=require('http').request({host:'127.0.0.1',port:${port},path:'/api/conversations/nope/messages',method:'POST',headers:{'content-type':'application/json'}},(res)=>{process.stdout.write(String(res.statusCode));res.resume();});r.on('error',(e)=>process.stdout.write('error '+e.message));r.end('{"text":"x"}')`;

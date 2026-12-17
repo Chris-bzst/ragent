@@ -99,13 +99,17 @@
   }
 
   async function loadDetail() {
-    if (!state.current) return;
+    const id = state.current;
+    if (!id) return;
+    let detail;
     try {
-      state.detail = await api('GET', `/api/conversations/${encodeURIComponent(state.current)}`);
+      detail = await api('GET', `/api/conversations/${encodeURIComponent(id)}`);
     } catch (e) {
-      $('#pane').replaceChildren(el('div', { class: 'empty' }, e.message));
+      if (state.current === id) $('#pane').replaceChildren(el('div', { class: 'empty' }, e.message));
       return;
     }
+    if (state.current !== id) return; // another conversation was opened meanwhile
+    state.detail = detail;
     renderDetail();
   }
 
@@ -176,10 +180,11 @@
 
   async function submit(input, button) {
     const text = input.value.trim();
-    if (!text) return;
+    const id = input.dataset.conv; // the conversation this composer belongs to
+    if (!text || !id) return;
     button.disabled = true;
     try {
-      await api('POST', `/api/conversations/${encodeURIComponent(state.current)}/messages`, { text });
+      await api('POST', `/api/conversations/${encodeURIComponent(id)}/messages`, { text });
       input.value = '';
       await loadDetail();
     } catch (e) { alert(e.message); }

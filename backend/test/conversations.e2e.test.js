@@ -1205,3 +1205,65 @@ test('desk setup: web-view review regressions', async (t) => {
     assert.strictEqual(lines(H('runs141')), 2, 'the desk was changed by #141, so #142 set it up again');
   });
 });
+
+test('PR #11 review regressions', async (t) => {
+  const gh = await mockGithub();
+  const world = makeWorld();
+  const srv = await bootServer(world, gh);
+  t.after(async () => { await srv.kill(); gh.server.close(); });
+  const convOf = (n) => index(world)[`issue:${REPO}#${n}`];
+  const detail = async (id) => (await local(srv.port, 'GET', `/api/conversations/${encodeURIComponent(id)}`)).body;
+  const hasOwnIp = Object.values(require('os').networkInterfaces()).flat().some((a) => a && a.family === 'IPv4' && !a.internal);
+
+  await t.test("an agent can neither write through the machine's own address nor read the web view", async () => {
+    await webhook(srv.port, 'issues', labeled(150, `CALL_WEB_LIST${hasOwnIp ? ' CALL_WEB_IP' : ''}`));
+    await waitFor(() => repliesOn(gh, 150).length === 1, 'reply on #150');
+    const reply = repliesOn(gh, 150)[0].body;
+    assert.match(reply, /call_web_list via loopback: 403/);
+    if (hasOwnIp) assert.match(reply, /call_web_ip via own ip: 403/);
+  });
+
+  await t.test('tool output that mentions CLI errors does not trigger the CLI fallbacks', async () => {
+    await webhook(srv.port, 'issues', labeled(151, 'hello'));
+    await waitFor(() => repliesOn(gh, 151).length === 1, 'reply on #151');
+    const sessionBefore = meta(world, convOf(151)).sessionId;
+    const callsBefore = callsFor(world, 151).length;
+    await webhook(srv.port, 'issue_comment', ragentComment(151, 'TOOL_TALK FAIL_ONCE'));
+    await waitFor(() => meta(world, convOf(151)).status === 'failed', 'failed turn');
+    assert.strictEqual(callsFor(world, 151).length, callsBefore + 1, 'not re-run from scratch');
+    assert.strictEqual(meta(world, convOf(151)).sessionId, sessionBefore, 'session kept');
+    await webhook(srv.port, 'issue_comment', ragentComment(151, 'again'));
+    await waitFor(() => repliesOn(gh, 151).some((c) => /stub reply/.test(c.body) && c !== repliesOn(gh, 151)[0]), 'next turn');
+    assert.ok(callsFor(world, 151).pop().args.includes('stream-json'), 'live activity still on');
+  });
+
+  await t.test('tokens are scrubbed from the activity log', async () => {
+    await webhook(srv.port, 'issues', labeled(152, 'TOKEN_IN_COMMAND'));
+    await waitFor(() => repliesOn(gh, 152).length === 1, 'reply on #152');
+    const act = (await detail(convOf(152))).activity.map((a) => a.detail || '').join('\n');
+    assert.match(act, /:\*\*\*@github\.com/); // (the test token "tok" also hides inside "token")
+    assert.doesNotMatch(act, /:tok@/);
+  });
+
+  await t.test('the web view hears when a turn stops running', async () => {
+    // On each change event, look at what the web view would show then; the
+    // last look must not be stuck on "running".
+    const statuses = [];
+    const req = http.get({ host: '127.0.0.1', port: srv.port, path: '/api/conversations/stream' }, (res) => {
+      res.on('data', async (d) => {
+        let id;
+        try { id = convOf(153); } catch (_) { return; }
+        if (!id || !String(d).includes(`"id":"${id}"`) || !/event: change/.test(String(d))) return;
+        statuses.push((await detail(id)).conversation.status);
+      });
+    });
+    req.on('error', () => {});
+    await sleep(200);
+    await webhook(srv.port, 'issues', labeled(153, 'hello'));
+    await waitFor(() => repliesOn(gh, 153).length === 1, 'reply on #153');
+    await sleep(1500);
+    req.destroy();
+    assert.ok(statuses.length, 'change events arrived');
+    assert.strictEqual(statuses[statuses.length - 1], 'idle', `last status the view saw: ${statuses.join(' → ')}`);
+  });
+});

@@ -659,6 +659,7 @@ function scheduleConversation(id) {
   if (queuedIds.has(id) || runningIds.has(id)) return;
   queuedIds.add(id);
   runQueue.push(id);
+  conversations.emit('change', id);
   console.error(`[conv] ${id} queued (active=${activeTurns}/${TURN_CONCURRENCY}, queued=${runQueue.length})`);
   pumpConversations();
 }
@@ -674,6 +675,7 @@ function pumpConversations() {
     queuedIds.delete(id);
     runningIds.add(id);
     activeRepos.add(conv.repo);
+    conversations.emit('change', id);
     activeTurns++;
     runTurn(id)
       .catch((e) => console.error(`[conv] ${id} turn failed:`, scrubToken(e.message)))
@@ -681,6 +683,7 @@ function pumpConversations() {
         activeTurns--;
         runningIds.delete(id);
         activeRepos.delete(conv.repo);
+        conversations.emit('change', id); // no longer running
         const after = conversations.get(id);
         // Messages that arrived during the turn → another turn, whether the
         // turn succeeded or failed. A failed turn with nothing new is not
@@ -779,7 +782,13 @@ function runClaudeP(prompt, cwd, extraArgs = [], { onEvent } = {}) {
       agentProcessGroups.delete(child.pid);
       parser.end();
       if (code === 0) return resolve(parser.output());
-      const e = new Error(`claude -p exited with code ${code}`); e.stdout = parser.raw; e.stderr = err; reject(e);
+      const e = new Error(`claude -p exited with code ${code}`);
+      e.stdout = parser.raw;
+      e.stderr = err;
+      // What the CLI itself said (its errors, plain-text lines), as opposed
+      // to the stream-json transcript, which holds every tool's output.
+      e.cliSaid = `${err}\n${parser.raw.split('\n').filter((l) => !l.trim().startsWith('{')).join('\n')}`;
+      reject(e);
     });
     child.stdin.on('error', () => {}); // ignore EPIPE if the child exits early
     child.stdin.write(prompt); child.stdin.end();
@@ -1384,14 +1393,18 @@ async function runTurn(id) {
       : isFresh ? ['--session-id', conv.sessionId] : ['--resume', conv.sessionId]);
     const callClaude = async (isFresh) => {
       const prompt = await buildTurnPrompt(conv, agent, { seqAtStart, interrupted, fresh: isFresh, target, notes, dir, deskConfig: ws.deskConfig });
-      return runClaudeP(prompt, dir, sessionArgs(isFresh), { onEvent: (ev) => conversations.appendActivity(id, ev) });
+      return runClaudeP(prompt, dir, sessionArgs(isFresh), {
+        onEvent: (ev) => conversations.appendActivity(id, {
+          ...ev, ...(ev.detail ? { detail: scrubToken(ev.detail) } : {}), ...(ev.text ? { text: scrubToken(ev.text) } : {}),
+        }),
+      });
     };
     let isFresh = !conv.sessionStarted || sessionFlagsUnsupported;
     if (!sessionFlagsUnsupported) conv = conversations.update(id, { sessionStarted: true });
     let out;
     for (let attempt = 0; ; attempt++) {
       try { out = await callClaude(isFresh); break; } catch (e) {
-        const said = `${e.stdout || ''}\n${e.stderr || ''}`;
+        const said = e.cliSaid !== undefined ? e.cliSaid : `${e.stdout || ''}\n${e.stderr || ''}`;
         if (attempt >= 3) throw e;
         if (!streamJsonUnsupported && /unknown option/i.test(said) && /--(output-format|verbose)\b/.test(said)) {
           streamJsonUnsupported = true;
@@ -1874,6 +1887,33 @@ function knownRepos() {
   return [...new Set([...Object.keys(agentRegistry()), ...conversations.list().map((c) => c.repo)])].sort();
 }
 
+// The web view is for people: writing there speaks as one, and reading it
+// shows every repo's conversations. Requests from this machine (loopback or
+// any of its own addresses — an agent can use either) are traced to their
+// process; while a turn runs, those from its process tree, or that cannot
+// be traced, are refused. Requests from elsewhere (the browser, through the
+// proxy) pass on to basic auth. (Not a hard boundary; see localRequestRefusal.)
+function ownAddresses() {
+  const out = new Set(['127.0.0.1', '::1']);
+  for (const list of Object.values(require('os').networkInterfaces())) {
+    for (const a of list || []) out.add(a.address);
+  }
+  return out;
+}
+function refuseAgents(req, res, next) {
+  if (!agentProcessGroups.size) return next();
+  const a = String((req.socket && req.socket.remoteAddress) || '').replace(/^::ffff:/, '');
+  if (!ownAddresses().has(a)) return next();
+  const chain = peerChain(req.socket);
+  if (chain === null) return next(); // no /proc: cannot tell
+  if (!chain.length || chain.some((p) => agentProcessGroups.has(p.pgrp) || agentProcessGroups.has(p.pid))) {
+    console.error(`[web] refused ${req.method} ${req.originalUrl} from ${chain.length ? 'an agent turn' : 'an untraceable local process'}`);
+    return res.status(403).json({ error: 'not available to agents' });
+  }
+  return next();
+}
+app.use('/api/conversations', refuseAgents);
+
 app.get('/api/conversations', (req, res) => {
   const list = conversations.list().sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
   res.json({ conversations: list.map(webSummary), repos: knownRepos() });
@@ -1902,20 +1942,9 @@ app.get('/api/conversations/:id', (req, res) => {
 
 const webAuthor = (req) => (req.auth && req.auth.user) || 'operator';
 
-// Writing in the web view speaks as a person: refuse requests coming from
-// a running turn's process tree (see localRequestRefusal).
-function refuseAgentWrites(req, res, next) {
-  const a = (req.socket && req.socket.remoteAddress) || '';
-  if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(a) || !agentProcessGroups.size) return next();
-  const chain = peerChain(req.socket);
-  if (chain && chain.some((p) => agentProcessGroups.has(p.pgrp) || agentProcessGroups.has(p.pid))) {
-    console.error(`[web] refused ${req.method} ${req.originalUrl} from an agent turn`);
-    return res.status(403).json({ error: 'not available to agents' });
-  }
-  return next();
-}
 
-app.post('/api/conversations/:id/messages', refuseAgentWrites, (req, res) => {
+
+app.post('/api/conversations/:id/messages', (req, res) => {
   const c = resolveConversation(req.params.id);
   if (!c) return res.status(404).json({ error: 'conversation not found' });
   const text = req.body && typeof req.body.text === 'string' ? req.body.text.trim() : '';
@@ -1926,7 +1955,7 @@ app.post('/api/conversations/:id/messages', refuseAgentWrites, (req, res) => {
   res.status(202).json({ conversation: webSummary(conversations.get(c.id)) });
 });
 
-app.post('/api/conversations', refuseAgentWrites, async (req, res) => {
+app.post('/api/conversations', async (req, res) => {
   const repo = req.body && typeof req.body.repo === 'string' ? req.body.repo.trim() : '';
   const text = req.body && typeof req.body.text === 'string' ? req.body.text.trim() : '';
   if (!text) return res.status(400).json({ error: 'empty message' });
