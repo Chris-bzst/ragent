@@ -31,7 +31,12 @@ class DeskPool {
   _dir(repo) { return path.join(this.root, repo.replace('/', '-')); }
   _file(repo) { return path.join(this._dir(repo), 'desks.json'); }
   _load(repo) {
-    try { return JSON.parse(fs.readFileSync(this._file(repo), 'utf8')) || []; } catch (_) { return []; }
+    let desks = [];
+    try { desks = JSON.parse(fs.readFileSync(this._file(repo), 'utf8')) || []; } catch (_) {}
+    // The path follows from the name, wherever the pool lives now (it moved
+    // once, from dispatch/desks to .ragent/desks).
+    for (const d of desks) d.path = path.join(this._dir(repo), d.name);
+    return desks;
   }
   _save(repo, desks) {
     fs.mkdirSync(this._dir(repo), { recursive: true });

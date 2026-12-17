@@ -6,6 +6,7 @@
 //   LEAVE_DIRTY:<file>   write <file> and leave it uncommitted
 //   CHECK_WIP:<file>     report whether <file> exists in the working tree
 //   CAT:<file>           print <file>
+//   CALL_LOCAL           call the local API from a child process; report the status
 //   INSTALL              "install a dependency": write node_modules/dep.txt (git-ignored)
 //   CHECK_DEPS           report whether node_modules/dep.txt exists
 //   SLOW                 sleep 4s before answering (to kill the server mid-turn)
@@ -62,6 +63,12 @@ process.stdin.on('end', async () => {
   }
   for (const m of newPart.matchAll(/CHECK_WIP:([\w.-]+)/g)) {
     said.push(fs.existsSync(m[1]) ? `wip ${m[1]} present` : `wip ${m[1]} missing`);
+  }
+  if (/\bCALL_LOCAL\b/.test(newPart)) {
+    // A child of the agent (like `curl` run from a Bash tool call) calls the local API.
+    const port = fs.readFileSync(path.join(home, 'server-port'), 'utf8').trim();
+    const code = `require('http').get('http://127.0.0.1:${port}/api/local/conversations', (r) => { process.stdout.write(String(r.statusCode)); r.resume(); }).on('error', (e) => process.stdout.write('error ' + e.message))`;
+    said.push(`local api: ${execFileSync(process.execPath, ['-e', code], { encoding: 'utf8' })}`);
   }
   if (/\bINSTALL\b/.test(newPart)) {
     fs.mkdirSync('node_modules', { recursive: true });

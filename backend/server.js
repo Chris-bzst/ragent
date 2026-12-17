@@ -12,6 +12,7 @@ const SessionStore = require('./utils/session-store');
 const { createAuth, isOriginAllowed, rejectUpgrade } = require('./utils/auth');
 const { ConversationStore } = require('./conversations/store');
 const { DeskPool } = require('./conversations/desks');
+const { peerChain } = require('./utils/peer');
 
 // Agent SDK — lazy-loaded since it's an optional ESM module
 let claudeQuery = null;
@@ -46,13 +47,20 @@ const WORKSPACE_DIR = process.env.WORKSPACE_DIR ||
 // ~/.claude) so an instance can be configured from its own terminal without
 // touching platform env or redeploying. Env vars always win. The file is read
 // lazily on every use, so edits take effect without a restart.
-const RAGENT_CONFIG_PATH = path.join(WORKSPACE_DIR, '.ragent', 'config.json');
+// Everything Ragent itself manages lives under one directory of the volume.
+const RAGENT_STATE_DIR = path.join(WORKSPACE_DIR, '.ragent');
+const RAGENT_CONFIG_PATH = path.join(RAGENT_STATE_DIR, 'config.json');
+// Settings are RAGENT_*; the DISPATCH_* names of the one-shot-job era are
+// still read, so existing deployments keep working unchanged.
+function setting(name, legacyName, fallback) {
+  return process.env[name] || (legacyName && process.env[legacyName]) || fallback;
+}
 function fileConfig() {
   try { return JSON.parse(fs.readFileSync(RAGENT_CONFIG_PATH, 'utf8')) || {}; }
   catch (_) { return {}; }
 }
 function ghToken() {
-  return process.env.DISPATCH_GITHUB_TOKEN || String(fileConfig().github_token || '');
+  return setting('RAGENT_GITHUB_TOKEN', 'DISPATCH_GITHUB_TOKEN', '') || String(fileConfig().github_token || '');
 }
 function webhookSecret() {
   return process.env.GITHUB_WEBHOOK_SECRET || String(fileConfig().webhook_secret || '');
@@ -81,12 +89,28 @@ app.get('/health', (req, res) => {
 // ── Local control API: the terminal's `ragent` command ────────────────────
 // For the person at this instance's own terminal (see backend/bin/ragent.js).
 // Loopback only, with no proxy in between; mounted before basic-auth, for
-// which a CLI has no credentials.
-function isLocalRequest(req) {
+// which a CLI has no credentials. Agents run on the same machine as the same
+// user, so loopback alone would let an agent (say, one steered by text in an
+// issue) speak as the operator in another conversation: requests from inside
+// a running turn's process tree are refused. (A process that deliberately
+// leaves the tree is not caught; separating users is the real boundary.)
+const agentProcessGroups = new Set(); // pgid of each running `claude -p` (it leads its own group)
+function localRequestRefusal(req) {
   const a = (req.socket && req.socket.remoteAddress) || '';
-  return ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(a) && !req.headers['x-forwarded-for'];
+  if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(a) || req.headers['x-forwarded-for']) return 'local only';
+  if (!agentProcessGroups.size) return null; // no agent is running: nothing to tell apart
+  const chain = peerChain(req.socket);
+  if (chain === null) return null;           // no /proc (not Linux): cannot tell, as before
+  if (!chain.length) return 'could not identify the calling process while an agent is running; retry';
+  if (chain.some((p) => agentProcessGroups.has(p.pgrp) || agentProcessGroups.has(p.pid))) return 'not available to agents';
+  return null;
 }
-app.use('/api/local', (req, res, next) => (isLocalRequest(req) ? next() : res.status(403).json({ error: 'local only' })));
+app.use('/api/local', (req, res, next) => {
+  const refusal = localRequestRefusal(req);
+  if (!refusal) return next();
+  if (refusal === 'not available to agents') console.error(`[local] refused ${req.method} ${req.originalUrl} from an agent turn`);
+  res.status(403).json({ error: refusal });
+});
 
 function conversationSummary(c) {
   const held = desks.heldBy(c.repo, c.id);
@@ -129,22 +153,23 @@ app.post('/api/local/conversations/:ref/release', express.json(), async (req, re
   }
 });
 
-// ── Probe dispatch endpoint (the "wake glue") ──────────────────────────────
+// ── Probe endpoint (the "wake glue") ──────────────────────────────
 // Probe (an acceptance agent) POSTs a signed message here — most often the
 // findings of its acceptance run on a PR. Like every other input, it lands in
 // a conversation (the PR's, or the one that opened the PR) and wakes it.
 // Mounted before basic-auth: authenticated by HMAC signature, not credentials.
-const DISPATCH_SECRET = process.env.PROBE_DISPATCH_SECRET;
-const DISPATCH_AUTHOR_NAME = process.env.DISPATCH_GIT_AUTHOR_NAME || 'ragent';
-const DISPATCH_AUTHOR_EMAIL = process.env.DISPATCH_GIT_AUTHOR_EMAIL || 'ragent@users.noreply.github.com';
+const PROBE_SECRET = setting('RAGENT_PROBE_SECRET', 'PROBE_DISPATCH_SECRET', '');
+const GIT_AUTHOR_NAME = setting('RAGENT_GIT_AUTHOR_NAME', 'DISPATCH_GIT_AUTHOR_NAME', 'ragent');
+const GIT_AUTHOR_EMAIL = setting('RAGENT_GIT_AUTHOR_EMAIL', 'DISPATCH_GIT_AUTHOR_EMAIL', 'ragent@users.noreply.github.com');
 
-app.post('/api/dispatch', express.raw({ type: '*/*', limit: '2mb' }), async (req, res) => {
-  if (!DISPATCH_SECRET || !ghToken()) {
-    return res.status(503).json({ error: 'dispatch not configured (set PROBE_DISPATCH_SECRET + a GitHub token via DISPATCH_GITHUB_TOKEN or /workspace/.ragent/config.json)' });
+// /api/probe; /api/dispatch is the name Probe has always used, kept as is.
+app.post(['/api/probe', '/api/dispatch'], express.raw({ type: '*/*', limit: '2mb' }), async (req, res) => {
+  if (!PROBE_SECRET || !ghToken()) {
+    return res.status(503).json({ error: 'Probe endpoint not configured (set RAGENT_PROBE_SECRET + a GitHub token via RAGENT_GITHUB_TOKEN or /workspace/.ragent/config.json)' });
   }
   const raw = Buffer.isBuffer(req.body) ? req.body : Buffer.from('');
   const sig = req.headers['x-probe-signature-256'];
-  const expected = 'sha256=' + crypto.createHmac('sha256', DISPATCH_SECRET).update(raw).digest('hex');
+  const expected = 'sha256=' + crypto.createHmac('sha256', PROBE_SECRET).update(raw).digest('hex');
   const ok = typeof sig === 'string' && sig.length === expected.length &&
     crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected));
   if (!ok) return res.status(401).json({ error: 'invalid signature' });
@@ -184,7 +209,7 @@ app.post('/api/dispatch', express.raw({ type: '*/*', limit: '2mb' }), async (req
     scheduleConversation(conv.id);
     res.status(202).json({ accepted: true, status: 'queued', conversation: conv.id });
   } catch (e) {
-    console.error('[dispatch] ingest error:', scrubToken(e.message));
+    console.error('[probe] ingest error:', scrubToken(e.message));
     res.status(500).json({ error: 'ingest failed' });
   }
 });
@@ -202,7 +227,7 @@ function formatFindings(p) {
 // that issue — or, on a PR, of the conversation that opened the PR (else the
 // PR's own). PR-comment `/probe` adjudication and deployment_status stay on
 // Probe's own webhook.
-const ISSUE_LABEL = process.env.DISPATCH_ISSUE_LABEL || 'agent';
+const ISSUE_LABEL = setting('RAGENT_ISSUE_LABEL', 'DISPATCH_ISSUE_LABEL', 'agent');
 
 app.post('/webhooks/github', express.raw({ type: '*/*', limit: '2mb' }), (req, res) => {
   const secret = webhookSecret();
@@ -472,11 +497,48 @@ async function notifyOrigin(p, message) {
 // the agent decide: answer, ask, or change code. Commits land on the
 // conversation's branch; the server pushes it and opens the PR, which then
 // becomes another window onto the same conversation.
-const CONVERSATIONS_DIR = process.env.CONVERSATIONS_DIR || path.join(WORKSPACE_DIR, 'conversations');
+// Layout under RAGENT_STATE_DIR: conversations/, desks/<repo>/, repos/<repo>/
+// (the cache clones, which also hold each conversation's saved commits and
+// edits under refs/ragent/). Older instances kept these at /workspace/
+// conversations and /workspace/dispatch/.cache; they are moved on boot.
+const REPOS_DIR = path.join(RAGENT_STATE_DIR, 'repos');
+migrateLayout();
+const CONVERSATIONS_DIR = process.env.CONVERSATIONS_DIR || path.join(RAGENT_STATE_DIR, 'conversations');
 const conversations = new ConversationStore(CONVERSATIONS_DIR);
-// Under dispatch/: the instance memory (~/.claude/CLAUDE.md) tells sessions
-// there that they are dispatch runs, not the operator's orchestrator.
-const desks = new DeskPool(process.env.DESKS_DIR || path.join(WORKSPACE_DIR, 'dispatch', 'desks'));
+const desks = new DeskPool(process.env.DESKS_DIR || path.join(RAGENT_STATE_DIR, 'desks'));
+
+function migrateLayout() {
+  const moves = [
+    [path.join(WORKSPACE_DIR, 'conversations'), path.join(RAGENT_STATE_DIR, 'conversations')],
+    [path.join(WORKSPACE_DIR, 'dispatch', 'desks'), path.join(RAGENT_STATE_DIR, 'desks')],
+  ];
+  const oldCache = path.join(WORKSPACE_DIR, 'dispatch', '.cache');
+  let slugs = [];
+  try { slugs = fs.readdirSync(oldCache); } catch (_) {}
+  for (const slug of slugs) moves.push([path.join(oldCache, slug), path.join(REPOS_DIR, slug)]);
+  const movedRepos = [];
+  for (const [from, to] of moves) {
+    if (!fs.existsSync(from) || fs.existsSync(to)) continue;
+    try {
+      fs.mkdirSync(path.dirname(to), { recursive: true });
+      fs.renameSync(from, to);
+      console.error(`[migrate] ${from} → ${to}`);
+      if (to.startsWith(REPOS_DIR)) movedRepos.push(to);
+    } catch (e) {
+      console.error(`[migrate] could not move ${from}: ${e.message}`);
+    }
+  }
+  // Worktrees still on disk (a turn's conv-<id> dir left by a crash, desks)
+  // point at the old clone location: re-link both directions.
+  for (const repoDir of movedRepos) {
+    const wts = (tryGit(repoDir, 'worktree', 'list', '--porcelain') || '')
+      .split('\n').filter((l) => l.startsWith('worktree ')).map((l) => l.slice(9))
+      .map((p) => p.replace(path.join(WORKSPACE_DIR, 'dispatch', 'desks'), path.join(RAGENT_STATE_DIR, 'desks')))
+      .filter((p) => p !== repoDir && fs.existsSync(p));
+    if (wts.length) tryGit(repoDir, 'worktree', 'repair', ...wts);
+    tryGit(repoDir, 'worktree', 'prune');
+  }
+}
 
 function issueKey(repo, n) { return `issue:${repo}#${n}`; }
 function prKey(repo, n) { return `pr:${repo}#${n}`; }
@@ -490,7 +552,7 @@ function issueConversation(repo, issue, baseBranch) {
   const meta = parseMeta(issue.body);
   const conv = conversations.create({
     repo, title: issue.title || `Issue #${issue.number}`, keys: [key],
-    branch: `probe/issue-${issue.number}`, base: baseBranch || 'main',
+    branch: `ragent/issue-${issue.number}`, base: baseBranch || 'main',
     issueNumber: issue.number, depth: meta.depth, origin: meta.origin,
   });
   conversations.appendMessage(conv.id, {
@@ -512,10 +574,10 @@ async function prConversation(repo, prNumber, title) {
     console.error(`[conv] ${repo}#${prNumber}: head is in ${pr.headRepo} (a fork) — cannot push there`);
     return null;
   }
-  // A probe/issue-N branch is an issue's work (PRs opened before
+  // A ragent/issue-N (earlier: probe/issue-N) branch is an issue's work (PRs opened before
   // conversations existed have no pr: key yet): join that issue's
   // conversation rather than starting a second one on the same branch.
-  const m = pr.branch.match(/^probe\/issue-(\d+)$/);
+  const m = pr.branch.match(/^(?:ragent|probe)\/issue-(\d+)$/);
   if (m) {
     const r = await githubGet(`/repos/${repo}/issues/${m[1]}`);
     let issue = null;
@@ -533,13 +595,13 @@ async function prConversation(repo, prNumber, title) {
 }
 
 // ── Scheduler: in memory, rebuilt from the store on boot ───────────────────
-// Default serial (DISPATCH_CONCURRENCY=1): one small container + one shared
+// Default serial (RAGENT_CONCURRENCY=1): one small container + one shared
 // Claude subscription rate limit, which the web terminal also uses. Turns of
 // the same repo never overlap (they share the repo's cache clone); turns of
 // one conversation never overlap (one Claude session).
-const DISPATCH_MAX = Number(process.env.DISPATCH_CONCURRENCY || 1);
+const TURN_CONCURRENCY = Number(setting('RAGENT_CONCURRENCY', 'DISPATCH_CONCURRENCY', 1));
 let sessionFlagsUnsupported = false; // set once if the installed CLI rejects --session-id
-let dispatchActive = 0;
+let activeTurns = 0;
 const runQueue = [];
 const queuedIds = new Set();
 const runningIds = new Set();
@@ -550,13 +612,13 @@ function scheduleConversation(id) {
   if (queuedIds.has(id) || runningIds.has(id)) return;
   queuedIds.add(id);
   runQueue.push(id);
-  console.error(`[conv] ${id} queued (active=${dispatchActive}/${DISPATCH_MAX}, queued=${runQueue.length})`);
+  console.error(`[conv] ${id} queued (active=${activeTurns}/${TURN_CONCURRENCY}, queued=${runQueue.length})`);
   pumpConversations();
 }
 
 function pumpConversations() {
   let i = 0;
-  while (dispatchActive < DISPATCH_MAX && i < runQueue.length) {
+  while (activeTurns < TURN_CONCURRENCY && i < runQueue.length) {
     const id = runQueue[i];
     const conv = conversations.get(id);
     if (!conv) { runQueue.splice(i, 1); queuedIds.delete(id); continue; }
@@ -565,11 +627,11 @@ function pumpConversations() {
     queuedIds.delete(id);
     runningIds.add(id);
     activeRepos.add(conv.repo);
-    dispatchActive++;
+    activeTurns++;
     runTurn(id)
       .catch((e) => console.error(`[conv] ${id} turn failed:`, scrubToken(e.message)))
       .finally(() => {
-        dispatchActive--;
+        activeTurns--;
         runningIds.delete(id);
         activeRepos.delete(conv.repo);
         const after = conversations.get(id);
@@ -591,7 +653,7 @@ function resumePendingConversations() {
 }
 
 // The agent process gets a MINIMAL env: shell basics + Claude auth only —
-// never the server's full env (GITHUB_WEBHOOK_SECRET, PROBE_DISPATCH_SECRET,
+// never the server's full env (GITHUB_WEBHOOK_SECRET, RAGENT_PROBE_SECRET,
 // AUTH_PASSWORD stay server-side). The repo credential reaches the agent via
 // its worktree's authenticated remote instead. Trust model: this instance
 // manages the operator's own private repos with trusted issue authors —
@@ -642,6 +704,7 @@ function runClaudeP(prompt, cwd, extraArgs = []) {
       env: agentEnv(),
       detached: true,
     });
+    if (child.pid) agentProcessGroups.add(child.pid);
     const killTree = () => {
       try { process.kill(-child.pid, 'SIGKILL'); }
       catch (_) { try { child.kill('SIGKILL'); } catch (_) {} }
@@ -651,10 +714,11 @@ function runClaudeP(prompt, cwd, extraArgs = []) {
     const timer = setTimeout(() => { killTree(); reject(new Error('claude -p timed out (20m)')); }, 20 * 60 * 1000);
     child.stdout.on('data', (d) => { out += d; if (out.length > MAX) out = out.slice(-MAX); });
     child.stderr.on('data', (d) => { err += d; if (err.length > MAX) err = err.slice(-MAX); });
-    child.on('error', (e) => { clearTimeout(timer); killTree(); reject(e); });
+    child.on('error', (e) => { clearTimeout(timer); killTree(); agentProcessGroups.delete(child.pid); reject(e); });
     child.on('close', (code) => {
       clearTimeout(timer);
       killTree(); // sweep anything `claude` left behind in its group
+      agentProcessGroups.delete(child.pid);
       if (code === 0) return resolve(out);
       const e = new Error(`claude -p exited with code ${code}`); e.stdout = out; e.stderr = err; reject(e);
     });
@@ -668,7 +732,7 @@ function runClaudeP(prompt, cwd, extraArgs = []) {
 // time so token changes take effect); worktrees share this config.
 function prepareCache(repo) {
   const slug = repo.replace('/', '-');
-  const cacheDir = path.join(WORKSPACE_DIR, 'dispatch', '.cache', slug);
+  const cacheDir = path.join(REPOS_DIR, slug);
   if (!fs.existsSync(path.join(cacheDir, '.git'))) {
     execSync(`rm -rf '${shellEscape(cacheDir)}'`, { stdio: 'ignore' });
     execSync(`mkdir -p '${shellEscape(path.dirname(cacheDir))}'`, { stdio: 'ignore' });
@@ -731,6 +795,7 @@ async function buildTurnPrompt(conv, agent, { seqAtStart, interrupted, fresh, ta
   parts.push(`HOW THIS WORKS
 - Your working directory is a checkout of ${conv.repo} on branch \`${conv.branch}\` (base \`${conv.base}\`). This conversation continues across turns: you will be woken again when new messages arrive.
 - This turn your working directory is \`${dir}\`. Work only under it: paths you remember from earlier turns may belong to another working copy now.
+- You are the colleague working on this conversation. Instance notes about orchestrating or delegating work are for the operator's own sessions, not for you.
 - The working copy is reused between turns and conversations: files git ignores (installed dependencies, build caches) may be left from earlier work. Reuse them; reinstall when the lockfile has changed.
 - Decide what the new messages need:
   • a question or a discussion → answer it. Read the actual code to ground the answer. Do not commit.
@@ -885,8 +950,8 @@ async function prepareDesk(conv, { interrupted = false } = {}) {
     ready(desk.path);
   }
   const dir = desk.path;
-  git(dir, 'config', 'user.name', DISPATCH_AUTHOR_NAME);
-  if (DISPATCH_AUTHOR_EMAIL) git(dir, 'config', 'user.email', DISPATCH_AUTHOR_EMAIL);
+  git(dir, 'config', 'user.name', GIT_AUTHOR_NAME);
+  if (GIT_AUTHOR_EMAIL) git(dir, 'config', 'user.email', GIT_AUTHOR_EMAIL);
   if (rebaseOnto && tryGit(dir, 'rebase', '-q', rebaseOnto) === null) {
     tryGit(dir, 'rebase', '--abort');
     const keep = `refs/ragent/unpushed/${id}`;
@@ -1144,7 +1209,7 @@ function githubRequest(method, apiPath, payload, attempt = 1) {
       Authorization: `Bearer ${ghToken()}`,
       Accept: 'application/vnd.github+json',
       'X-GitHub-Api-Version': '2022-11-28',
-      'User-Agent': 'ragent-dispatch',
+      'User-Agent': 'ragent',
     };
     if (payload != null) {
       headers['Content-Type'] = 'application/json';
@@ -1341,7 +1406,7 @@ async function reconcileSweep() {
         if (conversations.findByKey(issueKey(repo, issue.number))) continue; // known; pending ones resume on their own
 
         const branchR = await githubGet(`/repos/${repo}/branches/probe/issue-${issue.number}`);
-        if (branchR.ok) continue; // handled before conversations existed
+        if (branchR.ok) continue; // handled before conversations existed (old branch name)
 
         const commentsR = await githubGet(`/repos/${repo}/issues/${issue.number}/comments?per_page=100`);
         let comments = [];
