@@ -91,3 +91,15 @@
 4. 两件互不相关的事同时进行，各自汇报。
 5. 一个 issue 打上标签：worker 照常在 GitHub 上回复，编排 agent 也知道了这件事。
 6. Claude 没登录：聊天框里说明原因和登录方法。
+
+## 10. 实现情况（第一版）
+
+已实现，六个验收场景都有端到端测试（`backend/test/conversations.e2e.test.js` 的 “the orchestrator directs workers”）。落地时的具体做法：
+
+- 编排 agent 是一个 `kind: 'orchestrator'` 的会话，工作目录 `/workspace/.ragent/orchestrator/`。它的回合走自己的通道，不占 `RAGENT_CONCURRENCY` 的名额。
+- worker 的回合（`runTurn`）和编排 agent 的回合共用 `runSession()`：会话参数、旧 CLI 的退路、会话丢失后重建、实时活动都在这里。
+- 编排 agent 开的 worker：有仓库时分支是 `ragent/w-<id 前 8 位>`，回复只留在 Ragent 里，有提交就开 PR；没有仓库时在 `/workspace/.ragent/scratch/<id>/` 里干活，不推送任何东西。
+- 接口是 `/api/orch/workers*`，只接受本机请求，并且要带每次启动随机生成的令牌（`x-ragent-token`）。这个令牌只放进编排 agent 的环境变量。命令是 `ragent worker start|send|ls|log|stop`。
+- 每个 worker 回合结束（或失败）后，结果以 `[worker <id> · <位置> · <状态>] …` 的形式写进编排 agent 的会话，由它决定要不要告诉你。以 `[silent]` 开头的回复不显示。
+- 聊天接口是 `GET/POST /api/chat`，和网页其他接口一样拒绝 agent 的请求，写入只收 JSON。网页首页就是聊天，worker 列在旁边。
+- 编排 agent 失败时，聊天里会出现一条提示：没登录就说明怎么登录，其他错误就请你再发一次。这条提示不算新消息，不会触发新的回合，所以不会循环。

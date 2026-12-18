@@ -1,5 +1,11 @@
 # Ragent Orchestration Guide
 
+> Most work now goes through the **Chat** in the web view: there a resident
+> orchestrator session takes the user's requests and directs workers itself
+> (see the README). This guide is for this terminal session: onboarding repos,
+> setting up labels and webhooks, and delegating through GitHub issues when
+> the user asks for that here.
+
 Orchestration here is a MODE, not a resident agent. Any interactive session in
 this workspace enters it when the user asks to delegate work, onboard a repo,
 or plan multi-repo tasks; several sessions may hold the role at once — that is

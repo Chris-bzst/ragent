@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-<title>Ragent · Conversations</title>
+<title>Ragent · Chat</title>
 <style>
   :root {
     --bg: #1e1e1e; --panel: #252526; --line: #333; --text: #d4d4d4; --dim: #8a8a8a;
@@ -80,6 +80,10 @@
   .composer .hint { color: var(--dim); font-size: 12px; }
   .newform { padding: 18px; display: flex; flex-direction: column; gap: 10px; max-width: 760px; }
   .err { color: var(--red); font-size: 12px; }
+  .msg.notice { border-color: #6b3a32; background: #2d2220; }
+  .item.chat .title { color: var(--accent); }
+  .group { padding: 12px 14px 4px; color: var(--dim); font-size: 11px; text-transform: uppercase; letter-spacing: .06em; }
+  .chat-intro { color: var(--dim); font-size: 13px; max-width: 760px; }
   .count:not(:empty) { display: inline-block; min-width: 18px; padding: 0 5px; margin-left: 4px; border-radius: 9px;
     background: var(--amber); color: #1e1e1e; font-size: 11px; font-weight: 600; text-align: center; }
   .memory { padding: 18px; overflow-y: auto; display: flex; flex-direction: column; gap: 22px; max-width: 820px; }
@@ -103,15 +107,14 @@
 <div class="app">
   <header>
     <h1>Ragent</h1>
-    <nav><a href="/">Terminal</a><span class="here">Conversations</span></nav>
+    <nav><a href="/">Terminal</a><span class="here">Chat</span></nav>
     <span class="spacer"></span>
     <span class="live" id="live" title="Live updates"></span>
     <button id="memory-btn" title="What the colleague remembers about you">Memory <span id="memory-count" class="count"></span></button>
-    <button class="primary" id="new-btn">New</button>
   </header>
   <main id="main">
     <div id="list"></div>
-    <div id="pane"><div class="empty">Pick a conversation, or start a new one.</div></div>
+    <div id="pane"></div>
   </main>
 </div>
 <script src="conversations.js"></script>
