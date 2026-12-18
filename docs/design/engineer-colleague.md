@@ -143,7 +143,7 @@ Claude 的会话上下文会被压缩、会结束，但一件持续好几天的�
 | 现在 | 新模型 |
 |---|---|
 | `agents.json` 里每个仓库的 name/persona | 收敛为一个同事身份；仓库变成“项目” |
-| `/workspace/agents/<slug>/notes.md` | 项目记忆 |
+| `/workspace/agents/<slug>/notes.md` | 项目记忆（现为 `/workspace/agents/<owner>/<repo>/notes.md`） |
 | `~/.claude/CLAUDE.md`、`_orchestrator/notes.md` | 个人记忆的雏形 |
 | issue 标签、`/ragent`、`/api/dispatch` | 渠道 |
 | 三个 runner，每次一次性调用 `claude -p` | 对话中的一个“回合”；改为可续的会话（`--resume`） |

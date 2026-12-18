@@ -11,12 +11,20 @@ const { EventEmitter } = require('events');
 //   <dir>/memory-proposals.json   what it asked to remember, awaiting the operator
 //
 // The agent only ever proposes; the operator accepts (possibly edited),
-// rejects, or edits memory.md directly. Emits 'change' on any of it.
+// rejects, or edits the memory through Ragent. Emits 'change' on any of it.
+//
+// Agents run as the same OS user and could write these files themselves.
+// So what reaches the agent is the copy the server confirmed — loaded at
+// boot, replaced only through these methods. A file changed behind the
+// server's back is reported (drift()) and ignored until the operator
+// adopts or restores it.
 
 const DEFAULT_NAME = 'Ragent';
 const MAX_PENDING = 30;
 const MAX_FACT = 300;
 const MEMORY_MAX = 16 * 1024;
+
+const tooBig = () => Object.assign(new Error(`the memory is full (${MEMORY_MAX / 1024} KB): edit it to make room first`), { status: 413 });
 
 function writeAtomic(file, text) {
   const tmp = `${file}.${process.pid}.tmp`;
@@ -35,19 +43,60 @@ class Colleague extends EventEmitter {
     this.identityPath = path.join(dir, 'colleague.json');
     this.memoryPath = path.join(dir, 'memory.md');
     this.proposalsPath = path.join(dir, 'memory-proposals.json');
+    this.confirmed = { memory: this._diskMemory(), identity: this._diskIdentity() };
   }
 
-  identity() {
+  _diskMemory() {
+    try { return fs.readFileSync(this.memoryPath, 'utf8'); } catch (_) { return ''; }
+  }
+
+  _diskIdentity() {
     let j = {};
     try { j = JSON.parse(fs.readFileSync(this.identityPath, 'utf8')) || {}; } catch (_) {}
     const name = typeof j.name === 'string' && validName(j.name) ? j.name.trim() : DEFAULT_NAME;
     return { name, persona: typeof j.persona === 'string' ? j.persona : '' };
   }
 
+  identity() {
+    return { ...this.confirmed.identity };
+  }
+
+  // Changes to the files that did not come through the server.
+  drift() {
+    const disk = this._diskIdentity();
+    return {
+      memory: this._diskMemory() !== this.confirmed.memory,
+      identity: disk.name !== this.confirmed.identity.name || disk.persona !== this.confirmed.identity.persona,
+    };
+  }
+
+  // The operator takes the files as they are now…
+  adopt() {
+    const mem = this._diskMemory();
+    if (mem.length > MEMORY_MAX) throw tooBig();
+    this.confirmed = { memory: mem, identity: this._diskIdentity() };
+    this.emit('change');
+  }
+
+  // …or puts the confirmed copy back.
+  restore() {
+    writeAtomic(this.memoryPath, this.confirmed.memory);
+    writeAtomic(this.identityPath, JSON.stringify(this.confirmed.identity, null, 2) + '\n');
+    this.emit('change');
+  }
+
+  // A short fingerprint of the confirmed memory, to refuse saving over a
+  // newer version.
+  version() {
+    return crypto.createHash('sha1').update(this.confirmed.memory).digest('hex').slice(0, 12);
+  }
+
   setIdentity({ name, persona }) {
     const n = String(name || '').trim() || DEFAULT_NAME;
     if (!validName(n)) throw Object.assign(new Error('a name is 1-40 characters, on one line, without [ ]'), { status: 400 });
-    writeAtomic(this.identityPath, JSON.stringify({ name: n, persona: String(persona || '') }, null, 2) + '\n');
+    const identity = { name: n, persona: String(persona || '') };
+    writeAtomic(this.identityPath, JSON.stringify(identity, null, 2) + '\n');
+    this.confirmed.identity = identity;
     this.emit('change');
     return this.identity();
   }
@@ -60,11 +109,19 @@ class Colleague extends EventEmitter {
   }
 
   memory() {
-    try { return fs.readFileSync(this.memoryPath, 'utf8'); } catch (_) { return ''; }
+    return this.confirmed.memory;
   }
 
-  setMemory(text) {
-    writeAtomic(this.memoryPath, String(text || '').slice(0, MEMORY_MAX));
+  // `version`, when given, must match: the operator saves what they loaded,
+  // not over something accepted meanwhile.
+  setMemory(text, { version } = {}) {
+    if (version !== undefined && version !== this.version()) {
+      throw Object.assign(new Error('the memory changed since you loaded it: reload, then make your edit again'), { status: 409 });
+    }
+    const t = String(text || '');
+    if (t.length > MEMORY_MAX) throw tooBig();
+    writeAtomic(this.memoryPath, t);
+    this.confirmed.memory = t;
     this.emit('change');
   }
 
@@ -101,7 +158,7 @@ class Colleague extends EventEmitter {
     if (!p) return null;
     const fact = norm(editedText !== undefined && editedText !== null && String(editedText).trim() ? editedText : p.text);
     const mem = this.memory().replace(/\s*$/, '');
-    this.setMemory(`${mem ? `${mem}\n` : ''}- ${fact}\n`);
+    this.setMemory(`${mem ? `${mem}\n` : ''}- ${fact}\n`); // refuses (and keeps the proposal) when full
     this._saveProposals(list.filter((x) => x.id !== id));
     return { ...p, text: fact };
   }
@@ -119,4 +176,4 @@ function validName(n) {
   return s.length >= 1 && s.length <= 40 && !/[\n\r[\]]/.test(s);
 }
 
-module.exports = { Colleague, DEFAULT_NAME };
+module.exports = { Colleague, DEFAULT_NAME, MEMORY_MAX };

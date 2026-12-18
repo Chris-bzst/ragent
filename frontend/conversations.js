@@ -264,10 +264,32 @@
   }
 
   function renderMemory(m) {
+    // Unsaved edits to the memory survive a refresh (an accept, a live update).
+    // If the memory only grew at the end meanwhile (an accepted proposal),
+    // the new lines join the draft; otherwise the draft keeps the version it
+    // was based on, so saving it is refused rather than dropping the change.
+    const prevMem = document.querySelector('#memory-text');
+    let draft = null;
+    let draftVersion = m.version;
+    if (prevMem && prevMem.value !== prevMem.dataset.base) {
+      const base = prevMem.dataset.base;
+      if (m.memory.startsWith(base)) {
+        const added = m.memory.slice(base.length);
+        draft = added ? `${prevMem.value.replace(/\n*$/, '\n')}${added}` : prevMem.value;
+      } else {
+        draft = prevMem.value;
+        draftVersion = prevMem.dataset.version;
+      }
+    }
     const err = el('div', { class: 'err' });
     const fail = (e) => { err.textContent = e.message; };
     const save = async (method, path, body) => {
-      try { renderMemory(await api(method, path, body)); loadMemoryCount(); } catch (e) { fail(e); }
+      try {
+        const r = await api(method, path, body);
+        if (path === '/api/memory') { const t = document.querySelector('#memory-text'); if (t) t.dataset.base = t.value; } // saved: no longer a draft
+        renderMemory(r);
+        loadMemoryCount();
+      } catch (e) { fail(e); }
     };
 
     const name = el('input', { type: 'text', value: m.colleague.name, maxlength: 40 });
@@ -291,15 +313,24 @@
           el('button', { onclick: () => save('POST', `/api/memory/proposals/${p.id}`, { action: 'reject' }) }, 'Drop'))));
     }
 
-    const mem = el('textarea', { rows: 10 });
-    mem.value = m.memory;
+    const mem = el('textarea', { rows: 10, id: 'memory-text', 'data-base': m.memory, 'data-version': draftVersion });
+    mem.value = draft !== null ? draft : m.memory;
     const memory = el('section', {},
       el('h2', {}, 'What it remembers about you'),
       el('p', { class: 'hint' }, 'Given to it in every conversation. Edit freely; one fact per line works best.'),
-      mem, el('div', { class: 'row' }, el('button', { onclick: () => save('PUT', '/api/memory', { memory: mem.value }) }, 'Save')));
+      mem, el('div', { class: 'row' },
+        el('button', { onclick: () => save('PUT', '/api/memory', { memory: mem.value, version: mem.dataset.version }) }, 'Save'),
+        draft !== null ? el('span', { class: 'hint' }, 'Unsaved changes.') : null));
+    const drift = m.drift && (m.drift.memory || m.drift.identity)
+      ? el('section', { class: 'proposal' },
+        el('div', {}, `⚠️ ${[m.drift.memory && 'memory.md', m.drift.identity && 'colleague.json'].filter(Boolean).join(' and ')} changed outside Ragent. The colleague keeps using the last confirmed version until you decide.`),
+        el('div', { class: 'row' },
+          el('button', { class: 'primary', onclick: () => save('POST', '/api/memory/adopt', {}) }, 'Take the change'),
+          el('button', { onclick: () => save('POST', '/api/memory/restore', {}) }, 'Undo it')))
+      : null;
 
     const head = el('div', { class: 'head' }, el('div', { class: 'title' }, el('button', { class: 'back', onclick: back }, '‹'), 'Memory'));
-    $('#pane').replaceChildren(head, el('div', { class: 'memory' }, proposals, memory, identity, err));
+    $('#pane').replaceChildren(head, el('div', { class: 'memory' }, drift, proposals, memory, identity, err));
   }
 
   // ── live updates ─────────────────────────────────────────────────────

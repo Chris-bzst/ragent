@@ -134,21 +134,36 @@ app.get('/api/local/conversations', (req, res) => {
 
 // The colleague's memory, for the terminal: `ragent memory`.
 function memoryState() {
-  return { colleague: colleague.identity(), memory: colleague.memory(), proposals: colleague.proposals() };
+  return {
+    colleague: colleague.identity(), memory: colleague.memory(), version: colleague.version(),
+    proposals: colleague.proposals(), drift: colleague.drift(),
+  };
 }
-function decideProposal(id, action, text) {
-  if (action === 'accept') return colleague.accept(id, text);
-  if (action === 'reject') return colleague.reject(id) || null;
-  return null;
+// The memory and proposal routes, shared by the web view and the terminal.
+function memoryRoutes(prefix, ...guards) {
+  const handle = (fn) => (req, res) => {
+    try {
+      const r = fn(req);
+      if (r && r.status) return res.status(r.status).json({ error: r.error });
+      res.json(memoryState());
+    } catch (e) {
+      res.status(e.status || 500).json({ error: e.message });
+    }
+  };
+  app.get(prefix, ...guards, (req, res) => res.json(memoryState()));
+  app.post(`${prefix}/proposals/:id`, ...guards, handle((req) => {
+    const { action, text } = req.body || {};
+    if (!['accept', 'reject'].includes(action)) return { status: 400, error: 'action is accept or reject' };
+    const r = action === 'accept' ? colleague.accept(req.params.id, text) : colleague.reject(req.params.id);
+    if (!r) return { status: 404, error: `no pending proposal ${req.params.id}` };
+    return null;
+  }));
+  // Files changed outside Ragent: take them as they are, or put the confirmed copy back.
+  app.post(`${prefix}/adopt`, ...guards, handle(() => { colleague.adopt(); }));
+  app.post(`${prefix}/restore`, ...guards, handle(() => { colleague.restore(); }));
+  return handle;
 }
-app.get('/api/local/memory', (req, res) => res.json(memoryState()));
-app.post('/api/local/memory/proposals/:id', express.json(), (req, res) => {
-  const { action, text } = req.body || {};
-  if (!['accept', 'reject'].includes(action)) return res.status(400).json({ error: 'action is accept or reject' });
-  const r = decideProposal(req.params.id, action, text);
-  if (!r) return res.status(404).json({ error: `no pending proposal ${req.params.id}` });
-  res.json(memoryState());
-});
+memoryRoutes('/api/local/memory', express.json());
 
 app.post('/api/local/conversations/:ref/take', async (req, res) => {
   const c = resolveConversation(req.params.ref);
@@ -376,11 +391,18 @@ function agentRegistry() {
 function getAgent(repo) {
   const a = agentRegistry()[repo];
   const slug = repo.replace('/', '-');
+  // owner/repo as two folders: "a-b/c" and "a/b-c" must not share notes.
+  const [owner, name] = repo.split('/');
+  const notesPath = path.join(AGENTS_DIR, owner, name, 'notes.md');
+  const legacy = path.join(AGENTS_DIR, slug, 'notes.md'); // registered projects kept them here before
+  if (a && !fs.existsSync(notesPath) && fs.existsSync(legacy)) {
+    try { fs.mkdirSync(path.dirname(notesPath), { recursive: true }); fs.renameSync(legacy, notesPath); } catch (_) {}
+  }
   return {
     repo, slug,
     registered: !!a,
     instructions: a && typeof a.persona === 'string' ? a.persona : '',
-    notesPath: path.join(AGENTS_DIR, slug, 'notes.md'),
+    notesPath,
   };
 }
 
@@ -391,7 +413,7 @@ function agentPreamble(agent, p) {
   const me = colleague.identity();
   let notes = '';
   try { notes = fs.readFileSync(agent.notesPath, 'utf8').slice(0, NOTES_INJECT_MAX); } catch (_) {}
-  const memory = colleague.memory().slice(0, NOTES_INJECT_MAX).trim();
+  const memory = colleague.memory().trim(); // capped (16 KB) where it is stored, never cut here
   const depth = Number((p && p.depth) || 0);
   const peers = agent.registered ? Object.keys(agentRegistry()).filter((r) => r !== agent.repo) : [];
   const peersBlock = peers.length ? `
@@ -696,10 +718,13 @@ function checkWakes() {
       continue;
     }
     const reason = c.wakeReason || '(no reason given)';
-    conversations.update(c.id, { wakeAt: null, wakeReason: null, autoWakes: (c.autoWakes || 0) + 1 });
-    const home = c.issueNumber || c.prNumber;
+    conversations.update(c.id, { wakeAt: null, wakeReason: null, wakeTarget: null, autoWakes: (c.autoWakes || 0) + 1 });
+    // The follow-up goes where the turn that asked for it replied: the web
+    // view stays private, an issue/PR thread stays that thread.
+    const where = c.wakeTarget !== undefined && c.wakeTarget !== null ? c.wakeTarget : (c.issueNumber || c.prNumber || 'web');
     conversations.appendMessage(c.id, {
-      from: { type: 'system', login: 'timer' }, channel: 'timer', ...(home ? { replyTo: home } : {}),
+      from: { type: 'system', login: 'timer' },
+      ...(where === 'web' ? { channel: 'web' } : { channel: 'timer', replyTo: where }),
       text: `⏰ The wake-up you scheduled: ${reason}`,
     });
     console.error(`[wake] ${c.id}: woken (${reason})`);
@@ -1003,17 +1028,26 @@ BODY: <a self-contained spec a coding agent can implement directly>
 // own webhook turns into a new conversation). It carries origin/depth
 // metadata like a cross-repo request, so chains of spin-offs still count
 // against the delegation cap.
-async function absorbSpinOff(conv, text) {
-  const blk = text.match(/```ragent:open-issue\s*([\s\S]*?)```/i);
-  if (!blk) return text;
-  const t = blk[1].match(/TITLE:\s*(.+)/i);
-  const b = blk[1].match(/BODY:\s*([\s\S]*)/i);
+// `peeled`: the body of a block already taken off the message (it may hold
+// fenced code); otherwise a block is looked for in the text.
+async function absorbSpinOff(conv, text, peeled) {
+  let spec;
+  let reply = text;
+  if (peeled !== undefined) {
+    spec = peeled;
+  } else {
+    const blk = text.match(/```ragent:open-issue\s*([\s\S]*?)```/i);
+    if (!blk) return text;
+    spec = blk[1];
+    reply = text.replace(blk[0], '').trim();
+  }
+  const t = spec.match(/TITLE:\s*(.+)/i);
+  const b = spec.match(/BODY:\s*([\s\S]*)/i);
   const src = conversationRef(conv);
   const title = (t && t[1].trim()) || `Task from ${src}`;
   const spinDepth = (Number(conv.depth) || 0) + 1;
   const issueBody = stripMeta((b && b[1].trim()) || '') +
     `\n\n— spun off from ${src} by 🤖 Ragent\n\n${metaComment(src, spinDepth)}`;
-  let reply = text.replace(blk[0], '').trim();
   const num = spinDepth > MAX_REQUEST_DEPTH ? null : await openIssue(conv.repo, title, issueBody, [ISSUE_LABEL]);
   reply += num
     ? `\n\n📋 已开 #${num}（已打 \`${ISSUE_LABEL}\` label，将自动实现）。`
@@ -1515,33 +1549,43 @@ async function runTurn(id) {
     const peeled = peelTrailingBlocks(out);
     let replyText = peeled.text;
     const statusFooter = [];
+    let statusPatch = null;   // applied once the turn has delivered (a failed turn must not schedule itself)
+    const spinOffs = [];
     for (const b of peeled.blocks) {
       if (b.kind === 'notes') saveProjectNotes(agent, b.body);
       else if (b.kind === 'worknotes') conversations.setWorkNotes(id, b.body.slice(0, WORKNOTES_MAX));
       else if (b.kind === 'request') replyText += `\n\n\`\`\`ragent-request\n${b.body}\n\`\`\``;
-      else if (b.kind === 'open-issue') replyText += `\n\n\`\`\`ragent:open-issue\n${b.body}\n\`\`\``;
+      else if (b.kind === 'open-issue') spinOffs.push(b.body);
       else if (b.kind === 'remember') {
         const added = colleague.propose(b.body, { conv: id, repo: conv.repo });
-        if (added.length) statusFooter.push(`🧠 Asked to remember (the operator confirms in Memory): ${added.map((a) => `“${a.text}”`).join('; ')}`);
+        // What it asks to remember about the operator is theirs: quoted only
+        // in the web view, never on a GitHub thread.
+        if (added.length) {
+          statusFooter.push(target === 'web'
+            ? `🧠 Asked to remember (confirm in Memory): ${added.map((a) => `“${a.text}”`).join('; ')}`
+            : `🧠 Asked to remember ${added.length} thing${added.length > 1 ? 's' : ''} about you — confirm in the web view's Memory page or with \`ragent memory\`.`);
+        }
       }
       else if (b.kind === 'status') {
         const st = parseStatus(b.body);
-        const patch = { stage: st.stage || 'active', waitingFor: st.stage === 'waiting' ? st.waitingFor : null, wakeAt: null, wakeReason: null };
+        statusPatch = { stage: st.stage || 'active', waitingFor: st.stage === 'waiting' ? st.waitingFor : null, wakeAt: null, wakeReason: null, wakeTarget: null };
         if (st.wakeAt !== null) {
           const at = Math.min(Math.max(st.wakeAt, Date.now() + MIN_WAKE_MS), Date.now() + MAX_WAKE_MS);
-          patch.wakeAt = new Date(at).toISOString();
-          patch.wakeReason = st.wakeReason;
-          statusFooter.push(`⏰ Next check-in: ${patch.wakeAt.slice(0, 16).replace('T', ' ')} UTC${st.wakeReason ? ` — ${st.wakeReason}` : ''}`);
+          statusPatch.wakeAt = new Date(at).toISOString();
+          statusPatch.wakeReason = st.wakeReason;
+          statusPatch.wakeTarget = target; // the follow-up goes where this turn's reply went
+          statusFooter.push(`⏰ Next check-in: ${statusPatch.wakeAt.slice(0, 16).replace('T', ' ')} UTC${st.wakeReason ? ` — ${st.wakeReason}` : ''}`);
         } else if (st.wakeUnreadable) {
           statusFooter.push(`⚠️ Could not read the wake-up time "${st.wakeUnreadable}"; no check-in scheduled.`);
         }
-        conv = conversations.update(id, patch);
       }
     }
     const reqs = await absorbRequests(agent,
       { repo: conv.repo, issue_number: conv.issueNumber, pr_number: conv.prNumber, depth: conv.depth, id: conv.id },
       replyText);
-    let reply = await absorbSpinOff(conv, reqs.text);
+    let reply = reqs.text;
+    for (const body of spinOffs) reply = await absorbSpinOff(conv, reply, body);
+    reply = await absorbSpinOff(conv, reply); // one written mid-text
 
     const delivered = await deliverDesk(conv, dir, ws.cacheDir, ws.remoteHead, agent);
     conv = delivered.conv;
@@ -1564,6 +1608,8 @@ async function runTurn(id) {
     conv = conversations.update(id, {
       status: closedMeanwhile ? 'closed' : 'idle', processedSeq: seqAtStart, turns: conv.turns + 1,
       lastTurnAt: turnStartedAt, lastError: null, failures: 0,
+      ...(statusPatch || {}),
+      ...(closedMeanwhile ? { wakeAt: null, wakeReason: null, wakeTarget: null } : {}),
     });
     // Close the delegation loop for conversations another agent started.
     if (conv.origin && (firstTurn || delivered.prOpened)) {
@@ -2028,20 +2074,13 @@ app.use(['/api/conversations', '/api/memory', '/api/colleague'], refuseAgents);
 
 // The colleague's identity and memory of the operator. Only people decide
 // what it remembers: these refuse agents like everything here.
-app.get('/api/memory', (req, res) => res.json(memoryState()));
-app.put('/api/memory', (req, res) => {
+const handleMemory = memoryRoutes('/api/memory');
+app.put('/api/memory', handleMemory((req) => {
   const text = req.body && typeof req.body.memory === 'string' ? req.body.memory : null;
-  if (text === null) return res.status(400).json({ error: 'memory (text) is required' });
-  colleague.setMemory(text);
-  res.json(memoryState());
-});
-app.post('/api/memory/proposals/:id', (req, res) => {
-  const { action, text } = req.body || {};
-  if (!['accept', 'reject'].includes(action)) return res.status(400).json({ error: 'action is accept or reject' });
-  const r = decideProposal(req.params.id, action, text);
-  if (!r) return res.status(404).json({ error: 'no such pending proposal' });
-  res.json(memoryState());
-});
+  if (text === null) return { status: 400, error: 'memory (text) is required' };
+  colleague.setMemory(text, { version: req.body.version });
+  return null;
+}));
 app.put('/api/colleague', (req, res) => {
   try {
     colleague.setIdentity(req.body || {});

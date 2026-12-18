@@ -145,6 +145,7 @@ process.stdin.on('end', async () => {
   }
   if (/\bFAIL\b/.test(newPart)) { process.stderr.write('stub: asked to fail\n'); process.exit(1); }
   let reply = `stub reply: ${said.join(', ') || 'answered'}`;
+  if (/\bREMEMBER_MID\b/.test(newPart)) reply = `I noticed something.\n\`\`\`ragent-remember\nprefers mid-text\n\`\`\`\n${reply}`;
   // Trailing blocks, deliberately in a jumbled order.
   const tail = [];
   const status = [];
@@ -157,6 +158,7 @@ process.stdin.on('end', async () => {
   if ((m1 = newPart.match(/WORKNOTES:([\w.-]+)/))) tail.push(`\`\`\`ragent-worknotes\n# Plan\n- ${m1[1]}\n\`\`\`bash\nnpm test\n\`\`\`\n\`\`\``);
   if ((m1 = newPart.match(/PROJECT_NOTES:([\w.-]+)/))) tail.push(`\`\`\`ragent-notes\nconvention: ${m1[1]}\n\`\`\``);
   if ((m1 = newPart.match(/REMEMBER:([\w.-]+)/))) tail.push(`\`\`\`ragent-remember\nprefers ${m1[1]}\n\`\`\``);
+  if (/\bOPEN_ISSUE_CODE\b/.test(newPart)) tail.push('```ragent:open-issue\nTITLE: with-code\nBODY: add\n```js\nfoo()\n```\n```');
   if ((m1 = newPart.match(/OPEN_ISSUE:([\w.-]+)/))) tail.push(`\`\`\`ragent:open-issue\nTITLE: ${m1[1]}\nBODY: spun off\n\`\`\``);
   if (tail.length) reply += `\n\n${tail.join('\n')}`;
   for (const m of newPart.matchAll(/REQUEST_TO:([\w.-]+\/[\w.-]+)/g)) {

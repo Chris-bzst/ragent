@@ -8,12 +8,13 @@
 //   ragent memory                          what the colleague remembers about you, and what it asks to
 //   ragent memory accept <id> [edited]     remember a proposal (as proposed, or as you reword it)
 //   ragent memory reject <id>              drop a proposal
+//   ragent memory adopt | restore          after editing the files by hand: take them, or undo the change
 //
 // <conversation> is "owner/repo#N" (an issue or PR) or an id prefix from `ragent ls`.
 const http = require('http');
 
 const PORT = Number(process.env.RAGENT_PORT || process.env.PORT || 3001);
-const RAGENT_STATE_HINT = '/workspace/.ragent/memory.md — edit it any time';
+const RAGENT_STATE_HINT = '/workspace/.ragent/memory.md — after editing it by hand, run `ragent memory adopt`';
 
 function call(method, path, body) {
   return new Promise((resolve, reject) => {
@@ -68,13 +69,21 @@ async function main() {
   } else if (cmd === 'memory') {
     const action = ref;
     let st;
-    if (action === 'accept' || action === 'reject') {
+    if (action === 'adopt' || action === 'restore') {
+      st = await call('POST', `/api/local/memory/${action}`, {});
+      console.log(action === 'adopt' ? 'Taken as they are now.' : 'Put back as last confirmed.');
+    } else if (action === 'accept' || action === 'reject') {
       const id = rest[0];
       if (!id) throw new Error(`usage: ragent memory ${action} <id>${action === 'accept' ? ' [edited text]' : ''}`);
       st = await call('POST', `/api/local/memory/proposals/${encodeURIComponent(id)}`, { action, text: rest.slice(1).join(' ') || undefined });
       console.log(action === 'accept' ? 'Remembered.' : 'Dropped.');
     } else {
       st = await call('GET', '/api/local/memory');
+    }
+    if (st.drift && (st.drift.memory || st.drift.identity)) {
+      console.log(`\n⚠️  ${[st.drift.memory && 'memory.md', st.drift.identity && 'colleague.json'].filter(Boolean).join(' and ')} changed outside Ragent.`);
+      console.log('   The colleague keeps using the last confirmed version until you decide:');
+      console.log('   ragent memory adopt    (take the files as they are)   |   ragent memory restore    (undo the change)');
     }
     console.log(`\nColleague: ${st.colleague.name}${st.colleague.persona ? ` — ${st.colleague.persona}` : ''}`);
     console.log(`\nWhat it remembers about you (${RAGENT_STATE_HINT}):\n${st.memory.trim() || '(nothing yet)'}`);

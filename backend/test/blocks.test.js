@@ -64,3 +64,26 @@ test('a bare number is not a wake time', () => {
   assert.strictEqual(parseWake('0'), null);
   assert.strictEqual(parseStatus('wake: 3').wakeUnreadable, '3');
 });
+
+test('work notes followed by prose and code are left alone, the prose kept', () => {
+  const msg = `${fence}ragent-worknotes\nplan\n${fence}\n\nHere is the patch:\n${fence}diff\n+x\n${fence}`;
+  const r = peelTrailingBlocks(msg);
+  assert.strictEqual(r.text, msg, 'nothing swallowed');
+  assert.strictEqual(r.blocks.length, 0);
+});
+
+test('a spin-off body with a code sample peels, and the blocks before it too', () => {
+  const msg = [`ok`, `${fence}ragent-status`, 'status: done', fence,
+    `${fence}ragent:open-issue`, 'TITLE: x', 'BODY: add', `${fence}js`, 'foo()', fence, fence].join('\n');
+  const r = peelTrailingBlocks(msg);
+  assert.strictEqual(r.text, 'ok');
+  assert.deepStrictEqual(r.blocks.map((b) => b.kind), ['status', 'open-issue']);
+  assert.strictEqual(r.blocks[1].body, `TITLE: x\nBODY: add\n${fence}js\nfoo()\n${fence}`);
+});
+
+test('remember and status blocks mid-text are taken out too', () => {
+  const msg = `I noticed you use pnpm.\n${fence}ragent-remember\nUses pnpm\n${fence}\nHere is the fix: done.`;
+  const r = peelTrailingBlocks(msg);
+  assert.strictEqual(r.text, 'I noticed you use pnpm.\n\nHere is the fix: done.');
+  assert.deepStrictEqual(r.blocks, [{ kind: 'remember', body: 'Uses pnpm' }]);
+});

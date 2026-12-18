@@ -39,7 +39,7 @@ keep it short. It is the only memory the next session inherits.
   `/workspace/.ragent/colleague.json`; what it remembers about the user is in
   `/workspace/.ragent/memory.md` — the user confirms what goes in, with
   `ragent memory` or the web view).
-- **Each agent's memory**: `/workspace/agents/<owner-repo>/notes.md` — read
+- **Each project's notes**: `/workspace/agents/<owner>/<repo>/notes.md` — read
   these for a repo's current state, conventions, and in-flight work. Read-only
   for you: the server maintains them; never edit another agent's notes.
 

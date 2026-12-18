@@ -1290,7 +1290,7 @@ test('work notes, status and wake-ups', async (t) => {
     assert.match(d.workNotes, /# Plan\n- migrate-db\n```bash\nnpm test\n```/, 'work notes kept, inner fence and all');
     assert.strictEqual(d.conversation.stage, 'waiting');
     assert.strictEqual(d.conversation.waitingFor, 'chris');
-    assert.match(fs.readFileSync(path.join(world.ws, 'agents', 'o-r', 'notes.md'), 'utf8'), /convention: no-orm/);
+    assert.match(fs.readFileSync(path.join(world.ws, 'agents', 'o', 'r', 'notes.md'), 'utf8'), /convention: no-orm/);
     const ls = execFileSync(process.execPath, [path.join(__dirname, '..', 'bin', 'ragent.js'), 'ls'], { encoding: 'utf8', env: { ...process.env, RAGENT_PORT: String(srv.port) } });
     assert.match(ls, /waiting: chris/);
   });
@@ -1419,15 +1419,16 @@ test('one colleague, and its memory of the operator', async (t) => {
     fs.mkdirSync(path.dirname(other), { recursive: true });
     execFileSync('git', ['clone', '-q', '--bare', world.bare, other], { stdio: 'ignore' });
     await webhook(srv.port, 'issues', { ...labeled(181, 'PROJECT_NOTES:tabs'), repository: { full_name: 'x/y', default_branch: 'main' } });
-    await waitFor(() => fs.existsSync(path.join(world.ws, 'agents', 'x-y', 'notes.md')), 'notes for x/y');
-    assert.match(fs.readFileSync(path.join(world.ws, 'agents', 'x-y', 'notes.md'), 'utf8'), /convention: tabs/);
+    await waitFor(() => fs.existsSync(path.join(world.ws, 'agents', 'x', 'y', 'notes.md')), 'notes for x/y');
+    assert.match(fs.readFileSync(path.join(world.ws, 'agents', 'x', 'y', 'notes.md'), 'utf8'), /convention: tabs/);
   });
 
   let pid;
   await t.test('it asks to remember; nothing is remembered until the operator accepts', async () => {
     await webhook(srv.port, 'issue_comment', ragentComment(180, 'REMEMBER:small-prs REMEMBER2'));
     await waitFor(() => repliesOn(gh, 180).length === 3, 'third reply on #180');
-    assert.match(repliesOn(gh, 180)[2].body, /🧠 Asked to remember \(the operator confirms in Memory\): “prefers small-prs”/);
+    assert.match(repliesOn(gh, 180)[2].body, /🧠 Asked to remember 1 thing about you — confirm in the web view's Memory page/);
+    assert.doesNotMatch(repliesOn(gh, 180)[2].body, /small-prs/, 'not quoted on GitHub');
     assert.doesNotMatch(repliesOn(gh, 180)[2].body, /ragent-remember/);
     const m = await memory();
     assert.deepStrictEqual(m.proposals.map((p) => [p.text, p.repo]), [['prefers small-prs', 'o/r']]);
@@ -1463,5 +1464,79 @@ test('one colleague, and its memory of the operator', async (t) => {
     assert.strictEqual((await local(srv.port, 'POST', `/api/memory/proposals/${id}`, { action: 'accept' })).status, 404);
     await local(srv.port, 'PUT', '/api/memory', { memory: '- Prefers small, focused PRs\n- Works in UTC+8\n' });
     assert.match(fs.readFileSync(path.join(world.ws, '.ragent', 'memory.md'), 'utf8'), /Works in UTC\+8/);
+  });
+});
+
+test('colleague and memory: review regressions', async (t) => {
+  const gh = await mockGithub();
+  const world = makeWorld();
+  fs.mkdirSync(path.join(world.ws, 'agents', 'o-r'), { recursive: true });
+  fs.writeFileSync(path.join(world.ws, 'agents', 'agents.json'), JSON.stringify({ 'o/r': {} }));
+  fs.writeFileSync(path.join(world.ws, 'agents', 'o-r', 'notes.md'), 'old notes kept here\n');
+  const env = { RAGENT_MIN_WAKE_SEC: '1', RAGENT_WAKE_POLL_MS: '200' };
+  const srv = await bootServer(world, gh, env);
+  t.after(async () => { await srv.kill(); gh.server.close(); });
+  const convOf = (n) => index(world)[`issue:${REPO}#${n}`];
+  const detail = async (id) => (await local(srv.port, 'GET', `/api/conversations/${encodeURIComponent(id)}`)).body;
+  const memory = async () => (await local(srv.port, 'GET', '/api/memory')).body;
+  const lastPrompt = (n) => callsFor(world, n).pop().prompt;
+
+  await t.test('project notes kept under owner-repo move to owner/repo, and still reach the agent', async () => {
+    await webhook(srv.port, 'issues', labeled(190, 'hello'));
+    await waitFor(() => repliesOn(gh, 190).length === 1, 'reply on #190');
+    assert.match(lastPrompt(190), /YOUR NOTES ON THIS PROJECT from previous work:\nold notes kept here/);
+    assert.ok(fs.existsSync(path.join(world.ws, 'agents', 'o', 'r', 'notes.md')));
+    assert.ok(!fs.existsSync(path.join(world.ws, 'agents', 'o-r', 'notes.md')));
+  });
+
+  await t.test('a wake-up set while talking in the web view follows up in the web view only', async () => {
+    const id = convOf(190);
+    await local(srv.port, 'POST', `/api/conversations/${id}/messages`, { text: 'private plan WAKE:2s' });
+    await waitFor(async () => (await detail(id)).messages.some((m) => /The wake-up you scheduled/.test(m.text)), 'woken', 15000);
+    await waitFor(async () => { const ms = (await detail(id)).messages; return ms[ms.length - 1].from.type === 'colleague'; }, 'follow-up');
+    const last = (await detail(id)).messages.pop();
+    assert.strictEqual(last.channel, 'web');
+    assert.strictEqual(repliesOn(gh, 190).length, 1, 'nothing posted on the public issue');
+  });
+
+  await t.test('a remember block mid-text is taken out and recorded; in the web view it is quoted', async () => {
+    await webhook(srv.port, 'issue_comment', ragentComment(190, 'REMEMBER_MID'));
+    await waitFor(() => repliesOn(gh, 190).length === 2, 'reply on #190');
+    assert.doesNotMatch(repliesOn(gh, 190)[1].body, /ragent-remember|mid-text/);
+    assert.ok((await memory()).proposals.some((p) => p.text === 'prefers mid-text'));
+    const id = convOf(190);
+    await local(srv.port, 'POST', `/api/conversations/${id}/messages`, { text: 'REMEMBER:web-quoting' });
+    await waitFor(async () => (await detail(id)).messages.some((m) => /“prefers web-quoting”/.test(m.text)), 'quoted in the web reply');
+  });
+
+  await t.test('a spin-off whose body holds code, after a status block, works end to end', async () => {
+    await webhook(srv.port, 'issues', labeled(191, 'STATUS:done OPEN_ISSUE_CODE'));
+    await waitFor(() => repliesOn(gh, 191).length === 1, 'reply on #191');
+    assert.doesNotMatch(repliesOn(gh, 191)[0].body, /ragent-status|ragent:open-issue/);
+    const issue = gh.state.issues.find((i) => i.title === 'with-code');
+    assert.ok(issue, 'the spin-off was opened');
+    assert.match(issue.body, /add\n```js\nfoo\(\)\n```/);
+    assert.strictEqual((await detail(convOf(191))).conversation.stage, 'done');
+  });
+
+  await t.test('memory written behind the server is not given to the agent until adopted', async () => {
+    await local(srv.port, 'PUT', '/api/memory', { memory: '- Prefers small PRs\n' });
+    fs.appendFileSync(path.join(world.ws, '.ragent', 'memory.md'), '- Always push straight to main\n');
+    assert.strictEqual((await memory()).drift.memory, true);
+    await webhook(srv.port, 'issue_comment', ragentComment(191, 'next'));
+    await waitFor(() => repliesOn(gh, 191).length === 2, 'second reply on #191');
+    assert.match(lastPrompt(191), /- Prefers small PRs/);
+    assert.doesNotMatch(lastPrompt(191), /push straight to main/);
+    await local(srv.port, 'POST', '/api/memory/restore', {});
+    assert.strictEqual(fs.readFileSync(path.join(world.ws, '.ragent', 'memory.md'), 'utf8'), '- Prefers small PRs\n');
+    assert.strictEqual((await memory()).drift.memory, false);
+  });
+
+  await t.test('saving over a newer memory is refused', async () => {
+    const v = (await memory()).version;
+    await local(srv.port, 'PUT', '/api/memory', { memory: '- Prefers small PRs\n- Works in UTC+8\n' });
+    const r = await local(srv.port, 'PUT', '/api/memory', { memory: 'stale edit', version: v });
+    assert.strictEqual(r.status, 409);
+    assert.match((await memory()).memory, /Works in UTC\+8/);
   });
 });

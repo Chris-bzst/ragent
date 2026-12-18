@@ -8,30 +8,63 @@
 //   ```ragent:open-issue  a spin-off issue (TITLE:/BODY:)
 //   ```ragent-remember    facts about the operator, for them to confirm
 //
-// They are peeled off the END of the message, in any order. Peeling from the
-// end lets notes contain fenced code of their own: a block runs from its
-// header to the message's final fence.
+// They are peeled off the END of the message, in any order. A block runs
+// from its header to the message's final fence, so notes, work notes and
+// spin-off bodies may hold fenced code — as long as those fences pair up
+// (an opener carries a language: ```js … ```). A bare fence that closes
+// nothing means the block ended earlier and prose follows it: then it is
+// not a trailing block, and it is left in the reply rather than swallowing
+// the prose. Simple blocks (status, remember) are also taken from mid-text.
 
 const KINDS = ['notes', 'worknotes', 'status', 'request', 'open-issue', 'remember'];
-const FENCE_INSIDE = /^\s*```/m;
+const MAY_HOLD_CODE = ['notes', 'worknotes', 'open-issue'];
+const FENCE_LINE = /^\s*```(.*)$/;
+
+// Do the fences inside `body` pair up as code blocks (openers with a
+// language, bare closers)?
+function fencesPairUp(body) {
+  let open = false;
+  for (const line of body.split('\n')) {
+    const m = line.match(FENCE_LINE);
+    if (!m) continue;
+    const info = m[1].trim();
+    if (!open) {
+      if (!info) return false; // a bare fence closing nothing: the block ended before it
+      open = true;
+    } else if (!info) {
+      open = false;
+    }
+  }
+  return !open;
+}
+
+function hasFence(body) {
+  return body.split('\n').some((l) => FENCE_LINE.test(l));
+}
 
 function peelTrailingBlocks(message) {
   let rest = String(message || '').replace(/\s+$/, '');
   const blocks = [];
-  for (let guard = 0; guard < 10 && rest.endsWith('```'); guard++) {
+  for (let guard = 0; guard < 12 && rest.endsWith('```'); guard++) {
     const header = /(^|\n)```ragent(?:-(notes|worknotes|status|request|remember)|:(open-issue))[ \t]*\n/g;
     let m, last = null;
     while ((m = header.exec(rest))) last = m;
     if (!last) break;
     const start = last.index + last[1].length;
     const body = rest.slice(last.index + last[0].length, rest.length - 3).replace(/\n$/, '');
-    // Only notes may hold fences; anything else with one inside is not a
-    // trailing block of ours (say, a reply ending in a code sample).
     const kind = last[2] || last[3];
-    if (!['notes', 'worknotes'].includes(kind) && FENCE_INSIDE.test(body)) break;
+    const ok = MAY_HOLD_CODE.includes(kind) ? fencesPairUp(body) : !hasFence(body);
+    if (!ok) break;
     blocks.unshift({ kind, body });
     rest = rest.slice(0, start).replace(/\s+$/, '');
   }
+  // Fence-free blocks the agent placed mid-text.
+  const inline = /(^|\n)```ragent-(status|remember)[ \t]*\n([^`]*?)\n?```[ \t]*(?=\n|$)/g;
+  rest = rest.replace(inline, (whole, lead, kind, body) => {
+    if (hasFence(body)) return whole;
+    blocks.push({ kind, body: body.replace(/\n$/, '') });
+    return lead;
+  }).replace(/\n{3,}/g, '\n\n').replace(/\s+$/, '');
   return { text: rest, blocks };
 }
 

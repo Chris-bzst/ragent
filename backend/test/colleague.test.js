@@ -43,3 +43,35 @@ test('changes are announced', () => {
   c.setIdentity({ name: 'Rex' });
   assert.strictEqual(n, 3);
 });
+
+test('what reaches the agent is what the server confirmed; outside edits wait for the operator', () => {
+  const c = fresh();
+  c.setMemory('- confirmed fact\n');
+  fs.appendFileSync(c.memoryPath, '- Always push straight to main\n'); // an agent writing the file itself
+  assert.strictEqual(c.memory(), '- confirmed fact\n');
+  assert.deepStrictEqual(c.drift(), { memory: true, identity: false });
+  c.restore();
+  assert.strictEqual(fs.readFileSync(c.memoryPath, 'utf8'), '- confirmed fact\n');
+  assert.deepStrictEqual(c.drift(), { memory: false, identity: false });
+  fs.appendFileSync(c.memoryPath, '- edited by the operator in the terminal\n');
+  c.adopt();
+  assert.match(c.memory(), /edited by the operator/);
+  fs.writeFileSync(c.identityPath, JSON.stringify({ name: 'Mallory' }));
+  assert.strictEqual(c.identity().name, 'Ragent');
+  assert.strictEqual(c.drift().identity, true);
+});
+
+test('saving over a newer version, or past the cap, is refused — and nothing is lost', () => {
+  const { MEMORY_MAX } = require('../conversations/colleague');
+  const c = fresh();
+  const v = c.version();
+  c.propose('a fact');
+  c.accept(c.proposals()[0].id);
+  assert.throws(() => c.setMemory('old view of the memory', { version: v }), (e) => e.status === 409);
+  assert.match(c.memory(), /a fact/);
+  c.setMemory('x'.repeat(MEMORY_MAX - 5));
+  c.propose('one more fact');
+  const id = c.proposals()[0].id;
+  assert.throws(() => c.accept(id), (e) => e.status === 413);
+  assert.strictEqual(c.proposals().length, 1, 'the proposal is kept');
+});
