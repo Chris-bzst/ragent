@@ -11,6 +11,13 @@
 //   ragent memory adopt | restore          after editing the files by hand: take them, or undo the change
 //
 // <conversation> is "owner/repo#N" (an issue or PR) or an id prefix from `ragent ls`.
+//
+// The orchestrator's tools (they need its token, RAGENT_ORCHESTRATOR_TOKEN):
+//   ragent worker start [owner/repo] "task"   start a worker; prints its id
+//   ragent worker send <id> "message"         more instructions for a worker
+//   ragent worker ls [--all]                  workers and what they are doing
+//   ragent worker log <id>                    a worker's recent messages and activity
+//   ragent worker stop <id>                   stop a worker after its current turn
 const http = require('http');
 
 const PORT = Number(process.env.RAGENT_PORT || process.env.PORT || 3001);
@@ -21,7 +28,10 @@ function call(method, path, body) {
     const data = body ? JSON.stringify(body) : null;
     const req = http.request({
       host: '127.0.0.1', port: PORT, path, method,
-      headers: data ? { 'content-type': 'application/json', 'content-length': Buffer.byteLength(data) } : {},
+      headers: {
+        ...(data ? { 'content-type': 'application/json', 'content-length': Buffer.byteLength(data) } : {}),
+        ...(path.startsWith('/api/orch/') ? { 'x-ragent-token': process.env.RAGENT_ORCHESTRATOR_TOKEN || '' } : {}),
+      },
     }, (res) => {
       let b = '';
       res.on('data', (c) => (b += c));
@@ -38,10 +48,47 @@ function call(method, path, body) {
   });
 }
 
-const label = (c) => `${c.repo}#${c.issue || c.pr || '?'}`;
+const label = (c) => (c.repo ? `${c.repo}${c.issue || c.pr ? `#${c.issue || c.pr}` : ''}` : '(no repo)');
+const REPO_RE = /^[\w.-]+\/[\w.-]+$/;
+
+async function worker(sub, args) {
+  if (!process.env.RAGENT_ORCHESTRATOR_TOKEN) throw new Error('`ragent worker` is for the orchestrator: talk to it in the web view instead');
+  const enc = encodeURIComponent;
+  const line = (w) => `${w.short}  ${w.where.padEnd(28)} ${w.state.padEnd(20)} ${w.title}`;
+  if (sub === 'start') {
+    const repo = args.length > 1 && REPO_RE.test(args[0]) ? args.shift() : '';
+    const task = args.join(' ').trim();
+    if (!task) throw new Error('usage: ragent worker start [owner/repo] "task"');
+    const { worker: w } = await call('POST', '/api/orch/workers', { repo, task });
+    console.log(`Started worker ${w.short}${w.repo ? ` on ${w.repo} (branch ${w.branch})` : ' (no repo)'}. Its results come back to you.`);
+  } else if (sub === 'send' && args.length >= 2) {
+    const { worker: w } = await call('POST', `/api/orch/workers/${enc(args[0])}/messages`, { text: args.slice(1).join(' ') });
+    console.log(`Sent to ${w.short} (${w.state}).`);
+  } else if (sub === 'ls' || sub === 'list') {
+    const { workers } = await call('GET', `/api/orch/workers${args.includes('--all') ? '?all=1' : ''}`);
+    if (!workers.length) return console.log('No workers.');
+    for (const w of workers) console.log(line(w));
+  } else if (sub === 'log' && args[0]) {
+    const r = await call('GET', `/api/orch/workers/${enc(args[0])}`);
+    console.log(line(r.worker));
+    if (r.worker.lastError) console.log(`last error: ${r.worker.lastError}`);
+    for (const m of r.messages) console.log(`\n[${m.from} · ${m.ts.slice(0, 16).replace('T', ' ')}]\n${m.text}`);
+    if (r.workNotes && r.workNotes.trim()) console.log(`\n--- its work notes ---\n${r.workNotes.trim()}`);
+    if (r.worker.state === 'working' && r.activity.length) {
+      console.log('\n--- doing now ---');
+      for (const a of r.activity.slice(-10)) console.log(`${a.kind === 'tool' ? '▸' : '·'} ${a.text}`);
+    }
+  } else if (sub === 'stop' && args[0]) {
+    const r = await call('POST', `/api/orch/workers/${enc(args[0])}/stop`);
+    console.log(`Stopped ${r.worker.short}${r.running ? ' (its current turn finishes first)' : ''}.`);
+  } else {
+    throw new Error('usage: ragent worker start [owner/repo] "task" | send <id> "message" | ls [--all] | log <id> | stop <id>');
+  }
+}
 
 async function main() {
   const [cmd, ref, ...rest] = process.argv.slice(2);
+  if (cmd === 'worker') return worker(ref, rest);
   if (cmd === 'ls' || cmd === 'list') {
     const { conversations } = await call('GET', '/api/local/conversations');
     if (!conversations.length) return console.log('No conversations yet.');
