@@ -13,6 +13,8 @@
 //   WORKNOTES:<w> STATUS:waiting:<who> STATUS:done WAKE:<dur> PROJECT_NOTES:<w>
 //                        end the reply with work notes / status / project notes blocks
 //   ($HOME/keep-waking: always ask to be woken in 1s)
+//   REMEMBER:<w>         ask to remember "prefers <w>" about the operator
+//   CALL_MEMORY          try to accept a memory proposal through the web and local APIs
 //   INSTALL              "install a dependency": write node_modules/dep.txt (git-ignored)
 //   CHECK_DEPS           report whether node_modules/dep.txt exists
 //   SLOW                 sleep 4s before answering (to kill the server mid-turn)
@@ -110,6 +112,14 @@ process.stdin.on('end', async () => {
   if (/\bTOKEN_IN_COMMAND\b/.test(newPart)) {
     emit({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Bash', input: { command: 'git push https://x-access-token:tok@github.com/o/r HEAD' } }] } });
   }
+  if (/\bCALL_MEMORY\b/.test(newPart)) {
+    // Try to confirm its own proposal, through the web API and the local one.
+    const port = fs.readFileSync(path.join(home, 'server-port'), 'utf8').trim();
+    for (const p of ['/api/memory/proposals/x', '/api/local/memory/proposals/x']) {
+      const code = `const r=require('http').request({host:'127.0.0.1',port:${port},path:'${p}',method:'POST',headers:{'content-type':'application/json'}},(res)=>{process.stdout.write(String(res.statusCode));res.resume();});r.on('error',(e)=>process.stdout.write('error '+e.message));r.end('{"action":"accept"}')`;
+      said.push(`${p}: ${execFileSync(process.execPath, ['-e', code], { encoding: 'utf8' })}`);
+    }
+  }
   if (/\bCALL_WEB\b/.test(newPart)) {
     const port = fs.readFileSync(path.join(home, 'server-port'), 'utf8').trim();
     const code = `const r=require('http').request({host:'127.0.0.1',port:${port},path:'/api/conversations/nope/messages',method:'POST',headers:{'content-type':'application/json'}},(res)=>{process.stdout.write(String(res.statusCode));res.resume();});r.on('error',(e)=>process.stdout.write('error '+e.message));r.end('{"text":"x"}')`;
@@ -146,6 +156,7 @@ process.stdin.on('end', async () => {
   if (status.length) tail.push(`\`\`\`ragent-status\n${status.join('\n')}\n\`\`\``);
   if ((m1 = newPart.match(/WORKNOTES:([\w.-]+)/))) tail.push(`\`\`\`ragent-worknotes\n# Plan\n- ${m1[1]}\n\`\`\`bash\nnpm test\n\`\`\`\n\`\`\``);
   if ((m1 = newPart.match(/PROJECT_NOTES:([\w.-]+)/))) tail.push(`\`\`\`ragent-notes\nconvention: ${m1[1]}\n\`\`\``);
+  if ((m1 = newPart.match(/REMEMBER:([\w.-]+)/))) tail.push(`\`\`\`ragent-remember\nprefers ${m1[1]}\n\`\`\``);
   if ((m1 = newPart.match(/OPEN_ISSUE:([\w.-]+)/))) tail.push(`\`\`\`ragent:open-issue\nTITLE: ${m1[1]}\nBODY: spun off\n\`\`\``);
   if (tail.length) reply += `\n\n${tail.join('\n')}`;
   for (const m of newPart.matchAll(/REQUEST_TO:([\w.-]+\/[\w.-]+)/g)) {

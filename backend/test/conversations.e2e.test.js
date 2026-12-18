@@ -1384,3 +1384,84 @@ test('work notes and wake-ups: review regressions', async (t) => {
     assert.strictEqual(repliesOn(gh, 172).length, 2);
   });
 });
+
+test('one colleague, and its memory of the operator', async (t) => {
+  const gh = await mockGithub();
+  const world = makeWorld();
+  fs.mkdirSync(path.join(world.ws, 'agents'), { recursive: true });
+  fs.writeFileSync(path.join(world.ws, 'agents', 'agents.json'), JSON.stringify({ 'o/r': { name: 'rex', persona: 'Keep the API stable.' } }));
+  const srv = await bootServer(world, gh);
+  t.after(async () => { await srv.kill(); gh.server.close(); });
+  const lastPrompt = (n) => callsFor(world, n).pop().prompt;
+  const memory = async () => (await local(srv.port, 'GET', '/api/memory')).body;
+  const cli = (...a) => execFileSync(process.execPath, [path.join(__dirname, '..', 'bin', 'ragent.js'), ...a], { encoding: 'utf8', env: { ...process.env, RAGENT_PORT: String(srv.port) } });
+
+  await t.test('one identity for every repo; per-repo personas become project instructions', async () => {
+    await webhook(srv.port, 'issues', labeled(180, 'hello'));
+    await waitFor(() => repliesOn(gh, 180).length === 1, 'reply on #180');
+    assert.match(repliesOn(gh, 180)[0].body, /— 🤖 Ragent$/, 'signed by the colleague, not by a per-repo name');
+    assert.match(lastPrompt(180), /^You are "Ragent", the engineer who maintains your operator's repositories/);
+    assert.match(lastPrompt(180), /PROJECT o\/r\nInstructions for this project: Keep the API stable\./);
+  });
+
+  await t.test('the colleague can be named; replies are signed with the name', async () => {
+    const r = await local(srv.port, 'PUT', '/api/colleague', { name: 'Rex', persona: 'Writes tests first.' });
+    assert.strictEqual(r.status, 200);
+    assert.strictEqual((await local(srv.port, 'PUT', '/api/colleague', { name: 'bad]name' })).status, 400);
+    await webhook(srv.port, 'issue_comment', ragentComment(180, 'again'));
+    await waitFor(() => repliesOn(gh, 180).length === 2, 'second reply on #180');
+    assert.match(repliesOn(gh, 180)[1].body, /— 🤖 Ragent\[Rex\]$/);
+    assert.match(lastPrompt(180), /^You are "Rex"[^\n]*\nWrites tests first\./);
+  });
+
+  await t.test('a project that is not registered still keeps notes', async () => {
+    const other = path.join(world.root, 'remotes', 'x', 'y.git');
+    fs.mkdirSync(path.dirname(other), { recursive: true });
+    execFileSync('git', ['clone', '-q', '--bare', world.bare, other], { stdio: 'ignore' });
+    await webhook(srv.port, 'issues', { ...labeled(181, 'PROJECT_NOTES:tabs'), repository: { full_name: 'x/y', default_branch: 'main' } });
+    await waitFor(() => fs.existsSync(path.join(world.ws, 'agents', 'x-y', 'notes.md')), 'notes for x/y');
+    assert.match(fs.readFileSync(path.join(world.ws, 'agents', 'x-y', 'notes.md'), 'utf8'), /convention: tabs/);
+  });
+
+  let pid;
+  await t.test('it asks to remember; nothing is remembered until the operator accepts', async () => {
+    await webhook(srv.port, 'issue_comment', ragentComment(180, 'REMEMBER:small-prs REMEMBER2'));
+    await waitFor(() => repliesOn(gh, 180).length === 3, 'third reply on #180');
+    assert.match(repliesOn(gh, 180)[2].body, /🧠 Asked to remember \(the operator confirms in Memory\): “prefers small-prs”/);
+    assert.doesNotMatch(repliesOn(gh, 180)[2].body, /ragent-remember/);
+    const m = await memory();
+    assert.deepStrictEqual(m.proposals.map((p) => [p.text, p.repo]), [['prefers small-prs', 'o/r']]);
+    pid = m.proposals[0].id;
+    assert.strictEqual(m.memory, '');
+    await webhook(srv.port, 'issue_comment', ragentComment(180, 'next'));
+    await waitFor(() => repliesOn(gh, 180).length === 4, 'fourth reply');
+    assert.match(lastPrompt(180), /ABOUT YOUR OPERATOR — what they confirmed you should remember:\n\(nothing yet\)/);
+  });
+
+  await t.test('an agent cannot confirm what it asked to remember', async () => {
+    await webhook(srv.port, 'issue_comment', ragentComment(180, 'CALL_MEMORY'));
+    await waitFor(() => repliesOn(gh, 180).length === 5, 'fifth reply');
+    const reply = repliesOn(gh, 180)[4].body;
+    assert.match(reply, /\/api\/memory\/proposals\/x: 403/);
+    assert.match(reply, /\/api\/local\/memory\/proposals\/x: 403/);
+  });
+
+  await t.test('the operator accepts (reworded) in the terminal; it is in every prompt after', async () => {
+    assert.match(cli('memory'), new RegExp(`${pid}\\s+prefers small-prs\\s+\\(from o/r\\)`));
+    assert.match(cli('memory', 'accept', pid, 'Prefers', 'small,', 'focused', 'PRs'), /Remembered\.[\s\S]*- Prefers small, focused PRs/);
+    await webhook(srv.port, 'issue_comment', ragentComment(180, 'carry on'));
+    await waitFor(() => repliesOn(gh, 180).length === 6, 'sixth reply');
+    assert.match(lastPrompt(180), /ABOUT YOUR OPERATOR — what they confirmed you should remember:\n- Prefers small, focused PRs/);
+  });
+
+  await t.test('rejecting, and editing the memory directly in the web view', async () => {
+    await webhook(srv.port, 'issue_comment', ragentComment(180, 'REMEMBER:fridays'));
+    await waitFor(async () => (await memory()).proposals.length === 1, 'a new proposal');
+    const id = (await memory()).proposals[0].id;
+    assert.strictEqual((await local(srv.port, 'POST', `/api/memory/proposals/${id}`, { action: 'reject' })).status, 200);
+    assert.strictEqual((await memory()).proposals.length, 0);
+    assert.strictEqual((await local(srv.port, 'POST', `/api/memory/proposals/${id}`, { action: 'accept' })).status, 404);
+    await local(srv.port, 'PUT', '/api/memory', { memory: '- Prefers small, focused PRs\n- Works in UTC+8\n' });
+    assert.match(fs.readFileSync(path.join(world.ws, '.ragent', 'memory.md'), 'utf8'), /Works in UTC\+8/);
+  });
+});

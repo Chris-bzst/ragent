@@ -6,19 +6,20 @@
 //   ```ragent-status      status / waiting for / wake / wake reason
 //   ```ragent-request     a cross-repo request (JSON)
 //   ```ragent:open-issue  a spin-off issue (TITLE:/BODY:)
+//   ```ragent-remember    facts about the operator, for them to confirm
 //
 // They are peeled off the END of the message, in any order. Peeling from the
 // end lets notes contain fenced code of their own: a block runs from its
 // header to the message's final fence.
 
-const KINDS = ['notes', 'worknotes', 'status', 'request', 'open-issue'];
+const KINDS = ['notes', 'worknotes', 'status', 'request', 'open-issue', 'remember'];
 const FENCE_INSIDE = /^\s*```/m;
 
 function peelTrailingBlocks(message) {
   let rest = String(message || '').replace(/\s+$/, '');
   const blocks = [];
   for (let guard = 0; guard < 10 && rest.endsWith('```'); guard++) {
-    const header = /(^|\n)```ragent(?:-(notes|worknotes|status|request)|:(open-issue))[ \t]*\n/g;
+    const header = /(^|\n)```ragent(?:-(notes|worknotes|status|request|remember)|:(open-issue))[ \t]*\n/g;
     let m, last = null;
     while ((m = header.exec(rest))) last = m;
     if (!last) break;

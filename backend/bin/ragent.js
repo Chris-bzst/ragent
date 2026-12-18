@@ -5,11 +5,15 @@
 //   ragent ls                              list conversations
 //   ragent take <conversation>             check it out on a desk for you; prints the path
 //   ragent release <conversation> [msg]    hand it back (pushes your commits); msg wakes the agent
+//   ragent memory                          what the colleague remembers about you, and what it asks to
+//   ragent memory accept <id> [edited]     remember a proposal (as proposed, or as you reword it)
+//   ragent memory reject <id>              drop a proposal
 //
 // <conversation> is "owner/repo#N" (an issue or PR) or an id prefix from `ragent ls`.
 const http = require('http');
 
 const PORT = Number(process.env.RAGENT_PORT || process.env.PORT || 3001);
+const RAGENT_STATE_HINT = '/workspace/.ragent/memory.md — edit it any time';
 
 function call(method, path, body) {
   return new Promise((resolve, reject) => {
@@ -61,8 +65,26 @@ async function main() {
     for (const n of r.notes) console.log(n);
     if (!r.notes.length) console.log('Your commits are pushed; uncommitted edits are kept for the agent.');
     if (message) console.log('The agent picks up your message now.');
+  } else if (cmd === 'memory') {
+    const action = ref;
+    let st;
+    if (action === 'accept' || action === 'reject') {
+      const id = rest[0];
+      if (!id) throw new Error(`usage: ragent memory ${action} <id>${action === 'accept' ? ' [edited text]' : ''}`);
+      st = await call('POST', `/api/local/memory/proposals/${encodeURIComponent(id)}`, { action, text: rest.slice(1).join(' ') || undefined });
+      console.log(action === 'accept' ? 'Remembered.' : 'Dropped.');
+    } else {
+      st = await call('GET', '/api/local/memory');
+    }
+    console.log(`\nColleague: ${st.colleague.name}${st.colleague.persona ? ` — ${st.colleague.persona}` : ''}`);
+    console.log(`\nWhat it remembers about you (${RAGENT_STATE_HINT}):\n${st.memory.trim() || '(nothing yet)'}`);
+    if (st.proposals.length) {
+      console.log('\nIt asks to remember:');
+      for (const p of st.proposals) console.log(`  ${p.id}  ${p.text}${p.repo ? `   (from ${p.repo})` : ''}`);
+      console.log('\n  ragent memory accept <id> [reworded]   |   ragent memory reject <id>');
+    }
   } else {
-    console.log('usage:\n  ragent ls\n  ragent take <owner/repo#N | id>\n  ragent release <owner/repo#N | id> [message for the agent]');
+    console.log('usage:\n  ragent ls\n  ragent take <owner/repo#N | id>\n  ragent release <owner/repo#N | id> [message for the agent]\n  ragent memory [accept <id> [reworded] | reject <id>]');
     process.exit(cmd ? 1 : 0);
   }
 }
