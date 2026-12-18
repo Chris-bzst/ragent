@@ -45,6 +45,7 @@ function mockGithub() {
       const p = u.pathname;
       const j = body ? JSON.parse(body) : {};
       let m;
+      if (p === '/repos/o/gone') return send(404, { message: 'Not Found' });
       if (req.method === 'GET' && /^\/repos\/[^/]+\/[^/]+$/.test(p)) return send(200, { default_branch: 'main' });
       if ((m = p.match(/^\/repos\/[^/]+\/[^/]+\/issues\/(\d+)\/comments$/))) {
         const n = Number(m[1]);
@@ -1630,7 +1631,9 @@ test('PR #13 review regressions', async (t) => {
 test('the orchestrator directs workers', async (t) => {
   const gh = await mockGithub();
   const world = makeWorld();
-  const srv = await bootServer(world, gh, { RAGENT_CONCURRENCY: '2' });
+  fs.mkdirSync(path.join(world.ws, 'agents'), { recursive: true });
+  fs.writeFileSync(path.join(world.ws, 'agents', 'agents.json'), JSON.stringify({ [REPO]: {}, 'o/gone': {} }));
+  const srv = await bootServer(world, gh, { RAGENT_CONCURRENCY: '2', RAGENT_ORCH_RETRY_SEC: '1' });
   t.after(async () => { await srv.kill(); gh.server.close(); });
   const chat = async () => (await local(srv.port, 'GET', '/api/chat')).body;
   const say = async (text) => {
@@ -1643,6 +1646,7 @@ test('the orchestrator directs workers', async (t) => {
   const waitAnswers = (n, what) => waitFor(async () => (await answers()).length >= n && (await answers()), what);
   const orchCalls = () => stubCalls(world, { orchestrator: true });
   const workersNow = async () => (await chat()).workers;
+  const quietOrchestrator = () => orchestratorIdle(srv.port);
   // Nothing running or waiting to run: the orchestrator and every worker are idle.
   const quiet = async () => {
     for (let i = 0; i < 2; i++) {
@@ -1768,12 +1772,55 @@ test('the orchestrator directs workers', async (t) => {
     const a = await waitAnswers(n + 1, 'the notice');
     assert.ok(a[n].notice);
     assert.match(a[n].text, /not logged in[\s\S]*run `claude`/);
-    await sleep(800);
+    await sleep(1500);
     assert.strictEqual(orchCalls().length, before + 1, 'no retry loop');
     assert.strictEqual((await chat()).status, 'failed');
+    await say('anyone?');
+    await waitFor(() => orchCalls().length === before + 2, 'tried again on the new message');
+    await sleep(500);
+    assert.strictEqual((await answers()).length, n + 1, 'the same notice is not repeated');
     fs.rmSync(path.join(world.home, 'logged-out'));
     await say('and now?');
     const b = await waitAnswers(n + 2, 'answered after logging in');
     assert.strictEqual(b[n + 1].text, 'stub reply: answered');
+    assert.match(orchCalls().pop().prompt.split('--- NEW MESSAGES')[1], /hello\?[\s\S]*anyone\?[\s\S]*and now\?/, 'nothing said meanwhile is lost');
+  });
+
+  await t.test('review: a failed orchestrator turn keeps workers\' results and tries again', async () => {
+    await quiet();
+    const n = (await answers()).length;
+    await say('ORCH_START:-|SLOW CAT:y quick look');
+    await waitAnswers(n + 1, 'started');
+    await quietOrchestrator();
+    fs.writeFileSync(path.join(world.home, 'orch-fail-once'), '');
+    // The worker's result reaches the orchestrator, whose turn fails once.
+    const a = await waitAnswers(n + 3, 'the notice, then the relay after the retry');
+    assert.match(a[n + 1].text, /could not process that[\s\S]*Trying again shortly/);
+    assert.match(a[n + 2].text, /^relay: \[worker [0-9a-f]{8} · no repo · idle\] stub reply: y=\[\]/);
+  });
+
+  await t.test('review: workers only on known, reachable repositories', async () => {
+    await quiet();
+    const n = (await answers()).length;
+    await say('ORCH_START:x/y|do things\nORCH_START:o/gone|do things');
+    const a = await waitAnswers(n + 1, 'refused');
+    assert.match(a[n].text, /ERR ragent: x\/y is not one of the repositories Ragent works on \(o\/gone, o\/r\)/);
+    assert.match(a[n].text, /ERR ragent: cannot reach o\/gone on GitHub \(HTTP 404\)/);
+    assert.ok((await workersNow()).every((w) => w.repo !== 'x/y' && w.repo !== 'o/gone'));
+  });
+
+  await t.test('review: a failed worker reads as failed; a scratch worker opens no issues', async () => {
+    await quiet();
+    const n = (await answers()).length;
+    await say('ORCH_START:-|FAIL now\nORCH_START:-|OPEN_ISSUE:nowhere please');
+    await waitFor(async () => (await answers()).slice(n).filter((m) => /^relay: /.test(m.text)).length >= 2, 'both results', 30000);
+    const relays = (await answers()).slice(n).filter((m) => /^relay: /.test(m.text)).map((m) => m.text).join('\n');
+    assert.match(relays, /· no repo · failed\] ⚠️ This turn failed/);
+    assert.match(relays, /Not opened: this work is not about a repository/);
+    assert.strictEqual(gh.state.issues.length, 0);
+    const scratchCall = stubCalls(world).find((c) => /OPEN_ISSUE:nowhere/.test(c.prompt));
+    assert.doesNotMatch(scratchCall.prompt, /ragent:open-issue/);
+    const failed = (await workersNow()).find((w) => /FAIL now/.test(w.title));
+    assert.strictEqual(failed.state, 'failed');
   });
 });

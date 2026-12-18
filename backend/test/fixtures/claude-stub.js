@@ -28,7 +28,7 @@
 //   ORCH_LS  ORCH_LOG  ORCH_STOP                ragent worker ls | log | stop <worker>
 //   ORCH_SILENT          reply with [silent]
 //   a "[worker …]" result is relayed ("relay: …"), unless $HOME/orch-quiet exists
-//   ($HOME/logged-out: fail like a CLI that is not logged in)
+//   ($HOME/logged-out: fail like a CLI that is not logged in; $HOME/orch-fail-once: fail once)
 //   CALL_ORCH            (any agent) GET /api/orch/workers with its own token; report the status
 // With --output-format stream-json (and no PLAIN_OUTPUT) it speaks that
 // format: a tool call as it starts, then the reply as the final `result`.
@@ -137,6 +137,11 @@ process.stdin.on('end', async () => {
     said.push(`web api: ${execFileSync(process.execPath, ['-e', code], { encoding: 'utf8' })}`);
   }
   const orch = !!process.env.RAGENT_ORCHESTRATOR_TOKEN;
+  if (orch && fs.existsSync(path.join(home, 'orch-fail-once'))) {
+    fs.rmSync(path.join(home, 'orch-fail-once'));
+    process.stderr.write('stub: overloaded, try again\n');
+    process.exit(1);
+  }
   if (orch && fs.existsSync(path.join(home, 'logged-out'))) {
     // Like the real CLI without credentials.
     process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', is_error: true, result: 'Invalid API key · Please run /login' }) + '\n');

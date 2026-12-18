@@ -230,11 +230,17 @@ async function startWorker({ repo, task }) {
   task = String(task || '').trim();
   if (!task) throw Object.assign(new Error('a task is required'), { status: 400 });
   if (repo && !/^[\w.-]+\/[\w.-]+$/.test(repo)) throw Object.assign(new Error(`"${repo}" is not owner/repo`), { status: 400 });
+  // Only repositories Ragent already works on: text in a worker's result
+  // (which can quote anyone's comments) must not point a worker, with push
+  // credentials, at a new one. The operator onboards new repositories.
+  if (repo && !knownRepos().includes(repo)) {
+    throw Object.assign(new Error(`${repo} is not one of the repositories Ragent works on (${knownRepos().join(', ') || 'none yet'}); ask the operator to onboard it from the terminal (it goes in /workspace/agents/agents.json)`), { status: 400 });
+  }
   let base = '';
   if (repo) {
-    try { base = await repoDefaultBranch(repo); } catch (e) {
-      throw Object.assign(new Error(`cannot reach ${repo}: ${scrubToken(e.message)}`), { status: 400 });
-    }
+    const r = await githubGet(`/repos/${repo}`);
+    if (!r.ok) throw Object.assign(new Error(`cannot reach ${repo} on GitHub (HTTP ${r.status})`), { status: 400 });
+    try { base = JSON.parse(r.body).default_branch || 'main'; } catch (_) { base = 'main'; }
   }
   let conv = conversations.create({ repo, title: task.split('\n')[0].slice(0, 80), web: true, orchestrated: true, base, depth: 0, origin: null });
   if (repo) conv = conversations.update(conv.id, { branch: `ragent/w-${shortId(conv)}` });
@@ -673,6 +679,8 @@ const colleague = new Colleague(RAGENT_STATE_DIR);
 // worker …`, which authenticate with this per-boot token (only its env has it).
 const ORCH_DIR = path.join(RAGENT_STATE_DIR, 'orchestrator');
 const ORCH_TOKEN = crypto.randomBytes(24).toString('hex');
+const ORCH_MAX_RETRIES = 3; // a failing orchestrator turn is retried this many times before it waits for new input
+const ORCH_RETRY_MS = Number(process.env.RAGENT_ORCH_RETRY_SEC || 30) * 1000;
 const layout = migrateLayout();
 const CONVERSATIONS_DIR = process.env.CONVERSATIONS_DIR || layout.conversations;
 const conversations = new ConversationStore(CONVERSATIONS_DIR);
@@ -1142,12 +1150,12 @@ waiting for: <who, and what you need from them>
 wake: 1d
 wake reason: <what to do when woken>
 \`\`\`
-  Leave out the lines that do not apply; without a status block the conversation counts as still working. A wake-up lasts until your next turn: if something wakes you earlier, set it again when still needed.
+  Leave out the lines that do not apply; without a status block the conversation counts as still working. A wake-up lasts until your next turn: if something wakes you earlier, set it again when still needed.${conv.repo ? `
 - Only if someone explicitly asks you to open a separate issue, append at the very end:
 \`\`\`ragent:open-issue
 TITLE: <a concise issue title>
 BODY: <a self-contained spec a coding agent can implement directly>
-\`\`\``);
+\`\`\`` : ''}`);
   return agentPreamble(agent, conv) + parts.join('\n\n');
 }
 
@@ -1168,6 +1176,7 @@ async function absorbSpinOff(conv, text, peeled) {
     spec = blk[1];
     reply = text.replace(blk[0], '').trim();
   }
+  if (!conv.repo) return `${reply}\n\n⚠️ Not opened: this work is not about a repository, so there is nowhere to open an issue.`;
   const t = spec.match(/TITLE:\s*(.+)/i);
   const b = spec.match(/BODY:\s*([\s\S]*)/i);
   const src = conversationRef(conv);
@@ -1816,8 +1825,12 @@ function workerWhere(c) {
 }
 function workerState(c, { settled = false } = {}) {
   if (!settled && runningIds.has(c.id)) return 'working';
+  if (c.status === 'closed') return 'stopped';
+  if (c.pinned) return 'taken over';
+  // A failed turn leaves its messages unprocessed: it runs again only when
+  // something new arrives (or on a restart), so it is not "queued".
+  if (c.status === 'failed' && !queuedIds.has(c.id)) return 'failed';
   if (queuedIds.has(c.id) || (c.lastInboundSeq || 0) > c.processedSeq) return 'queued';
-  if (c.status === 'failed' || c.status === 'closed') return c.status === 'closed' ? 'stopped' : 'failed';
   if (c.stage === 'waiting') return `waiting${c.waitingFor ? ` for ${c.waitingFor}` : ''}`;
   return c.stage === 'done' ? 'done' : 'idle';
 }
@@ -1925,14 +1938,23 @@ async function runOrchestratorTurn(id) {
     conversations.update(id, { status: 'idle', processedSeq: seqAtStart, turns: conv.turns + 1, lastTurnAt: turnStartedAt, lastError: null, failures: 0 });
   } catch (e) {
     const said = `${e.cliSaid || ''}\n${e.message}`;
-    const notLoggedIn = /not logged in|\/login\b|invalid api key|api key|authenticat|unauthori[sz]ed|\b401\b|oauth token/i.test(said);
+    const notLoggedIn = /not logged in|\/login\b|invalid api key|authenticat|unauthori[sz]ed|\b401\b|oauth token/i.test(said);
+    // What this turn was given stays unprocessed: the next turn (on the next
+    // message, a retry, or a restart) gets it again — workers' results too.
+    const latest = conversations.get(id) || conv;
+    const retry = !notLoggedIn && (latest.failures || 0) < ORCH_MAX_RETRIES;
     const reason = notLoggedIn
-      ? 'Claude Code is not logged in on this instance. Open the terminal and run `claude` (then `/login`), or set CLAUDE_API_KEY — then send your message again.'
-      : `I could not process that: ${scrubToken(e.message).slice(0, 300)}. Send another message to retry.`;
+      ? 'Claude Code is not logged in on this instance. Open the terminal and run `claude` (then `/login`), or set CLAUDE_API_KEY. Then send any message: I pick up everything from where this stopped.'
+      : `I could not process that: ${scrubToken(e.message).slice(0, 300)}. ${retry ? 'Trying again shortly.' : 'Send any message to try again.'}`;
     console.error(`[orch] turn failed: ${scrubToken(e.message)}${e.stderr ? ' | stderr: ' + scrubToken(String(e.stderr).slice(-300)) : ''}`);
-    // Shown in the chat (not an inbound message: it must not start another turn).
-    conversations.appendMessage(id, { from: { type: 'colleague', login: 'ragent' }, channel: 'web', text: `⚠️ ${reason}`, notice: true });
-    conversations.update(id, { status: 'failed', processedSeq: seqAtStart, lastError: scrubToken(e.message).slice(0, 500) });
+    // Shown in the chat (not an inbound message: it must not start another
+    // turn), once while the same problem lasts.
+    const lastSaid = conversations.messages(id).filter((m) => m.from && m.from.type === 'colleague').pop();
+    if (!(lastSaid && lastSaid.notice && lastSaid.text === `⚠️ ${reason}`)) {
+      conversations.appendMessage(id, { from: { type: 'colleague', login: 'ragent' }, channel: 'web', text: `⚠️ ${reason}`, notice: true });
+    }
+    conversations.update(id, { status: 'failed', lastError: scrubToken(e.message).slice(0, 500) });
+    if (retry) setTimeout(() => scheduleConversation(id), ORCH_RETRY_MS).unref();
     throw e;
   }
 }
@@ -2435,7 +2457,9 @@ function chatState() {
     .map((m) => ({ seq: m.seq, ts: m.ts, mine: !(m.from && m.from.type === 'colleague'), notice: !!m.notice, text: m.text }));
   return {
     id: o.id, name: colleague.identity().name,
-    status: runningIds.has(o.id) ? 'running' : queuedIds.has(o.id) || (o.lastInboundSeq || 0) > o.processedSeq ? 'queued' : o.status,
+    // A failed turn leaves its input unprocessed until it is tried again: failed, not queued.
+    status: runningIds.has(o.id) ? 'running' : queuedIds.has(o.id) ? 'queued' : o.status === 'failed' ? 'failed'
+      : (o.lastInboundSeq || 0) > o.processedSeq ? 'queued' : o.status,
     messages: messages.slice(-200), activity: runningIds.has(o.id) ? conversations.activity(o.id) : [],
     workers: workers().map(workerSummary),
   };
