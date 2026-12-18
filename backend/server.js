@@ -250,6 +250,16 @@ async function startWorker({ repo, task }) {
   return conversations.get(conv.id);
 }
 
+// Starting or messaging a worker is an action; the operator writing in the chat resets the count.
+function countOrchestratorAction() {
+  const o = orchestratorConversation();
+  const n = (o.actionsSinceOperator || 0) + 1;
+  if (n > ORCH_MAX_ACTIONS) {
+    throw Object.assign(new Error(`${ORCH_MAX_ACTIONS} worker actions since the operator last wrote: tell the operator where things stand and ask before going on`), { status: 429 });
+  }
+  conversations.update(o.id, { actionsSinceOperator: n });
+}
+
 const orchHandle = (fn) => async (req, res) => {
   try {
     const out = await fn(req);
@@ -267,6 +277,7 @@ app.get('/api/orch/workers', orchHandle(async (req) => ({
   body: { workers: workers({ includeStopped: req.query.all === '1' }).map(workerSummary) },
 })));
 app.post('/api/orch/workers', orchJson, orchHandle(async (req) => {
+  countOrchestratorAction();
   const conv = await startWorker(req.body || {});
   return { status: 201, body: { worker: workerSummary(conv) } };
 }));
@@ -283,6 +294,7 @@ app.post('/api/orch/workers/:ref/messages', orchJson, orchHandle(async (req) => 
   const c = workerOr404(req.params.ref);
   const text = req.body && typeof req.body.text === 'string' ? req.body.text.trim() : '';
   if (!text) return { status: 400, body: { error: 'empty message' } };
+  countOrchestratorAction();
   if (c.status === 'closed') conversations.update(c.id, { status: 'idle' }); // more work reopens it
   conversations.appendMessage(c.id, { from: { type: 'agent', login: 'orchestrator' }, channel: 'orchestrator', text });
   scheduleConversation(c.id);
@@ -681,6 +693,10 @@ const ORCH_DIR = path.join(RAGENT_STATE_DIR, 'orchestrator');
 const ORCH_TOKEN = crypto.randomBytes(24).toString('hex');
 const ORCH_MAX_RETRIES = 3; // a failing orchestrator turn is retried this many times before it waits for new input
 const ORCH_RETRY_MS = Number(process.env.RAGENT_ORCH_RETRY_SEC || 30) * 1000;
+const ORCH_SESSION_TURNS = Number(process.env.RAGENT_ORCH_SESSION_TURNS || 150);
+// Workers started or messaged by the orchestrator since the operator last
+// wrote: past this, it must ask the operator (no endless ping-pong with workers).
+const ORCH_MAX_ACTIONS = Number(process.env.RAGENT_ORCH_MAX_ACTIONS || 30);
 const layout = migrateLayout();
 const CONVERSATIONS_DIR = process.env.CONVERSATIONS_DIR || layout.conversations;
 const conversations = new ConversationStore(CONVERSATIONS_DIR);
@@ -1636,6 +1652,12 @@ async function runSession(id, dir, buildPrompt, { env } = {}) {
         console.error('[conv] this Claude Code CLI does not support --session-id: conversations run without sessions (whole history every turn) until the CLI is updated (`claude update`)');
         conv = conversations.update(id, { sessionStarted: false });
         isFresh = true;
+      } else if (!isFresh && /prompt is too long|context (length|window|limit)|maximum context|too many tokens/i.test(said)) {
+        // The session outgrew the model's context: start a new one, handed
+        // the history (and, for a worker, its work notes) afresh.
+        console.error(`[conv] ${id}: session ${conv.sessionId} is too long, starting a new one`);
+        conv = conversations.update(id, { sessionId: crypto.randomUUID(), sessionFrom: conv.turns || 0 });
+        isFresh = true;
       } else if (!isFresh && /no conversation found|session.{0,40}not found/i.test(said)) {
         // The session is gone (e.g. ~/.claude was wiped, or an older CLI
         // files sessions per directory and this desk is a different one):
@@ -1890,7 +1912,7 @@ If you learn something durable about them (preferences, how they work, their env
 \`\`\`
 
 HOW YOU WORK
-- Decide what each message needs. Answer questions and take quick looks yourself: you can read anything under /workspace (repositories are cloned at /workspace/.ragent/repos/<owner>-<repo>).
+- Decide what each message needs. Answer questions and take quick looks yourself. A repository Ragent has worked on has a clone at /workspace/.ragent/repos/<owner>-<repo>, without checked-out files: read it with git, e.g. \`git -C <clone> ls-tree -r --name-only origin/main\`, \`git -C <clone> show origin/main:<path>\`, \`git -C <clone> grep <pattern> origin/main\` (use the repository's default branch; the clone is as fresh as the last worker turn on it). Workers' working copies share these clones: never fetch, check out, commit or change anything there. Without a clone, or when answering needs real exploration, start a worker.
 - Anything that changes a repository, or takes more than a few minutes, goes to a worker. You never edit repositories yourself, and you keep your turns short so the operator can always reach you.
 - Your tools, run with Bash:
     ragent worker start [owner/repo] "<task>"   start a worker (without a repo it works in a scratch directory); prints its id
@@ -1919,6 +1941,12 @@ async function runOrchestratorTurn(id) {
   const turnStartedAt = new Date().toISOString();
   conv = conversations.update(id, { status: 'running', turnSeq: seqAtStart, failures: (conv.failures || 0) + 1 });
   fs.mkdirSync(ORCH_DIR, { recursive: true });
+  // Every message and every worker result goes through this one session:
+  // start a new one now and then (handed the recent history), before it
+  // grows past what a turn can carry.
+  if (conv.sessionStarted && (conv.turns || 0) - (conv.sessionFrom || 0) >= ORCH_SESSION_TURNS) {
+    conv = conversations.update(id, { sessionId: crypto.randomUUID(), sessionStarted: false, sessionFrom: conv.turns || 0 });
+  }
   console.error(`[orch] turn ${conv.turns + 1}${interrupted ? ' (after interruption)' : ''}`);
   try {
     let out;
@@ -2470,6 +2498,7 @@ app.post('/api/chat', (req, res) => {
   if (!text) return res.status(400).json({ error: 'empty message' });
   const o = orchestratorConversation();
   conversations.appendMessage(o.id, { from: { type: 'human', login: webAuthor(req) }, channel: 'web', text });
+  conversations.update(o.id, { actionsSinceOperator: 0 });
   scheduleConversation(o.id);
   res.status(202).json(chatState());
 });

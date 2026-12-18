@@ -102,5 +102,8 @@
 - 接口是 `/api/orch/workers*`，只接受本机请求，并且要带每次启动随机生成的令牌（`x-ragent-token`）。这个令牌只放进编排 agent 的环境变量。命令是 `ragent worker start|send|ls|log|stop`。
 - 每个 worker 回合结束（或失败）后，结果以 `[worker <id> · <位置> · <状态>] …` 的形式写进编排 agent 的会话，由它决定要不要告诉你。以 `[silent]` 开头的回复不显示。
 - 聊天接口是 `GET/POST /api/chat`，和网页其他接口一样拒绝 agent 的请求，写入只收 JSON。网页首页就是聊天，worker 列在旁边。
-- worker 只能开在 Ragent 已经在管的仓库上（`agents.json` 里登记的，或已有会话的）。worker 的结果可能引用任何人的评论，不能让这些文字把带推送权限的 worker 指到新仓库上；新仓库由你在终端里接入。
+- worker 只能开在 Ragent 已经在管的仓库上（`agents.json` 里登记的，或已有会话的）。worker 的结果可能引用任何人的评论，不能让这些文字把带推送权限的 worker 指到新仓库上；新仓库由你在终端里接入。这只是一道软限制：所有 agent 都以同一个系统用户运行，缓存仓库的 remote 里存着 GitHub 令牌，一个执意绕过的 agent（例如不带仓库的 worker）能读到它。真正的边界要靠让 agent 以单独的系统用户运行，和现有的信任模型一致（只管理你自己的私有仓库、issue 作者可信）。
+- 防止编排 agent 和 worker 无休止地互相驱动：从你上次在聊天里说话起，编排 agent 最多启动或指挥 worker `RAGENT_ORCH_MAX_ACTIONS` 次（默认 30），超过后必须先问你。
+- 编排 agent 只有一个会话，所有消息和 worker 结果都进它。每 `RAGENT_ORCH_SESSION_TURNS` 轮（默认 150）换一个新会话，并带上最近的历史；会话超出上下文长度时也会这样处理（worker 同理）。
+- 回答问题时，编排 agent 用 git 读缓存仓库（它们没有检出文件），不改动它们；没有缓存或需要深入探索时就开 worker。
 - 编排 agent 失败时，这一轮收到的东西（包括 worker 的结果）都保持“未处理”，下一轮会重新拿到，不会丢。临时错误会自动重试（最多 3 次，间隔 `RAGENT_ORCH_RETRY_SEC`，默认 30 秒）；没登录则等你登录后再发任意一条消息。聊天里会出现一条提示，同一个问题只提示一次。这条提示不算新消息，不会触发新的回合，所以不会循环。

@@ -1633,7 +1633,7 @@ test('the orchestrator directs workers', async (t) => {
   const world = makeWorld();
   fs.mkdirSync(path.join(world.ws, 'agents'), { recursive: true });
   fs.writeFileSync(path.join(world.ws, 'agents', 'agents.json'), JSON.stringify({ [REPO]: {}, 'o/gone': {} }));
-  const srv = await bootServer(world, gh, { RAGENT_CONCURRENCY: '2', RAGENT_ORCH_RETRY_SEC: '1' });
+  const srv = await bootServer(world, gh, { RAGENT_CONCURRENCY: '2', RAGENT_ORCH_RETRY_SEC: '1', RAGENT_ORCH_MAX_ACTIONS: '3' });
   t.after(async () => { await srv.kill(); gh.server.close(); });
   const chat = async () => (await local(srv.port, 'GET', '/api/chat')).body;
   const say = async (text) => {
@@ -1822,5 +1822,36 @@ test('the orchestrator directs workers', async (t) => {
     assert.doesNotMatch(scratchCall.prompt, /ragent:open-issue/);
     const failed = (await workersNow()).find((w) => /FAIL now/.test(w.title));
     assert.strictEqual(failed.state, 'failed');
+  });
+
+  await t.test('review: no endless directing of workers without the operator', async () => {
+    await quiet();
+    const n = (await answers()).length;
+    await say('ORCH_START:-|one\nORCH_START:-|two\nORCH_SEND:three\nORCH_SEND:four');
+    const a = await waitAnswers(n + 1, 'answer');
+    assert.strictEqual((a[n].text.match(/Started worker|Sent to/g) || []).length, 3);
+    assert.match(a[n].text, /ERR ragent: 3 worker actions since the operator last wrote: tell the operator/);
+    await quiet();
+    // Writing in the chat resets the count.
+    const m = (await answers()).length;
+    await say('ORCH_SEND:five');
+    const b = await waitAnswers(m + 1, 'answer');
+    assert.match(b[m].text, /Sent to/);
+  });
+
+  await t.test('review: a session grown past the context starts over with the recent history', async () => {
+    await quiet();
+    const before = orchCalls().length;
+    fs.writeFileSync(path.join(world.home, 'too-long'), '');
+    const n = (await answers()).length;
+    await say('long time no see');
+    const a = await waitAnswers(n + 1, 'answer');
+    fs.rmSync(path.join(world.home, 'too-long'));
+    assert.strictEqual(a[n].text, 'stub reply: answered');
+    const calls = orchCalls().slice(before);
+    assert.ok(calls[0].args.includes('--resume'));
+    assert.ok(calls[1].args.includes('--session-id'), 'a new session');
+    assert.match(calls[1].prompt, /EARLIER IN THIS CONVERSATION[\s\S]*still there\?[\s\S]*--- NEW MESSAGES ---\n[\s\S]*long time no see/);
+    assert.match(calls[1].prompt, /git -C <clone> show origin\/main:<path>/);
   });
 });

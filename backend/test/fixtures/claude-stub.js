@@ -33,7 +33,8 @@
 // With --output-format stream-json (and no PLAIN_OUTPUT) it speaks that
 // format: a tool call as it starts, then the reply as the final `result`.
 // Sessions: --session-id creates $HOME/stub-sessions/<id>; --resume fails
-// like the real CLI when that file is missing.
+// like the real CLI when that file is missing (or, with $HOME/too-long, as
+// a session past the context limit).
 const fs = require('fs');
 const path = require('path');
 const { execFileSync } = require('child_process');
@@ -58,6 +59,12 @@ process.stdin.on('end', async () => {
   fs.appendFileSync(path.join(home, 'stub-calls.jsonl'), JSON.stringify({ args, cwd: process.cwd(), prompt }) + '\n');
   if (resume && !fs.existsSync(path.join(sessions, resume))) {
     process.stderr.write(`No conversation found with session ID: ${resume}\n`);
+    process.exit(1);
+  }
+  if (resume && fs.existsSync(path.join(home, 'too-long'))) {
+    // $HOME/too-long: every resumed session has outgrown the context.
+    process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', is_error: true, result: 'Prompt is too long' }) + '\n');
+    process.stderr.write('Prompt is too long\n');
     process.exit(1);
   }
   if (sid) fs.writeFileSync(path.join(sessions, sid), 'x');
