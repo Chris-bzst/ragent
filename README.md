@@ -37,21 +37,24 @@ Set these in your `.env` file:
 | `ALLOWED_ORIGINS` | No | Comma-separated origins allowed to open WebSockets. Default: same-origin only; `*` disables the check |
 | `TMUX_SESSION_NAME` | No | Enable shared terminal across browser tabs |
 
-## Per-Repo Agents
+## Your Colleague
 
-One Ragent instance can host a dedicated maintainer agent per repository. Register agents in `/workspace/agents/agents.json`:
+One colleague maintains all your repositories. Its name and persona (`/workspace/.ragent/colleague.json`, editable in the web view's **Memory** page) go into every turn; replies are signed `🤖 Ragent[name]` (or `🤖 Ragent`).
+
+- **Memory of you** — `/workspace/.ragent/memory.md`: your preferences, how you work, your environment across projects. Given to the colleague in every conversation. It only *proposes* facts (a ` ```ragent-remember ` block; the reply says what it asked); you accept (reworded if you like) or drop them in the web view's Memory page or with `ragent memory`, and edit the memory there too. The colleague only ever gets the version you confirmed: if the file is changed outside Ragent (by hand — or by an agent, which runs as the same OS user), the change is flagged and ignored until you adopt it (`ragent memory adopt`, or the Memory page) or undo it, and nothing is written over it meanwhile. (The confirmed version is kept beside the files so this holds across restarts; it is not a hard boundary — a process running as the same OS user could rewrite both — running agents as a separate OS user would be.) Facts it asks to remember are quoted only in the web view, never on GitHub.
+- **Project notes** — one file per repository (`/workspace/agents/<owner>/<repo>/notes.md`): build quirks, conventions, pitfalls. Given to the colleague whenever it works on that project; it updates them with a ` ```ragent-notes ` block, and only the server writes the file.
+
+Register projects in `/workspace/agents/agents.json` — registration enables cross-repo requests (below), the boot reconciliation sweep, and starting web conversations there; `persona` holds instructions for that project:
 
 ```json
 {
-  "you/frontend": { "name": "front", "persona": "Prefers small, focused diffs." },
-  "you/backend":  { "name": "back" }
+  "you/frontend": { "persona": "Keep the public API stable." },
+  "you/backend":  {}
 }
 ```
 
-Each registered agent gets:
+Each registered project also gets:
 
-- **Identity** — its name and persona are injected into every run; replies are signed `🤖 Ragent[name]`.
-- **Memory** — a persistent notes file (`/workspace/agents/<slug>/notes.md`) injected into every prompt. The agent updates it by ending its output with a ` ```ragent-notes ` block; only the server writes the file.
 - **Own-repo autonomy** — each agent owns the full git workflow for its repository: it commits, pushes, and resolves conflicts itself (its worktree's remote is authenticated). Cross-repo discipline is structural — a job's worktree contains only its own repo — plus an explicit prompt contract; server secrets (webhook secret, basic-auth) never enter the agent's env. This model assumes the instance manages **your own private repos with trusted issue authors**; if a repo goes public, move that repo to its own fine-grained per-repo token.
 - **Cross-repo requests** — an agent never touches a peer repo. It emits a ` ```ragent-request {"repo", "title", "body"} ` block; the server opens a labeled issue in the target repo, waking that repo's agent, and reports the outcome back on the origin issue. Delegation chains carry `ragent-meta` origin/depth metadata and stop at `RAGENT_MAX_DEPTH` (default 3).
 
@@ -66,6 +69,8 @@ Each registered agent gets:
 ```
 
 Before each turn (and when you take a conversation over) the server runs `setup` on the desk if the setup commands or the contents of the `inputs` files changed since that desk was last set up; failures are reported to the agent. `test` tells the agent (and `ragent take`) how to verify. Only the default branch's copy counts, so merging it is the confirmation; the agent proposes one in a PR when a repo has none. `RAGENT_SETUP_TIMEOUT_MIN` (default 15) bounds each setup step.
+
+**Work notes, status, wake-ups**: each conversation has the agent's own work notes (plan, progress, decisions), given to it every turn, so long work survives context limits and new sessions. The agent says where the work stands — working, waiting (for whom and what), done, abandoned — and can ask to be woken later (`wake: 1d`); when the time comes, a timer message starts a turn (kept across restarts; at most 10 wake-ups in a row without anyone else speaking). The web view and `ragent ls` show all of it.
 
 **Web view**: `/conversations.html` (linked from the terminal header, behind the same basic auth) lists conversations with their status, shows each one's messages and — live, while a turn runs — what the agent is doing (files read, commands run). Write into any conversation there, or start one on a registered repo; replies to messages written in the web view stay in the web view (commits still go to a branch and a PR).
 

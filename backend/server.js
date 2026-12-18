@@ -14,6 +14,8 @@ const { ConversationStore } = require('./conversations/store');
 const { DeskPool } = require('./conversations/desks');
 const { peerChain } = require('./utils/peer');
 const { StreamParser } = require('./conversations/stream');
+const { peelTrailingBlocks, parseStatus } = require('./conversations/blocks');
+const { Colleague } = require('./conversations/colleague');
 
 // Agent SDK — lazy-loaded since it's an optional ESM module
 let claudeQuery = null;
@@ -120,6 +122,7 @@ function conversationSummary(c) {
   return {
     id: c.id, repo: c.repo, issue: c.issueNumber || null, pr: c.prNumber || null, title: c.title,
     branch: c.branch, status: c.status, pinned: !!c.pinned, desk: held ? held.path : null,
+    stage: c.stage || 'active', waitingFor: c.waitingFor || null, wakeAt: c.wakeAt || null,
     pending: (c.lastInboundSeq || 0) > c.processedSeq, updatedAt: c.updatedAt,
   };
 }
@@ -128,6 +131,39 @@ app.get('/api/local/conversations', (req, res) => {
   const list = conversations.list().sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
   res.json({ conversations: list.map(conversationSummary) });
 });
+
+// The colleague's memory, for the terminal: `ragent memory`.
+function memoryState() {
+  return {
+    colleague: colleague.identity(), memory: colleague.memory(), version: colleague.version(),
+    proposals: colleague.proposals(), drift: colleague.drift(),
+  };
+}
+// The memory and proposal routes, shared by the web view and the terminal.
+function memoryRoutes(prefix, ...guards) {
+  const handle = (fn) => (req, res) => {
+    try {
+      const r = fn(req);
+      if (r && r.status) return res.status(r.status).json({ error: r.error });
+      res.json(memoryState());
+    } catch (e) {
+      res.status(e.status || 500).json({ error: e.message });
+    }
+  };
+  app.get(prefix, ...guards, (req, res) => res.json(memoryState()));
+  app.post(`${prefix}/proposals/:id`, ...guards, handle((req) => {
+    const { action, text } = req.body || {};
+    if (!['accept', 'reject'].includes(action)) return { status: 400, error: 'action is accept or reject' };
+    const r = action === 'accept' ? colleague.accept(req.params.id, text) : colleague.reject(req.params.id);
+    if (!r) return { status: 404, error: `no pending proposal ${req.params.id}` };
+    return null;
+  }));
+  // Files changed outside Ragent: take them as they are, or put the confirmed copy back.
+  app.post(`${prefix}/adopt`, ...guards, handle(() => { colleague.adopt(); }));
+  app.post(`${prefix}/restore`, ...guards, handle(() => { colleague.restore(); }));
+  return handle;
+}
+memoryRoutes('/api/local/memory', express.json());
 
 app.post('/api/local/conversations/:ref/take', async (req, res) => {
   const c = resolveConversation(req.params.ref);
@@ -267,7 +303,7 @@ async function handleGithubEvent(event, pl) {
     if (pl.action === 'closed' || pl.action === 'reopened') {
       const c = conversations.findByKey(issueKey(repo, issue.number));
       if (!c) return;
-      conversations.update(c.id, { status: pl.action === 'closed' ? 'closed' : 'idle' });
+      conversations.update(c.id, pl.action === 'closed' ? { status: 'closed', wakeAt: null, wakeReason: null } : { status: 'idle' });
       if (pl.action === 'reopened') scheduleConversation(c.id);
       return;
     }
@@ -342,79 +378,91 @@ async function handleGithubEvent(event, pl) {
 const AGENTS_DIR = path.join(WORKSPACE_DIR, 'agents');
 const NOTES_INJECT_MAX = 8 * 1024;   // prompt budget
 const NOTES_STORE_MAX = 16 * 1024;   // on-disk cap
+const WORKNOTES_MAX = 16 * 1024;     // a conversation's work notes, on disk and in the prompt
 
 function agentRegistry() {
   try { return JSON.parse(fs.readFileSync(path.join(AGENTS_DIR, 'agents.json'), 'utf8')) || {}; }
   catch (_) { return {}; }
 }
 
+// A project: any repository the colleague works on. Registered ones (in
+// agents.json) may also carry project instructions ("persona" there) and
+// take part in cross-repo requests. Every project keeps its own notes.
 function getAgent(repo) {
   const a = agentRegistry()[repo];
-  if (!a) return null;
   const slug = repo.replace('/', '-');
+  // owner/repo as two folders: "a-b/c" and "a/b-c" must not share notes.
+  const [owner, name] = repo.split('/');
+  const notesPath = path.join(AGENTS_DIR, owner, name, 'notes.md');
+  const legacy = path.join(AGENTS_DIR, slug, 'notes.md'); // registered projects kept them here before
+  if (a && !fs.existsSync(notesPath) && fs.existsSync(legacy)) {
+    try { fs.mkdirSync(path.dirname(notesPath), { recursive: true }); fs.renameSync(legacy, notesPath); } catch (_) {}
+  }
   return {
     repo, slug,
-    name: a.name || slug,
-    persona: typeof a.persona === 'string' ? a.persona : '',
-    notesPath: path.join(AGENTS_DIR, slug, 'notes.md'),
+    registered: !!a,
+    instructions: a && typeof a.persona === 'string' ? a.persona : '',
+    notesPath,
   };
 }
 
-// Identity + memory + peers preamble, prepended to every prompt of a
-// registered repo. `p` supplies the delegation depth of the current task.
+// Prepended to every prompt: who the colleague is, what it knows about the
+// operator, and the project — its instructions, its notes, the other
+// projects. `p` supplies the delegation depth of the current task.
 function agentPreamble(agent, p) {
-  if (!agent) return '';
+  const me = colleague.identity();
   let notes = '';
   try { notes = fs.readFileSync(agent.notesPath, 'utf8').slice(0, NOTES_INJECT_MAX); } catch (_) {}
+  const memory = colleague.memory().trim(); // capped (16 KB) where it is stored, never cut here
   const depth = Number((p && p.depth) || 0);
-  const peers = Object.keys(agentRegistry()).filter((r) => r !== agent.repo);
+  const peers = agent.registered ? Object.keys(agentRegistry()).filter((r) => r !== agent.repo) : [];
   const peersBlock = peers.length ? `
 
-PEER REPOSITORIES, each maintained by its own agent: ${peers.join(', ')}.
-You can NEVER touch their code. If your task genuinely requires a change in one of them, file a work request — emit (before any notes block):
+OTHER PROJECTS you also maintain: ${peers.join(', ')}.
+Work on another project happens in a conversation of that project, never from here: this working copy holds only ${agent.repo}. If this task genuinely needs a change there, file a work request — emit:
 \`\`\`ragent-request
-{"repo": "<one of the peers>", "title": "<concise title>", "body": "<self-contained spec the other agent can act on without extra context>"}
+{"repo": "<one of those projects>", "title": "<concise title>", "body": "<self-contained spec, readable without this conversation>"}
 \`\`\`
-The server opens a labeled issue in that repo, waking its agent; the outcome will be reported back here.` : '';
+The server opens a labeled issue in that repo, which starts its conversation; the outcome will be reported back here.` : '';
   const depthNote = depth > 0
-    ? `\nThis task was delegated to you by another agent (delegation depth ${depth}/${MAX_REQUEST_DEPTH}).`
+    ? `\nThis task was delegated from another conversation (delegation depth ${depth}/${MAX_REQUEST_DEPTH}).`
     : '';
-  return `You are "${agent.name}", the dedicated maintainer agent of this repository (${agent.repo}). You have worked on it before and will work on it again.${agent.persona ? '\n' + agent.persona : ''}${depthNote}${peersBlock}
+  return `You are "${me.name}", the engineer who maintains your operator's repositories, working as their colleague. This conversation is about ${agent.repo}.${me.persona ? '\n' + me.persona : ''}${depthNote}
 
-YOUR NOTES from previous runs (your only memory across runs):
-${notes.trim() || '(none yet — this is your first remembered run)'}
+ABOUT YOUR OPERATOR — what they confirmed you should remember:
+${memory || '(nothing yet)'}
 
-If this run taught you something durable about the repo (build quirks, conventions, pitfalls, in-flight work), end your final message with a fenced block containing the COMPLETE UPDATED notes — it replaces the whole file, so keep whatever above is still true and stay under ${NOTES_STORE_MAX} bytes:
+If you learn something durable about the operator themselves — preferences, how they like to work, their environment across projects (not facts about this repository: those belong in the project notes) — propose it; they confirm before it is remembered. One fact per line, never secrets:
+\`\`\`ragent-remember
+<fact>
+\`\`\`
+
+PROJECT ${agent.repo}${agent.instructions ? `\nInstructions for this project: ${agent.instructions}` : ''}
+
+YOUR NOTES ON THIS PROJECT from previous work:
+${notes.trim() || '(none yet)'}
+
+If this work taught you something durable about the project (build quirks, conventions, pitfalls, in-flight work), end your final message with a fenced block containing the COMPLETE UPDATED notes — it replaces the whole file, so keep whatever above is still true and stay under ${NOTES_STORE_MAX} bytes:
 \`\`\`ragent-notes
 <full updated notes>
 \`\`\`
-Otherwise omit the block entirely.
+Otherwise omit the block entirely.${peersBlock}
 
 --- THE TASK ---
 
 `;
 }
 
-// Extract a ```ragent-notes``` block from the agent's output: persist it (if
-// the repo has a registered agent) and return the output with the block
-// stripped, so it never leaks into issue replies.
-function absorbNotes(agent, out) {
-  const s = String(out || '');
-  // End-anchored: the notes block is instructed to be last, and the anchor
-  // makes the match run to the FINAL fence — notes containing inner ``` fences
-  // would otherwise be truncated at the first one and leak into the reply.
-  const m = s.match(/```ragent-notes\s*\n([\s\S]*?)\n?```\s*$/i);
-  if (!m) return s;
-  const stripped = (s.slice(0, m.index) + s.slice(m.index + m[0].length)).trim();
-  if (!agent) return stripped;
+// Persist the project notes an agent hands back in a ```ragent-notes``` block
+// (see conversations/blocks.js). Only the server writes notes files.
+function saveProjectNotes(agent, text) {
   try {
     fs.mkdirSync(path.dirname(agent.notesPath), { recursive: true });
-    fs.writeFileSync(agent.notesPath, m[1].slice(0, NOTES_STORE_MAX));
-    console.error(`[agent] ${agent.name}: notes updated (${m[1].length}B)`);
+    fs.writeFileSync(agent.notesPath, String(text).slice(0, NOTES_STORE_MAX));
+    console.error(`[project] ${agent.repo}: notes updated (${String(text).length}B)`);
   } catch (e) {
-    console.error(`[agent] ${agent.name}: notes write failed: ${e.message}`);
+    console.error(`[project] ${agent.repo}: notes write failed: ${e.message}`);
   }
-  return stripped;
 }
 
 // ── Cross-repo requests: GitHub as the message bus ──────────────────────────
@@ -464,16 +512,16 @@ async function absorbRequests(agent, p, out) {
     let req; try { req = JSON.parse(b[1]); } catch (_) { req = null; }
     const target = req ? String(req.repo || '') : '';
     if (!req || !/^[\w.-]+\/[\w.-]+$/.test(target)) { results.push('⚠️ malformed ragent-request (need JSON {repo,title,body})'); continue; }
-    if (!agent) { results.push(`⚠️ ragent-request refused: this repo has no registered agent`); continue; }
+    if (!agent.registered) { results.push(`⚠️ ragent-request refused: ${p.repo} is not a registered project`); continue; }
     if (target === p.repo) { results.push('⚠️ ragent-request to own repo ignored'); continue; }
-    if (!registry[target]) { results.push(`⚠️ ragent-request to ${target} refused: no registered agent there`); continue; }
+    if (!registry[target]) { results.push(`⚠️ ragent-request to ${target} refused: not a registered project`); continue; }
     if (depth > MAX_REQUEST_DEPTH) {
       console.error(`[request] ${srcRef} → ${target} refused (delegation depth ${depth} > ${MAX_REQUEST_DEPTH})`);
       results.push(`⚠️ ragent-request to ${target} refused: delegation depth limit (${MAX_REQUEST_DEPTH}) reached`);
       continue;
     }
     const title = String(req.title || `Request from ${srcRef}`).slice(0, 200);
-    const body = `${stripMeta(req.body)}\n\n— requested by 🤖 Ragent[${agent.name}] from ${srcRef}\n\n${metaComment(srcRef, depth)}`;
+    const body = `${stripMeta(req.body)}\n\n— requested by 🤖 ${colleague.signature()} from ${srcRef}\n\n${metaComment(srcRef, depth)}`;
     const num = await openIssue(target, title, body, [ISSUE_LABEL]);
     results.push(num
       ? `📨 requested work from ${target}'s agent → ${target}#${num}`
@@ -525,6 +573,8 @@ async function notifyOrigin(p, message) {
 // edits under refs/ragent/). Older instances kept these at /workspace/
 // conversations and /workspace/dispatch/.cache; they are moved on boot.
 const REPOS_DIR = path.join(RAGENT_STATE_DIR, 'repos');
+// One colleague for all repositories: its identity and its memory of the operator.
+const colleague = new Colleague(RAGENT_STATE_DIR);
 const layout = migrateLayout();
 const CONVERSATIONS_DIR = process.env.CONVERSATIONS_DIR || layout.conversations;
 const conversations = new ConversationStore(CONVERSATIONS_DIR);
@@ -646,6 +696,59 @@ async function prConversation(repo, prNumber, title) {
 // the same repo never overlap (they share the repo's cache clone); turns of
 // one conversation never overlap (one Claude session).
 const TURN_CONCURRENCY = Number(setting('RAGENT_CONCURRENCY', 'DISPATCH_CONCURRENCY', 1));
+// ── Waking up: a conversation can ask to be woken later ───────────────────
+// The agent's ragent-status block may name a time; when it comes, a timer
+// message is added to the conversation, which runs a turn like any message.
+// Kept in the conversation's meta, so restarts do not lose it. Chains of
+// wake-ups with nobody else speaking are capped.
+const WAKE_POLL_MS = Number(setting('RAGENT_WAKE_POLL_MS', null, 30000));
+const MIN_WAKE_MS = Number(setting('RAGENT_MIN_WAKE_SEC', null, 60)) * 1000;
+const MAX_WAKE_MS = 7 * 24 * 3600 * 1000;
+const MAX_AUTO_WAKES = 10;
+const WAKE_RETRY_MS = Number(setting('RAGENT_WAKE_RETRY_SEC', null, 1800)) * 1000; // after a failed timer turn
+
+let checkingWakes = false;
+async function checkWakes() {
+  if (checkingWakes) return;
+  checkingWakes = true;
+  try { await checkWakesOnce(); } finally { checkingWakes = false; }
+}
+async function checkWakesOnce() {
+  const now = Date.now();
+  for (const c of conversations.list()) {
+    if (!c.wakeAt || c.pinned) continue;
+    if (c.status === 'closed') { conversations.update(c.id, { wakeAt: null, wakeReason: null }); continue; }
+    if (Date.parse(c.wakeAt) > now) continue;
+    // A conversation that lives only on a PR ends with it (no issue event
+    // closes it): no follow-ups on a merged or closed PR.
+    if (c.prNumber && !c.issueNumber) {
+      const pr = await getPull(c.repo, c.prNumber);
+      if (pr && pr.state !== 'open') {
+        conversations.update(c.id, { status: 'closed', wakeAt: null, wakeReason: null, wakeTarget: null });
+        console.error(`[wake] ${c.id}: PR #${c.prNumber} is ${pr.state}; closed instead of waking`);
+        continue;
+      }
+    }
+    if ((c.autoWakes || 0) >= MAX_AUTO_WAKES) {
+      conversations.update(c.id, { wakeAt: null, wakeReason: null });
+      console.error(`[wake] ${c.id}: ${MAX_AUTO_WAKES} wake-ups in a row with nobody else speaking; not waking again`);
+      continue;
+    }
+    const reason = c.wakeReason || '(no reason given)';
+    conversations.update(c.id, { wakeAt: null, wakeReason: null, wakeTarget: null, autoWakes: (c.autoWakes || 0) + 1 });
+    // The follow-up goes where the turn that asked for it replied: the web
+    // view stays private, an issue/PR thread stays that thread.
+    const where = c.wakeTarget !== undefined && c.wakeTarget !== null ? c.wakeTarget : (c.issueNumber || c.prNumber || 'web');
+    conversations.appendMessage(c.id, {
+      from: { type: 'system', login: 'timer' },
+      ...(where === 'web' ? { channel: 'web' } : { channel: 'timer', replyTo: where }),
+      text: `⏰ The wake-up you scheduled: ${reason}`,
+    });
+    console.error(`[wake] ${c.id}: woken (${reason})`);
+    scheduleConversation(c.id);
+  }
+}
+
 let sessionFlagsUnsupported = false; // set once if the installed CLI rejects --session-id
 let streamJsonUnsupported = false;   // set once if it rejects --output-format stream-json --verbose
 let activeTurns = 0;
@@ -895,12 +998,14 @@ async function buildTurnPrompt(conv, agent, { seqAtStart, interrupted, fresh, ta
     !/🤖 Ragent/.test(c.body) && !known.has(c.id) && !/^\s*\/ragent\b/i.test(c.body) &&
     (fresh || !conv.lastTurnAt || c.created_at > conv.lastTurnAt));
 
-  const peers = agent ? Object.keys(agentRegistry()).filter((r) => r !== conv.repo) : [];
+  const peers = agent.registered ? Object.keys(agentRegistry()).filter((r) => r !== conv.repo) : [];
   const where = target === 'web' ? 'a message in the Ragent web view (not on GitHub)' : `a comment on ${conv.repo}#${target}`;
   const parts = [];
   parts.push(`You are working in an ongoing conversation about ${conv.repo}: "${conv.title}".${conv.prNumber ? ` Its pull request is #${conv.prNumber}.` : ''}`);
   if (history.length) parts.push(`--- CONVERSATION SO FAR (oldest first) ---\n${history.map(formatMessage).join('\n\n')}`);
   if (thread.length) parts.push(`--- ${fresh ? 'OTHER COMMENTS ON THE THREAD' : 'OTHER COMMENTS ON THE THREAD SINCE YOUR LAST TURN'} (context, not addressed to you) ---\n${thread.map((c) => `[@${c.author}]: ${c.body}`).join('\n\n')}`);
+  const workNotes = conversations.workNotes(conv.id).trim();
+  parts.push(`--- YOUR WORK NOTES FOR THIS CONVERSATION (plan, progress, decisions — your memory of this work across turns) ---\n${workNotes || '(none yet)'}`);
   if (interrupted) parts.push('NOTE: your previous turn in this conversation was cut off (server restart) before it finished. Its commits and uncommitted edits were kept: check the working tree and continue where you left off.');
   for (const n of notes) parts.push(`NOTE: ${n}`);
   parts.push(`--- NEW MESSAGES (respond to these) ---\n${newMsgs.map(formatMessage).join('\n\n') || '(none — continue your previous work)'}`);
@@ -916,6 +1021,18 @@ ${deskSetupHint(deskConfig)}
   • an ambiguous request → ask the questions you need answered instead of guessing.
 - Your FINAL message is posted verbatim as ${where}. Write it straight to the reader: the answer, or what you changed and how you verified it. No preamble or meta-commentary ("here is my answer", "this is a question").
 - THIS repository is your only scope — never use your git credentials against any other repository.${peers.length ? ' If a change is needed in a peer repository, file a ragent-request (see above).' : ' If the task needs changes elsewhere, say so.'}
+- Keep your work notes current: when the plan, progress or a decision changes, end your final message with the COMPLETE updated notes (they replace the old ones; stay under ${WORKNOTES_MAX} bytes):
+\`\`\`ragent-worknotes
+<full work notes>
+\`\`\`
+- Say where the work stands with a status block at the very end. \`status\` is one of working, waiting, done, abandoned; when waiting, say for whom and what; \`wake\` (e.g. 2h, 1d, or an ISO time) has you woken then even if nobody writes — use it to follow up or to continue long work:
+\`\`\`ragent-status
+status: waiting
+waiting for: <who, and what you need from them>
+wake: 1d
+wake reason: <what to do when woken>
+\`\`\`
+  Leave out the lines that do not apply; without a status block the conversation counts as still working. A wake-up lasts until your next turn: if something wakes you earlier, set it again when still needed.
 - Only if someone explicitly asks you to open a separate issue, append at the very end:
 \`\`\`ragent:open-issue
 TITLE: <a concise issue title>
@@ -928,17 +1045,26 @@ BODY: <a self-contained spec a coding agent can implement directly>
 // own webhook turns into a new conversation). It carries origin/depth
 // metadata like a cross-repo request, so chains of spin-offs still count
 // against the delegation cap.
-async function absorbSpinOff(conv, text) {
-  const blk = text.match(/```ragent:open-issue\s*([\s\S]*?)```/i);
-  if (!blk) return text;
-  const t = blk[1].match(/TITLE:\s*(.+)/i);
-  const b = blk[1].match(/BODY:\s*([\s\S]*)/i);
+// `peeled`: the body of a block already taken off the message (it may hold
+// fenced code); otherwise a block is looked for in the text.
+async function absorbSpinOff(conv, text, peeled) {
+  let spec;
+  let reply = text;
+  if (peeled !== undefined) {
+    spec = peeled;
+  } else {
+    const blk = text.match(/```ragent:open-issue\s*([\s\S]*?)```/i);
+    if (!blk) return text;
+    spec = blk[1];
+    reply = text.replace(blk[0], '').trim();
+  }
+  const t = spec.match(/TITLE:\s*(.+)/i);
+  const b = spec.match(/BODY:\s*([\s\S]*)/i);
   const src = conversationRef(conv);
   const title = (t && t[1].trim()) || `Task from ${src}`;
   const spinDepth = (Number(conv.depth) || 0) + 1;
   const issueBody = stripMeta((b && b[1].trim()) || '') +
     `\n\n— spun off from ${src} by 🤖 Ragent\n\n${metaComment(src, spinDepth)}`;
-  let reply = text.replace(blk[0], '').trim();
   const num = spinDepth > MAX_REQUEST_DEPTH ? null : await openIssue(conv.repo, title, issueBody, [ISSUE_LABEL]);
   reply += num
     ? `\n\n📋 已开 #${num}（已打 \`${ISSUE_LABEL}\` label，将自动实现）。`
@@ -1372,7 +1498,13 @@ async function runTurn(id) {
   // Count the attempt up front: a turn that takes the whole process down
   // (an OOM-killed node is PID 1) never reaches the catch below, and would
   // otherwise run again on every boot, forever.
-  conv = conversations.update(id, { status: 'running', turnSeq: seqAtStart, failures: (conv.failures || 0) + 1 });
+  conv = conversations.update(id, {
+    status: 'running', turnSeq: seqAtStart, failures: (conv.failures || 0) + 1,
+    // Whatever it was waiting for or had finished, it was written to (or its
+    // timer fired): it is working again until it says otherwise. A pending
+    // wake-up stays until this turn has delivered (see the final update).
+    ...(conv.stage && conv.stage !== 'active' ? { stage: 'active', waitingFor: null } : {}),
+  });
 
   const agent = getAgent(conv.repo);
   const msgsInTurn = conversations.messages(id, { afterSeq: conv.processedSeq }).filter((m) => m.seq <= seqAtStart);
@@ -1427,10 +1559,48 @@ async function runTurn(id) {
       }
     }
 
+    // Structured blocks at the end of the message: notes, work notes, status,
+    // requests. What is left is the reply.
+    const peeled = peelTrailingBlocks(out);
+    let replyText = peeled.text;
+    const statusFooter = [];
+    let statusPatch = null;   // applied once the turn has delivered (a failed turn must not schedule itself)
+    const spinOffs = [];
+    for (const b of peeled.blocks) {
+      if (b.kind === 'notes') saveProjectNotes(agent, b.body);
+      else if (b.kind === 'worknotes') conversations.setWorkNotes(id, b.body.slice(0, WORKNOTES_MAX));
+      else if (b.kind === 'request') replyText += `\n\n\`\`\`ragent-request\n${b.body}\n\`\`\``;
+      else if (b.kind === 'open-issue') spinOffs.push(b.body);
+      else if (b.kind === 'remember') {
+        const added = colleague.propose(b.body, { conv: id, repo: conv.repo });
+        // What it asks to remember about the operator is theirs: quoted only
+        // in the web view, never on a GitHub thread.
+        if (added.length) {
+          statusFooter.push(target === 'web'
+            ? `🧠 Asked to remember (confirm in Memory): ${added.map((a) => `“${a.text}”`).join('; ')}`
+            : `🧠 Asked to remember ${added.length} thing${added.length > 1 ? 's' : ''} about you — confirm in the web view's Memory page or with \`ragent memory\`.`);
+        }
+      }
+      else if (b.kind === 'status') {
+        const st = parseStatus(b.body);
+        statusPatch = { stage: st.stage || 'active', waitingFor: st.stage === 'waiting' ? st.waitingFor : null, wakeAt: null, wakeReason: null, wakeTarget: null };
+        if (st.wakeAt !== null) {
+          const at = Math.min(Math.max(st.wakeAt, Date.now() + MIN_WAKE_MS), Date.now() + MAX_WAKE_MS);
+          statusPatch.wakeAt = new Date(at).toISOString();
+          statusPatch.wakeReason = st.wakeReason;
+          statusPatch.wakeTarget = target; // the follow-up goes where this turn's reply went
+          statusFooter.push(`⏰ Next check-in: ${statusPatch.wakeAt.slice(0, 16).replace('T', ' ')} UTC${st.wakeReason ? ` — ${st.wakeReason}` : ''}`);
+        } else if (st.wakeUnreadable) {
+          statusFooter.push(`⚠️ Could not read the wake-up time "${st.wakeUnreadable}"; no check-in scheduled.`);
+        }
+      }
+    }
     const reqs = await absorbRequests(agent,
       { repo: conv.repo, issue_number: conv.issueNumber, pr_number: conv.prNumber, depth: conv.depth, id: conv.id },
-      absorbNotes(agent, out));
-    let reply = await absorbSpinOff(conv, reqs.text);
+      replyText);
+    let reply = reqs.text;
+    for (const body of spinOffs) reply = await absorbSpinOff(conv, reply, body);
+    reply = await absorbSpinOff(conv, reply); // one written mid-text
 
     const delivered = await deliverDesk(conv, dir, ws.cacheDir, ws.remoteHead, agent);
     conv = delivered.conv;
@@ -1440,10 +1610,11 @@ async function runTurn(id) {
     reply = reply.trim() || '(no response)';
     if (delivered.prOpened) reply += `\n\n🔗 Opened PR #${delivered.prOpened}`;
     if (delivered.footer.length) reply += '\n\n' + delivered.footer.join('\n');
+    if (statusFooter.length) reply += '\n\n' + statusFooter.join('\n');
     if (reqs.results.length) reply += '\n\n' + reqs.results.join('\n');
     if (target !== 'web') await postComment(conv.repo, target, reply, agent);
     conversations.appendMessage(id, {
-      from: { type: 'colleague', login: agent ? agent.name : 'ragent' },
+      from: { type: 'colleague', login: colleague.identity().name },
       channel: target === 'web' ? 'web' : 'github', ...(target === 'web' ? {} : { replyTo: target }), text: reply,
     });
 
@@ -1452,6 +1623,10 @@ async function runTurn(id) {
     conv = conversations.update(id, {
       status: closedMeanwhile ? 'closed' : 'idle', processedSeq: seqAtStart, turns: conv.turns + 1,
       lastTurnAt: turnStartedAt, lastError: null, failures: 0,
+      // A pending wake-up was for the situation before this turn: it gives
+      // way to what the turn said (a new one, or none).
+      ...(statusPatch || { wakeAt: null, wakeReason: null, wakeTarget: null }),
+      ...(closedMeanwhile ? { wakeAt: null, wakeReason: null, wakeTarget: null } : {}),
     });
     // Close the delegation loop for conversations another agent started.
     if (conv.origin && (firstTurn || delivered.prOpened)) {
@@ -1463,8 +1638,15 @@ async function runTurn(id) {
     }
   } catch (e) {
     const latest = conversations.get(id) || conv;
-    // `failures` was already counted when the turn started.
-    conversations.update(id, { status: latest.status === 'closed' ? 'closed' : 'failed', lastError: scrubToken(e.message).slice(0, 500) });
+    // `failures` was already counted when the turn started. A pending
+    // wake-up stays. If the timer itself started this turn, try again later
+    // (bounded like any wake-up chain), or long autonomous work stops at the
+    // first transient failure.
+    const timerTurn = msgsInTurn.some((m) => m.from && m.from.login === 'timer');
+    const retry = timerTurn && !latest.wakeAt && latest.status !== 'closed'
+      ? { wakeAt: new Date(Date.now() + WAKE_RETRY_MS).toISOString(), wakeReason: 'retry after a failed turn', wakeTarget: target }
+      : {};
+    conversations.update(id, { status: latest.status === 'closed' ? 'closed' : 'failed', lastError: scrubToken(e.message).slice(0, 500), ...retry });
     console.error(`[conv] ${id} error: ${scrubToken(e.message)}${e.stderr ? ' | stderr: ' + scrubToken(String(e.stderr).slice(-500)) : ''}${e.stdout ? ' | out: ' + scrubToken(String(e.stdout).slice(-300)) : ''}`);
     if (conv.origin) notifyOrigin({ origin: conv.origin, repo: conv.repo, issue_number: conv.issueNumber || target },
       `⚠️ Failed to handle ${conv.repo}#${conv.issueNumber || target}: ${scrubToken(e.message)}`).catch(() => {});
@@ -1627,7 +1809,7 @@ function react(repo, apiPath) {
 // adds the agent's name for registered repos so humans can tell who speaks.
 async function postComment(repo, number, body, agent) {
   const capped = body.length > 60000 ? body.slice(0, 60000) + '\n\n…(truncated)' : body;
-  const who = agent ? `Ragent[${agent.name}]` : 'Ragent';
+  const who = colleague.signature();
   const r = await githubPost(`/repos/${repo}/issues/${number}/comments`, JSON.stringify({ body: `${capped}\n\n— 🤖 ${who}` }));
   if (r.ok) console.error(`[conv] ${repo}#${number} → posted reply`);
   else console.error(`[conv] ${repo}#${number} reply failed → ${r.status || r.error}: ${(r.body || '').slice(0, 200)}`);
@@ -1648,8 +1830,7 @@ async function reportRunFailure({ repo, number, since }, e) {
       console.error(`[conv] ${repo}#${number}: failure already reported, skipping duplicate comment`);
       return;
     }
-    const agent = getAgent(repo);
-    const who = agent ? `Ragent[${agent.name}]` : 'Ragent';
+    const who = colleague.signature();
     const reason = scrubToken((e && e.message) || String(e)).slice(0, 500);
     const body = `⚠️ Agent run failed: ${reason}. It is retried after the next server restart, or as soon as a new \`/ragent\` message arrives.\n\n<!-- ragent-run-failed -->\n\n— 🤖 ${who}`;
     const r = await githubPost(`/repos/${repo}/issues/${number}/comments`, JSON.stringify({ body }));
@@ -1667,7 +1848,7 @@ async function ensurePullRequest(conv, agent) {
     const pr = await getPull(conv.repo, conv.prNumber);
     if (pr && pr.state === 'open') return { number: conv.prNumber, opened: false };
   }
-  const who = agent ? `Ragent[${agent.name}]` : 'Ragent';
+  const who = colleague.signature();
   const payload = JSON.stringify({
     title: conv.title || `Changes from ${conv.repo}#${conv.issueNumber}`,
     head: conv.branch, base: conv.base,
@@ -1878,6 +2059,7 @@ function webSummary(c) {
     web: !!c.web, branch: c.branch, status: runningIds.has(c.id) ? 'running' : c.status,
     queued: queuedIds.has(c.id), pending: (c.lastInboundSeq || 0) > c.processedSeq,
     pinned: !!c.pinned, desk: held ? held.name : null, lastError: c.lastError || null,
+    stage: c.stage || 'active', waitingFor: c.waitingFor || null, wakeAt: c.wakeAt || null, wakeReason: c.wakeReason || null,
     updatedAt: c.updatedAt, createdAt: c.createdAt,
     last: last ? { who: last.from && last.from.type === 'colleague' ? 'colleague' : ((last.from && last.from.login) || 'someone'), text: String(last.text || '').slice(0, 160) } : null,
   };
@@ -1912,7 +2094,31 @@ function refuseAgents(req, res, next) {
   }
   return next();
 }
-app.use('/api/conversations', refuseAgents);
+app.use(['/api/conversations', '/api/memory', '/api/colleague'], refuseAgents);
+// Writes take JSON only: a cross-site form (which a logged-in browser would
+// send with its basic-auth credentials) cannot be application/json.
+app.use(['/api/conversations', '/api/memory', '/api/colleague'], (req, res, next) => {
+  if (req.method === 'GET' || req.method === 'HEAD' || req.is('application/json')) return next();
+  res.status(415).json({ error: 'send JSON' });
+});
+
+// The colleague's identity and memory of the operator. Only people decide
+// what it remembers: these refuse agents like everything here.
+const handleMemory = memoryRoutes('/api/memory');
+app.put('/api/memory', handleMemory((req) => {
+  const text = req.body && typeof req.body.memory === 'string' ? req.body.memory : null;
+  if (text === null) return { status: 400, error: 'memory (text) is required' };
+  colleague.setMemory(text, { version: req.body.version });
+  return null;
+}));
+app.put('/api/colleague', (req, res) => {
+  try {
+    colleague.setIdentity(req.body || {});
+    res.json(memoryState());
+  } catch (e) {
+    res.status(e.status || 500).json({ error: e.message });
+  }
+});
 
 app.get('/api/conversations', (req, res) => {
   const list = conversations.list().sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
@@ -1924,20 +2130,23 @@ app.get('/api/conversations/stream', (req, res) => {
   res.write(': connected\n\n');
   const onChange = (id) => res.write(`event: change\ndata: ${JSON.stringify({ id })}\n\n`);
   const onActivity = (id, ev) => res.write(`event: activity\ndata: ${JSON.stringify({ id, ev })}\n\n`);
+  const onMemory = () => res.write('event: memory\ndata: {}\n\n');
   conversations.on('change', onChange);
   conversations.on('activity', onActivity);
+  colleague.on('change', onMemory);
   const ping = setInterval(() => res.write(': ping\n\n'), 25000);
   req.on('close', () => {
     clearInterval(ping);
     conversations.off('change', onChange);
     conversations.off('activity', onActivity);
+    colleague.off('change', onMemory);
   });
 });
 
 app.get('/api/conversations/:id', (req, res) => {
   const c = resolveConversation(req.params.id);
   if (!c) return res.status(404).json({ error: 'conversation not found' });
-  res.json({ conversation: webSummary(c), messages: conversations.messages(c.id), activity: conversations.activity(c.id) });
+  res.json({ conversation: webSummary(c), messages: conversations.messages(c.id), activity: conversations.activity(c.id), workNotes: conversations.workNotes(c.id) });
 });
 
 const webAuthor = (req) => (req.auth && req.auth.user) || 'operator';
@@ -2412,6 +2621,7 @@ const server = app.listen(PORT, '0.0.0.0', () => {
   console.log(`Serving static assets from: ${staticRoot}`);
   try { releaseOrphanDesks(); } catch (e) { console.error(`[conv] freeing orphan desks failed: ${e.message}`); }
   resumePendingConversations();
+  setInterval(() => { checkWakes().catch((e) => console.error(`[wake] ${e.message}`)); }, WAKE_POLL_MS);
   setTimeout(() => {
     reconcileSweep().catch((e) => console.error('[reconcile] sweep failed:', scrubToken(e.message)));
   }, 5000);

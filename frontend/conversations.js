@@ -51,7 +51,19 @@
     if (c.queued || c.pending) return el('span', { class: 'badge waiting' }, 'queued');
     if (c.status === 'failed') return el('span', { class: 'badge failed' }, 'failed');
     if (c.status === 'closed') return el('span', { class: 'badge' }, 'closed');
+    if (c.stage === 'waiting') return el('span', { class: 'badge waiting', title: c.waitingFor || '' }, c.waitingFor ? `waiting: ${c.waitingFor}` : 'waiting');
+    if (c.stage === 'done') return el('span', { class: 'badge done' }, 'done');
+    if (c.stage === 'abandoned') return el('span', { class: 'badge' }, 'abandoned');
     return el('span', { class: 'badge' }, 'idle');
+  }
+
+  function when(iso) {
+    const d = new Date(iso);
+    const mins = Math.round((d.getTime() - Date.now()) / 60000);
+    if (mins < 1) return 'any moment';
+    if (mins < 60) return `in ${mins}m`;
+    if (mins < 1440) return `in ${Math.round(mins / 60)}h`;
+    return d.toLocaleString();
   }
 
   async function api(method, path, body) {
@@ -83,7 +95,7 @@
       const last = c.last ? `${c.last.who === 'colleague' ? 'Ragent' : c.last.who}: ${c.last.text}` : '';
       list.append(el('div', { class: `item${state.current === c.id ? ' sel' : ''}`, onclick: () => open(c.id) },
         el('div', { class: 'top' }, el('span', { class: 'title' }, c.title || where(c)), badge(c)),
-        el('div', { class: 'sub' }, `${where(c)}${c.web ? ' · web' : ''} · ${ago(c.updatedAt)}`),
+        el('div', { class: 'sub' }, `${where(c)}${c.web ? ' · web' : ''} · ${ago(c.updatedAt)}${c.wakeAt ? ` · ⏰ ${when(c.wakeAt)}` : ''}`),
         last ? el('div', { class: 'sub' }, last) : null));
     }
   }
@@ -118,7 +130,7 @@
   }
 
   function renderDetail() {
-    const { conversation: c, messages, activity } = state.detail;
+    const { conversation: c, messages, activity, workNotes } = state.detail;
     const thread = $('#thread');
     const keepScroll = thread && thread.scrollHeight - thread.scrollTop - thread.clientHeight > 80 ? thread.scrollTop : null;
     const meta = el('div', { class: 'meta' },
@@ -127,12 +139,18 @@
       el('span', {}, 'branch ', el('code', {}, c.branch)),
       c.web && !c.issue ? el('span', {}, 'started here') : null,
       el('span', {}, 'take over: ', el('code', {}, `ragent take ${c.id.slice(0, 8)}`)),
+      c.wakeAt ? el('span', {}, `⏰ next check-in ${when(c.wakeAt)}${c.wakeReason ? ` — ${c.wakeReason}` : ''}`) : null,
       c.lastError && c.status === 'failed' ? el('span', { class: 'err' }, c.lastError) : null);
+    const notesOpen = document.querySelector('#worknotes') ? document.querySelector('#worknotes').open : false;
+    const notes = workNotes && workNotes.trim()
+      ? el('details', { class: 'worknotes', id: 'worknotes', ...(notesOpen ? { open: '' } : {}) },
+        el('summary', {}, 'Work notes — its plan and progress'), el('div', { class: 'body' }, workNotes))
+      : null;
     const head = el('div', { class: 'head' },
       el('div', { class: 'title' },
         el('button', { class: 'back', onclick: back }, '‹'),
         el('span', {}, c.title || where(c)), badge(c)),
-      meta);
+      meta, notes);
 
     const t = el('div', { id: 'thread' });
     for (const m of messages) {
@@ -203,6 +221,7 @@
   // ── new conversation ─────────────────────────────────────────────────
   function newConversation() {
     state.current = null;
+    state.mode = 'new';
     $('#main').classList.add('detail');
     renderList();
     const repo = el('select', {}, state.repos.map((r) => el('option', { value: r }, r)));
@@ -225,6 +244,95 @@
     text.focus();
   }
 
+  // ── memory: what the colleague knows about you ──────────────────────
+  async function loadMemoryCount() {
+    try {
+      const m = await api('GET', '/api/memory');
+      $('#memory-count').textContent = m.proposals.length ? String(m.proposals.length) : '';
+      return m;
+    } catch (_) { return null; }
+  }
+
+  async function openMemory() {
+    state.current = null;
+    state.mode = 'memory';
+    history.replaceState(null, '', '#memory');
+    $('#main').classList.add('detail');
+    renderList();
+    const m = await loadMemoryCount();
+    if (m && state.mode === 'memory') renderMemory(m);
+  }
+
+  function renderMemory(m) {
+    // Unsaved edits to the memory survive a refresh (an accept, a live update).
+    // If the memory only grew at the end meanwhile (an accepted proposal),
+    // the new lines join the draft; otherwise the draft keeps the version it
+    // was based on, so saving it is refused rather than dropping the change.
+    const prevMem = document.querySelector('#memory-text');
+    let draft = null;
+    let draftVersion = m.version;
+    if (prevMem && prevMem.value !== prevMem.dataset.base) {
+      const base = prevMem.dataset.base;
+      if (m.memory.startsWith(base)) {
+        const added = m.memory.slice(base.length);
+        draft = added ? `${prevMem.value.replace(/\n*$/, '\n')}${added}` : prevMem.value;
+      } else {
+        draft = prevMem.value;
+        draftVersion = prevMem.dataset.version;
+      }
+    }
+    const err = el('div', { class: 'err' });
+    const fail = (e) => { err.textContent = e.message; };
+    const save = async (method, path, body) => {
+      try {
+        const r = await api(method, path, body);
+        if (path === '/api/memory') { const t = document.querySelector('#memory-text'); if (t) t.dataset.base = t.value; } // saved: no longer a draft
+        renderMemory(r);
+        loadMemoryCount();
+      } catch (e) { fail(e); }
+    };
+
+    const name = el('input', { type: 'text', value: m.colleague.name, maxlength: 40 });
+    const persona = el('textarea', { rows: 3, placeholder: 'How it works and talks, for every project — e.g. "Prefers small PRs. Writes tests first."' });
+    persona.value = m.colleague.persona;
+    const identity = el('section', {},
+      el('h2', {}, 'Your colleague'),
+      el('p', { class: 'hint' }, 'One colleague maintains all your repositories. Its replies are signed with this name.'),
+      el('label', {}, 'Name ', name), persona,
+      el('div', { class: 'row' }, el('button', { onclick: () => save('PUT', '/api/colleague', { name: name.value, persona: persona.value }) }, 'Save')));
+
+    const proposals = el('section', {}, el('h2', {}, 'It asks to remember'),
+      el('p', { class: 'hint' }, 'Nothing is remembered until you accept it. Reword before accepting if you like.'));
+    if (!m.proposals.length) proposals.append(el('div', { class: 'hint' }, 'Nothing pending.'));
+    for (const p of m.proposals) {
+      const text = el('input', { type: 'text', value: p.text });
+      proposals.append(el('div', { class: 'proposal' }, text,
+        el('div', { class: 'src' }, `${p.repo ? `from ${p.repo} · ` : ''}${ago(p.at)}`),
+        el('div', { class: 'row' },
+          el('button', { class: 'primary', onclick: () => save('POST', `/api/memory/proposals/${p.id}`, { action: 'accept', text: text.value }) }, 'Remember'),
+          el('button', { onclick: () => save('POST', `/api/memory/proposals/${p.id}`, { action: 'reject' }) }, 'Drop'))));
+    }
+
+    const mem = el('textarea', { rows: 10, id: 'memory-text', 'data-base': m.memory, 'data-version': draftVersion });
+    mem.value = draft !== null ? draft : m.memory;
+    const memory = el('section', {},
+      el('h2', {}, 'What it remembers about you'),
+      el('p', { class: 'hint' }, 'Given to it in every conversation. Edit freely; one fact per line works best.'),
+      mem, el('div', { class: 'row' },
+        el('button', { onclick: () => save('PUT', '/api/memory', { memory: mem.value, version: mem.dataset.version }) }, 'Save'),
+        draft !== null ? el('span', { class: 'hint' }, 'Unsaved changes.') : null));
+    const drift = m.drift && (m.drift.memory || m.drift.identity)
+      ? el('section', { class: 'proposal' },
+        el('div', {}, `⚠️ ${[m.drift.memory && 'memory.md', m.drift.identity && 'colleague.json'].filter(Boolean).join(' and ')} changed outside Ragent. The colleague keeps using the last confirmed version until you decide.`),
+        el('div', { class: 'row' },
+          el('button', { class: 'primary', onclick: () => save('POST', '/api/memory/adopt', {}) }, 'Take the change'),
+          el('button', { onclick: () => save('POST', '/api/memory/restore', {}) }, 'Undo it')))
+      : null;
+
+    const head = el('div', { class: 'head' }, el('div', { class: 'title' }, el('button', { class: 'back', onclick: back }, '‹'), 'Memory'));
+    $('#pane').replaceChildren(head, el('div', { class: 'memory' }, drift, proposals, memory, identity, err));
+  }
+
   // ── live updates ─────────────────────────────────────────────────────
   let listTimer = null, detailTimer = null;
   function connect() {
@@ -237,6 +345,13 @@
       listTimer = setTimeout(() => loadList().catch(() => {}), 300);
       if (id === state.current) { clearTimeout(detailTimer); detailTimer = setTimeout(() => loadDetail(), 300); }
     });
+    es.addEventListener('memory', () => {
+      // Refresh the count; refresh the page only if nothing is being edited there.
+      loadMemoryCount().then((m) => {
+        const editing = document.activeElement && document.activeElement.closest && document.activeElement.closest('.memory');
+        if (m && state.mode === 'memory' && !editing) renderMemory(m);
+      });
+    });
     es.addEventListener('activity', (e) => {
       const { id, ev } = JSON.parse(e.data);
       if (id !== state.current || !state.detail) return;
@@ -248,8 +363,11 @@
   }
 
   $('#new-btn').addEventListener('click', newConversation);
-  window.addEventListener('hashchange', () => { const id = location.hash.slice(1); if (id && id !== state.current) open(id); });
-  loadList().then(() => { const id = location.hash.slice(1); if (id) open(id); }).catch((e) => {
+  $('#memory-btn').addEventListener('click', openMemory);
+  const route = (h) => { if (h === 'memory') openMemory(); else if (h && h !== state.current) open(h); };
+  window.addEventListener('hashchange', () => route(location.hash.slice(1)));
+  loadMemoryCount();
+  loadList().then(() => route(location.hash.slice(1))).catch((e) => {
     $('#list').replaceChildren(el('div', { class: 'empty' }, e.message));
   });
   connect();

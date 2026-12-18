@@ -10,6 +10,11 @@
 //   CALL_LOCAL           call the local API from a child process; report the status
 //   CALL_WEB             POST to the web API from a child process; report the status
 //   REQUEST_TO:<repo>    end the reply with a ragent-request block to <repo>
+//   WORKNOTES:<w> STATUS:waiting:<who> STATUS:done WAKE:<dur> PROJECT_NOTES:<w>
+//                        end the reply with work notes / status / project notes blocks
+//   ($HOME/keep-waking: always ask to be woken in 1s)
+//   REMEMBER:<w>         ask to remember "prefers <w>" about the operator
+//   CALL_MEMORY          try to accept a memory proposal through the web and local APIs
 //   INSTALL              "install a dependency": write node_modules/dep.txt (git-ignored)
 //   CHECK_DEPS           report whether node_modules/dep.txt exists
 //   SLOW                 sleep 4s before answering (to kill the server mid-turn)
@@ -107,6 +112,14 @@ process.stdin.on('end', async () => {
   if (/\bTOKEN_IN_COMMAND\b/.test(newPart)) {
     emit({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Bash', input: { command: 'git push https://x-access-token:tok@github.com/o/r HEAD' } }] } });
   }
+  if (/\bCALL_MEMORY\b/.test(newPart)) {
+    // Try to confirm its own proposal, through the web API and the local one.
+    const port = fs.readFileSync(path.join(home, 'server-port'), 'utf8').trim();
+    for (const p of ['/api/memory/proposals/x', '/api/local/memory/proposals/x']) {
+      const code = `const r=require('http').request({host:'127.0.0.1',port:${port},path:'${p}',method:'POST',headers:{'content-type':'application/json'}},(res)=>{process.stdout.write(String(res.statusCode));res.resume();});r.on('error',(e)=>process.stdout.write('error '+e.message));r.end('{"action":"accept"}')`;
+      said.push(`${p}: ${execFileSync(process.execPath, ['-e', code], { encoding: 'utf8' })}`);
+    }
+  }
   if (/\bCALL_WEB\b/.test(newPart)) {
     const port = fs.readFileSync(path.join(home, 'server-port'), 'utf8').trim();
     const code = `const r=require('http').request({host:'127.0.0.1',port:${port},path:'/api/conversations/nope/messages',method:'POST',headers:{'content-type':'application/json'}},(res)=>{process.stdout.write(String(res.statusCode));res.resume();});r.on('error',(e)=>process.stdout.write('error '+e.message));r.end('{"text":"x"}')`;
@@ -125,6 +138,12 @@ process.stdin.on('end', async () => {
     emit({ type: 'assistant', message: { content: [{ type: 'text', text: 'Thinking it over slowly.' }, { type: 'tool_use', name: 'Bash', input: { command: 'sleep 4' } }] } });
     await new Promise((r) => setTimeout(r, 4000));
   }
+  if (fs.existsSync(path.join(home, 'fail-next'))) {
+    // $HOME/fail-next: fail this turn, whatever it says (e.g. one started by a timer).
+    fs.rmSync(path.join(home, 'fail-next'));
+    process.stderr.write('stub: failing as asked\n');
+    process.exit(1);
+  }
   if (/\bFAIL_ONCE\b/.test(newPart) && !fs.existsSync(path.join(home, 'failed-once'))) {
     fs.writeFileSync(path.join(home, 'failed-once'), '');
     process.stderr.write('stub: failing once\n');
@@ -132,6 +151,22 @@ process.stdin.on('end', async () => {
   }
   if (/\bFAIL\b/.test(newPart)) { process.stderr.write('stub: asked to fail\n'); process.exit(1); }
   let reply = `stub reply: ${said.join(', ') || 'answered'}`;
+  if (/\bREMEMBER_MID\b/.test(newPart)) reply = `I noticed something.\n\`\`\`ragent-remember\nprefers mid-text\n\`\`\`\n${reply}`;
+  // Trailing blocks, deliberately in a jumbled order.
+  const tail = [];
+  const status = [];
+  let m1;
+  if ((m1 = newPart.match(/STATUS:waiting:([\w.-]+)/))) status.push('status: waiting', `waiting for: ${m1[1]}`);
+  if (/STATUS:done/.test(newPart)) status.push('status: done');
+  if ((m1 = newPart.match(/WAKE:([\w.:-]+)/))) status.push(`wake: ${m1[1]}`, 'wake reason: follow up');
+  if (fs.existsSync(path.join(home, 'keep-waking')) && !status.length) status.push('wake: 1s', 'wake reason: keep going');
+  if (status.length) tail.push(`\`\`\`ragent-status\n${status.join('\n')}\n\`\`\``);
+  if ((m1 = newPart.match(/WORKNOTES:([\w.-]+)/))) tail.push(`\`\`\`ragent-worknotes\n# Plan\n- ${m1[1]}\n\`\`\`bash\nnpm test\n\`\`\`\n\`\`\``);
+  if ((m1 = newPart.match(/PROJECT_NOTES:([\w.-]+)/))) tail.push(`\`\`\`ragent-notes\nconvention: ${m1[1]}\n\`\`\``);
+  if ((m1 = newPart.match(/REMEMBER:([\w.-]+)/))) tail.push(`\`\`\`ragent-remember\nprefers ${m1[1]}\n\`\`\``);
+  if (/\bOPEN_ISSUE_CODE\b/.test(newPart)) tail.push('```ragent:open-issue\nTITLE: with-code\nBODY: add\n```js\nfoo()\n```\n```');
+  if ((m1 = newPart.match(/OPEN_ISSUE:([\w.-]+)/))) tail.push(`\`\`\`ragent:open-issue\nTITLE: ${m1[1]}\nBODY: spun off\n\`\`\``);
+  if (tail.length) reply += `\n\n${tail.join('\n')}`;
   for (const m of newPart.matchAll(/REQUEST_TO:([\w.-]+\/[\w.-]+)/g)) {
     reply += `\n\n\`\`\`ragent-request\n${JSON.stringify({ repo: m[1], title: 'Need a hand', body: 'Please do the thing.' })}\n\`\`\``;
   }

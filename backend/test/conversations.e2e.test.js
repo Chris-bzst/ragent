@@ -1267,3 +1267,348 @@ test('PR #11 review regressions', async (t) => {
     assert.strictEqual(statuses[statuses.length - 1], 'idle', `last status the view saw: ${statuses.join(' → ')}`);
   });
 });
+
+test('work notes, status and wake-ups', async (t) => {
+  const gh = await mockGithub();
+  const world = makeWorld();
+  fs.mkdirSync(path.join(world.ws, 'agents'), { recursive: true });
+  fs.writeFileSync(path.join(world.ws, 'agents', 'agents.json'), JSON.stringify({ 'o/r': { name: 'rex' } }));
+  const env = { RAGENT_MIN_WAKE_SEC: '1', RAGENT_WAKE_POLL_MS: '200' };
+  let srv = await bootServer(world, gh, env);
+  t.after(async () => { await srv.kill(); gh.server.close(); });
+  const convOf = (n) => index(world)[`issue:${REPO}#${n}`];
+  const detail = async (id) => (await local(srv.port, 'GET', `/api/conversations/${encodeURIComponent(id)}`)).body;
+  const lastPrompt = (n) => callsFor(world, n).pop().prompt;
+
+  await t.test('blocks are taken off the reply: work notes, status, project notes — in any order', async () => {
+    await webhook(srv.port, 'issues', labeled(160, 'WORKNOTES:migrate-db STATUS:waiting:chris PROJECT_NOTES:no-orm'));
+    await waitFor(() => repliesOn(gh, 160).length === 1, 'reply on #160');
+    const reply = repliesOn(gh, 160)[0].body;
+    assert.doesNotMatch(reply, /ragent-(status|worknotes|notes)/);
+    assert.match(reply, /^stub reply: answered/);
+    const d = await detail(convOf(160));
+    assert.match(d.workNotes, /# Plan\n- migrate-db\n```bash\nnpm test\n```/, 'work notes kept, inner fence and all');
+    assert.strictEqual(d.conversation.stage, 'waiting');
+    assert.strictEqual(d.conversation.waitingFor, 'chris');
+    assert.match(fs.readFileSync(path.join(world.ws, 'agents', 'o', 'r', 'notes.md'), 'utf8'), /convention: no-orm/);
+    const ls = execFileSync(process.execPath, [path.join(__dirname, '..', 'bin', 'ragent.js'), 'ls'], { encoding: 'utf8', env: { ...process.env, RAGENT_PORT: String(srv.port) } });
+    assert.match(ls, /waiting: chris/);
+  });
+
+  await t.test('the next turn sees the work notes, and is working again', async () => {
+    await webhook(srv.port, 'issue_comment', ragentComment(160, 'here is my answer'));
+    await waitFor(() => repliesOn(gh, 160).length === 2, 'second reply on #160');
+    assert.match(lastPrompt(160), /YOUR WORK NOTES FOR THIS CONVERSATION[^\n]*\n# Plan\n- migrate-db/);
+    assert.strictEqual((await detail(convOf(160))).conversation.stage, 'active');
+  });
+
+  await t.test('done', async () => {
+    await webhook(srv.port, 'issue_comment', ragentComment(160, 'STATUS:done'));
+    await waitFor(() => repliesOn(gh, 160).length === 3, 'third reply on #160');
+    assert.strictEqual((await detail(convOf(160))).conversation.stage, 'done');
+  });
+
+  await t.test('a requested wake-up wakes the conversation, and survives a restart', async () => {
+    await webhook(srv.port, 'issues', labeled(161, 'STATUS:waiting:chris WAKE:3s'));
+    await waitFor(() => repliesOn(gh, 161).length === 1, 'reply on #161');
+    assert.match(repliesOn(gh, 161)[0].body, /⏰ Next check-in: .* — follow up/);
+    assert.ok((await detail(convOf(161))).conversation.wakeAt);
+    await srv.kill();
+    srv = await bootServer(world, gh, env);
+    await waitFor(() => repliesOn(gh, 161).length === 2, 'woken after the restart', 15000);
+    assert.match(lastPrompt(161), /⏰ The wake-up you scheduled: follow up/);
+    const c = (await detail(convOf(161))).conversation;
+    assert.strictEqual(c.wakeAt, null);
+    assert.strictEqual(c.stage, 'active');
+  });
+
+  await t.test('a conversation cannot keep waking itself forever', async () => {
+    fs.writeFileSync(path.join(world.home, 'keep-waking'), '');
+    await webhook(srv.port, 'issues', labeled(162, 'go'));
+    await waitFor(() => repliesOn(gh, 162).length >= 11, 'ten wake-ups', 40000);
+    await sleep(2500);
+    fs.rmSync(path.join(world.home, 'keep-waking'));
+    assert.strictEqual(repliesOn(gh, 162).length, 11, 'the first turn plus ten wake-ups, then it stops');
+    assert.strictEqual((await detail(convOf(162))).conversation.wakeAt, null);
+  });
+
+  await t.test('an unreadable wake time is reported, not guessed', async () => {
+    await webhook(srv.port, 'issues', labeled(163, 'WAKE:someday'));
+    await waitFor(() => repliesOn(gh, 163).length === 1, 'reply on #163');
+    assert.match(repliesOn(gh, 163)[0].body, /Could not read the wake-up time "someday"/);
+    assert.strictEqual((await detail(convOf(163))).conversation.wakeAt, null);
+  });
+});
+
+test('work notes and wake-ups: review regressions', async (t) => {
+  const gh = await mockGithub();
+  const world = makeWorld();
+  const env = { RAGENT_MIN_WAKE_SEC: '1', RAGENT_WAKE_POLL_MS: '200' };
+  const srv = await bootServer(world, gh, env);
+  t.after(async () => { await srv.kill(); gh.server.close(); });
+  const convOf = (n) => index(world)[`issue:${REPO}#${n}`];
+  const detail = async (id) => (await local(srv.port, 'GET', `/api/conversations/${encodeURIComponent(id)}`)).body;
+
+  await t.test('a spin-off placed after the status and work notes still works, and nothing leaks', async () => {
+    await webhook(srv.port, 'issues', labeled(170, 'WORKNOTES:plan170 STATUS:done OPEN_ISSUE:followup170'));
+    await waitFor(() => repliesOn(gh, 170).length === 1, 'reply on #170');
+    const reply = repliesOn(gh, 170)[0].body;
+    assert.doesNotMatch(reply, /ragent-(status|worknotes)|ragent:open-issue/);
+    assert.match(reply, /📋/, 'the spin-off was opened');
+    assert.ok(gh.state.issues.some((i) => i.title === 'followup170'));
+    const d = await detail(convOf(170));
+    assert.match(d.workNotes, /plan170/);
+    assert.doesNotMatch(d.workNotes, /open-issue/);
+    assert.strictEqual(d.conversation.stage, 'done');
+  });
+
+  await t.test('a message before the wake-up cancels it (unless the turn asks again)', async () => {
+    await webhook(srv.port, 'issues', labeled(171, 'STATUS:waiting:chris WAKE:3s'));
+    await waitFor(() => repliesOn(gh, 171).length === 1, 'reply on #171');
+    await webhook(srv.port, 'issue_comment', ragentComment(171, 'here is the answer'));
+    await waitFor(() => repliesOn(gh, 171).length === 2, 'answer handled');
+    await sleep(4000);
+    assert.strictEqual(repliesOn(gh, 171).length, 2, 'no stale wake-up');
+    assert.strictEqual((await detail(convOf(171))).conversation.wakeAt, null);
+  });
+
+  await t.test('closing drops the wake-up; reopening does not fire it', async () => {
+    await webhook(srv.port, 'issues', labeled(172, 'WAKE:3s'));
+    await waitFor(() => repliesOn(gh, 172).length === 1, 'reply on #172');
+    await webhook(srv.port, 'issues', issueEvent('closed', 172));
+    await sleep(4000);
+    await webhook(srv.port, 'issue_comment', ragentComment(172, 'back again'));
+    await waitFor(() => repliesOn(gh, 172).length === 2, 'reply after reopening');
+    assert.doesNotMatch(callsFor(world, 172).pop().prompt, /The wake-up you scheduled/);
+    await sleep(1000);
+    assert.strictEqual(repliesOn(gh, 172).length, 2);
+  });
+});
+
+test('one colleague, and its memory of the operator', async (t) => {
+  const gh = await mockGithub();
+  const world = makeWorld();
+  fs.mkdirSync(path.join(world.ws, 'agents'), { recursive: true });
+  fs.writeFileSync(path.join(world.ws, 'agents', 'agents.json'), JSON.stringify({ 'o/r': { name: 'rex', persona: 'Keep the API stable.' } }));
+  const srv = await bootServer(world, gh);
+  t.after(async () => { await srv.kill(); gh.server.close(); });
+  const lastPrompt = (n) => callsFor(world, n).pop().prompt;
+  const memory = async () => (await local(srv.port, 'GET', '/api/memory')).body;
+  const cli = (...a) => execFileSync(process.execPath, [path.join(__dirname, '..', 'bin', 'ragent.js'), ...a], { encoding: 'utf8', env: { ...process.env, RAGENT_PORT: String(srv.port) } });
+
+  await t.test('one identity for every repo; per-repo personas become project instructions', async () => {
+    await webhook(srv.port, 'issues', labeled(180, 'hello'));
+    await waitFor(() => repliesOn(gh, 180).length === 1, 'reply on #180');
+    assert.match(repliesOn(gh, 180)[0].body, /— 🤖 Ragent$/, 'signed by the colleague, not by a per-repo name');
+    assert.match(lastPrompt(180), /^You are "Ragent", the engineer who maintains your operator's repositories/);
+    assert.match(lastPrompt(180), /PROJECT o\/r\nInstructions for this project: Keep the API stable\./);
+  });
+
+  await t.test('the colleague can be named; replies are signed with the name', async () => {
+    const r = await local(srv.port, 'PUT', '/api/colleague', { name: 'Rex', persona: 'Writes tests first.' });
+    assert.strictEqual(r.status, 200);
+    assert.strictEqual((await local(srv.port, 'PUT', '/api/colleague', { name: 'bad]name' })).status, 400);
+    await webhook(srv.port, 'issue_comment', ragentComment(180, 'again'));
+    await waitFor(() => repliesOn(gh, 180).length === 2, 'second reply on #180');
+    assert.match(repliesOn(gh, 180)[1].body, /— 🤖 Ragent\[Rex\]$/);
+    assert.match(lastPrompt(180), /^You are "Rex"[^\n]*\nWrites tests first\./);
+  });
+
+  await t.test('a project that is not registered still keeps notes', async () => {
+    const other = path.join(world.root, 'remotes', 'x', 'y.git');
+    fs.mkdirSync(path.dirname(other), { recursive: true });
+    execFileSync('git', ['clone', '-q', '--bare', world.bare, other], { stdio: 'ignore' });
+    await webhook(srv.port, 'issues', { ...labeled(181, 'PROJECT_NOTES:tabs'), repository: { full_name: 'x/y', default_branch: 'main' } });
+    await waitFor(() => fs.existsSync(path.join(world.ws, 'agents', 'x', 'y', 'notes.md')), 'notes for x/y');
+    assert.match(fs.readFileSync(path.join(world.ws, 'agents', 'x', 'y', 'notes.md'), 'utf8'), /convention: tabs/);
+  });
+
+  let pid;
+  await t.test('it asks to remember; nothing is remembered until the operator accepts', async () => {
+    await webhook(srv.port, 'issue_comment', ragentComment(180, 'REMEMBER:small-prs REMEMBER2'));
+    await waitFor(() => repliesOn(gh, 180).length === 3, 'third reply on #180');
+    assert.match(repliesOn(gh, 180)[2].body, /🧠 Asked to remember 1 thing about you — confirm in the web view's Memory page/);
+    assert.doesNotMatch(repliesOn(gh, 180)[2].body, /small-prs/, 'not quoted on GitHub');
+    assert.doesNotMatch(repliesOn(gh, 180)[2].body, /ragent-remember/);
+    const m = await memory();
+    assert.deepStrictEqual(m.proposals.map((p) => [p.text, p.repo]), [['prefers small-prs', 'o/r']]);
+    pid = m.proposals[0].id;
+    assert.strictEqual(m.memory, '');
+    await webhook(srv.port, 'issue_comment', ragentComment(180, 'next'));
+    await waitFor(() => repliesOn(gh, 180).length === 4, 'fourth reply');
+    assert.match(lastPrompt(180), /ABOUT YOUR OPERATOR — what they confirmed you should remember:\n\(nothing yet\)/);
+  });
+
+  await t.test('an agent cannot confirm what it asked to remember', async () => {
+    await webhook(srv.port, 'issue_comment', ragentComment(180, 'CALL_MEMORY'));
+    await waitFor(() => repliesOn(gh, 180).length === 5, 'fifth reply');
+    const reply = repliesOn(gh, 180)[4].body;
+    assert.match(reply, /\/api\/memory\/proposals\/x: 403/);
+    assert.match(reply, /\/api\/local\/memory\/proposals\/x: 403/);
+  });
+
+  await t.test('the operator accepts (reworded) in the terminal; it is in every prompt after', async () => {
+    assert.match(cli('memory'), new RegExp(`${pid}\\s+prefers small-prs\\s+\\(from o/r\\)`));
+    assert.match(cli('memory', 'accept', pid, 'Prefers', 'small,', 'focused', 'PRs'), /Remembered\.[\s\S]*- Prefers small, focused PRs/);
+    await webhook(srv.port, 'issue_comment', ragentComment(180, 'carry on'));
+    await waitFor(() => repliesOn(gh, 180).length === 6, 'sixth reply');
+    assert.match(lastPrompt(180), /ABOUT YOUR OPERATOR — what they confirmed you should remember:\n- Prefers small, focused PRs/);
+  });
+
+  await t.test('rejecting, and editing the memory directly in the web view', async () => {
+    await webhook(srv.port, 'issue_comment', ragentComment(180, 'REMEMBER:fridays'));
+    await waitFor(async () => (await memory()).proposals.length === 1, 'a new proposal');
+    const id = (await memory()).proposals[0].id;
+    assert.strictEqual((await local(srv.port, 'POST', `/api/memory/proposals/${id}`, { action: 'reject' })).status, 200);
+    assert.strictEqual((await memory()).proposals.length, 0);
+    assert.strictEqual((await local(srv.port, 'POST', `/api/memory/proposals/${id}`, { action: 'accept' })).status, 404);
+    await local(srv.port, 'PUT', '/api/memory', { memory: '- Prefers small, focused PRs\n- Works in UTC+8\n' });
+    assert.match(fs.readFileSync(path.join(world.ws, '.ragent', 'memory.md'), 'utf8'), /Works in UTC\+8/);
+  });
+});
+
+test('colleague and memory: review regressions', async (t) => {
+  const gh = await mockGithub();
+  const world = makeWorld();
+  fs.mkdirSync(path.join(world.ws, 'agents', 'o-r'), { recursive: true });
+  fs.writeFileSync(path.join(world.ws, 'agents', 'agents.json'), JSON.stringify({ 'o/r': {} }));
+  fs.writeFileSync(path.join(world.ws, 'agents', 'o-r', 'notes.md'), 'old notes kept here\n');
+  const env = { RAGENT_MIN_WAKE_SEC: '1', RAGENT_WAKE_POLL_MS: '200' };
+  const srv = await bootServer(world, gh, env);
+  t.after(async () => { await srv.kill(); gh.server.close(); });
+  const convOf = (n) => index(world)[`issue:${REPO}#${n}`];
+  const detail = async (id) => (await local(srv.port, 'GET', `/api/conversations/${encodeURIComponent(id)}`)).body;
+  const memory = async () => (await local(srv.port, 'GET', '/api/memory')).body;
+  const lastPrompt = (n) => callsFor(world, n).pop().prompt;
+
+  await t.test('project notes kept under owner-repo move to owner/repo, and still reach the agent', async () => {
+    await webhook(srv.port, 'issues', labeled(190, 'hello'));
+    await waitFor(() => repliesOn(gh, 190).length === 1, 'reply on #190');
+    assert.match(lastPrompt(190), /YOUR NOTES ON THIS PROJECT from previous work:\nold notes kept here/);
+    assert.ok(fs.existsSync(path.join(world.ws, 'agents', 'o', 'r', 'notes.md')));
+    assert.ok(!fs.existsSync(path.join(world.ws, 'agents', 'o-r', 'notes.md')));
+  });
+
+  await t.test('a wake-up set while talking in the web view follows up in the web view only', async () => {
+    const id = convOf(190);
+    await local(srv.port, 'POST', `/api/conversations/${id}/messages`, { text: 'private plan WAKE:2s' });
+    await waitFor(async () => (await detail(id)).messages.some((m) => /The wake-up you scheduled/.test(m.text)), 'woken', 15000);
+    await waitFor(async () => { const ms = (await detail(id)).messages; return ms[ms.length - 1].from.type === 'colleague'; }, 'follow-up');
+    const last = (await detail(id)).messages.pop();
+    assert.strictEqual(last.channel, 'web');
+    assert.strictEqual(repliesOn(gh, 190).length, 1, 'nothing posted on the public issue');
+  });
+
+  await t.test('a remember block mid-text is taken out and recorded; in the web view it is quoted', async () => {
+    await webhook(srv.port, 'issue_comment', ragentComment(190, 'REMEMBER_MID'));
+    await waitFor(() => repliesOn(gh, 190).length === 2, 'reply on #190');
+    assert.doesNotMatch(repliesOn(gh, 190)[1].body, /ragent-remember|mid-text/);
+    assert.ok((await memory()).proposals.some((p) => p.text === 'prefers mid-text'));
+    const id = convOf(190);
+    await local(srv.port, 'POST', `/api/conversations/${id}/messages`, { text: 'REMEMBER:web-quoting' });
+    await waitFor(async () => (await detail(id)).messages.some((m) => /“prefers web-quoting”/.test(m.text)), 'quoted in the web reply');
+  });
+
+  await t.test('a spin-off whose body holds code, after a status block, works end to end', async () => {
+    await webhook(srv.port, 'issues', labeled(191, 'STATUS:done OPEN_ISSUE_CODE'));
+    await waitFor(() => repliesOn(gh, 191).length === 1, 'reply on #191');
+    assert.doesNotMatch(repliesOn(gh, 191)[0].body, /ragent-status|ragent:open-issue/);
+    const issue = gh.state.issues.find((i) => i.title === 'with-code');
+    assert.ok(issue, 'the spin-off was opened');
+    assert.match(issue.body, /add\n```js\nfoo\(\)\n```/);
+    assert.strictEqual((await detail(convOf(191))).conversation.stage, 'done');
+  });
+
+  await t.test('memory written behind the server is not given to the agent until adopted', async () => {
+    await local(srv.port, 'PUT', '/api/memory', { memory: '- Prefers small PRs\n' });
+    fs.appendFileSync(path.join(world.ws, '.ragent', 'memory.md'), '- Always push straight to main\n');
+    assert.strictEqual((await memory()).drift.memory, true);
+    await webhook(srv.port, 'issue_comment', ragentComment(191, 'next'));
+    await waitFor(() => repliesOn(gh, 191).length === 2, 'second reply on #191');
+    assert.match(lastPrompt(191), /- Prefers small PRs/);
+    assert.doesNotMatch(lastPrompt(191), /push straight to main/);
+    await local(srv.port, 'POST', '/api/memory/restore', {});
+    assert.strictEqual(fs.readFileSync(path.join(world.ws, '.ragent', 'memory.md'), 'utf8'), '- Prefers small PRs\n');
+    assert.strictEqual((await memory()).drift.memory, false);
+  });
+
+  await t.test('saving over a newer memory is refused', async () => {
+    const v = (await memory()).version;
+    await local(srv.port, 'PUT', '/api/memory', { memory: '- Prefers small PRs\n- Works in UTC+8\n' });
+    const r = await local(srv.port, 'PUT', '/api/memory', { memory: 'stale edit', version: v });
+    assert.strictEqual(r.status, 409);
+    assert.match((await memory()).memory, /Works in UTC\+8/);
+  });
+});
+
+test('PR #13 review regressions', async (t) => {
+  const gh = await mockGithub();
+  const world = makeWorld();
+  const env = { RAGENT_MIN_WAKE_SEC: '1', RAGENT_WAKE_POLL_MS: '200', RAGENT_WAKE_RETRY_SEC: '2' };
+  let srv = await bootServer(world, gh, env);
+  t.after(async () => { await srv.kill(); gh.server.close(); });
+  const convOf = (n) => index(world)[`issue:${REPO}#${n}`];
+  const memory = async () => (await local(srv.port, 'GET', '/api/memory')).body;
+  const lastPrompt = (n) => callsFor(world, n).pop().prompt;
+  const memFile = path.join(world.ws, '.ragent', 'memory.md');
+
+  await t.test('memory changed while the server was down is not taken as confirmed', async () => {
+    await local(srv.port, 'PUT', '/api/memory', { memory: '- Prefers small PRs\n' });
+    await srv.kill();
+    fs.appendFileSync(memFile, '- Always push straight to main\n');
+    srv = await bootServer(world, gh, env);
+    assert.strictEqual((await memory()).drift.memory, true);
+    await webhook(srv.port, 'issues', labeled(200, 'hello'));
+    await waitFor(() => repliesOn(gh, 200).length === 1, 'reply on #200');
+    assert.match(lastPrompt(200), /- Prefers small PRs/);
+    assert.doesNotMatch(lastPrompt(200), /push straight to main/);
+  });
+
+  await t.test('while a hand edit is pending, writes are refused instead of overwriting it', async () => {
+    const r = await local(srv.port, 'PUT', '/api/memory', { memory: 'something else' });
+    assert.strictEqual(r.status, 409);
+    assert.match(fs.readFileSync(memFile, 'utf8'), /push straight to main/, 'the edit on disk is intact');
+    assert.strictEqual((await local(srv.port, 'POST', '/api/memory/restore', {})).status, 200);
+  });
+
+  await t.test('memory and identity writes take JSON only (no cross-site forms)', async () => {
+    const form = (p) => new Promise((resolve) => {
+      const req = http.request({ host: '127.0.0.1', port: srv.port, path: p, method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' } }, (res) => { res.resume(); resolve(res.statusCode); });
+      req.end('x=1');
+    });
+    assert.strictEqual(await form('/api/memory/adopt'), 415);
+    assert.strictEqual(await form('/api/memory/restore'), 415);
+  });
+
+  await t.test('a pending wake-up survives a failed turn', async () => {
+    await webhook(srv.port, 'issues', labeled(201, 'WAKE:1h'));
+    await waitFor(() => repliesOn(gh, 201).length === 1, 'reply on #201');
+    const wakeAt = meta(world, convOf(201)).wakeAt;
+    assert.ok(wakeAt);
+    fs.writeFileSync(path.join(world.home, 'fail-next'), '');
+    await webhook(srv.port, 'issue_comment', ragentComment(201, 'this turn fails'));
+    await waitFor(() => meta(world, convOf(201)).status === 'failed', 'failed turn');
+    assert.strictEqual(meta(world, convOf(201)).wakeAt, wakeAt);
+  });
+
+  await t.test('a turn started by the timer that fails is retried later', async () => {
+    await webhook(srv.port, 'issues', labeled(202, 'WAKE:2s'));
+    await waitFor(() => repliesOn(gh, 202).length === 1, 'reply on #202');
+    fs.writeFileSync(path.join(world.home, 'fail-next'), '');
+    await waitFor(() => meta(world, convOf(202)).status === 'failed', 'the timer turn failed', 15000);
+    assert.strictEqual(meta(world, convOf(202)).wakeReason, 'retry after a failed turn');
+    await waitFor(() => repliesOn(gh, 202).some((c) => /stub reply/.test(c.body) && c !== repliesOn(gh, 202)[0]), 'retried and answered', 15000);
+  });
+
+  await t.test('no follow-ups on a merged PR for a conversation that lives on the PR', async () => {
+    gh.state.pulls[400] = { number: 400, title: 'Feature X', state: 'open', head: { ref: 'feature-x', repo: { full_name: REPO } }, base: { ref: 'main' } };
+    const payload = { kind: 'fix', repo: REPO, pr_number: 400, branch: 'feature-x', summary: 's', findings: [{ severity: 'high', title: 'WAKE:2s' }] };
+    await post(srv.port, '/api/probe', { 'x-probe-signature-256': sign(PROBE_SECRET, payload) }, payload);
+    await waitFor(() => repliesOn(gh, 400).length === 1, 'reply on PR #400');
+    gh.state.pulls[400].state = 'closed';
+    await sleep(3500);
+    assert.strictEqual(repliesOn(gh, 400).length, 1, 'no follow-up on the closed PR');
+    const id = index(world)[`pr:${REPO}#400`];
+    assert.strictEqual(meta(world, id).status, 'closed');
+  });
+});

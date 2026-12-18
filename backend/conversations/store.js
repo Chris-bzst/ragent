@@ -11,6 +11,7 @@ const crypto = require('crypto');
 //   <root>/<id>/meta.json          state of the conversation
 //   <root>/<id>/messages.jsonl     append-only message log
 //   <root>/<id>/activity.jsonl     what the agent did in its latest turn (tool calls)
+//   <root>/<id>/worknotes.md       the agent's own notes for this work: plan, progress, decisions
 //
 // Messages from people and other agents are "inbound"; the colleague's own
 // replies are logged too (from.type 'colleague') but never make work. A
@@ -118,6 +119,7 @@ class ConversationStore extends EventEmitter {
       patch.lastInboundSeq = seq;
       patch.failures = 0; // new input earns fresh retries
     }
+    if (msg.from && (msg.from.type === 'human' || msg.from.type === 'agent')) patch.autoWakes = 0; // someone else spoke
     this.update(id, patch);
     return record;
   }
@@ -128,6 +130,15 @@ class ConversationStore extends EventEmitter {
     return raw.split('\n').filter(Boolean).map((l) => {
       try { return JSON.parse(l); } catch (_) { return null; }
     }).filter((m) => m && m.seq > afterSeq);
+  }
+
+  workNotes(id) {
+    try { return fs.readFileSync(path.join(this._dir(id), 'worknotes.md'), 'utf8'); } catch (_) { return ''; }
+  }
+
+  setWorkNotes(id, text) {
+    fs.writeFileSync(path.join(this._dir(id), 'worknotes.md'), String(text || ''));
+    this.emit('change', id);
   }
 
   // The latest turn's activity, kept to the last `max` events.

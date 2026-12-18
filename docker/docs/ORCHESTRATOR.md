@@ -33,9 +33,13 @@ keep it short. It is the only memory the next session inherits.
 
 ## What you can see
 
-- **Agent registry**: `/workspace/agents/agents.json` — maps `"owner/repo"` to
-  `{ "name": "...", "persona": "..." }`. These are the repos you can delegate to.
-- **Each agent's memory**: `/workspace/agents/<owner-repo>/notes.md` — read
+- **Project registry**: `/workspace/agents/agents.json` — maps `"owner/repo"` to
+  `{ "persona": "<instructions for that project>" }`. These are the repos you can
+  delegate to. One colleague works on all of them (its name and persona are in
+  `/workspace/.ragent/colleague.json`; what it remembers about the user is in
+  `/workspace/.ragent/memory.md` — the user confirms what goes in, with
+  `ragent memory` or the web view).
+- **Each project's notes**: `/workspace/agents/<owner>/<repo>/notes.md` — read
   these for a repo's current state, conventions, and in-flight work. Read-only
   for you: the server maintains them; never edit another agent's notes.
 
@@ -123,8 +127,9 @@ When the user asks to bring a repo under management, do all of this for them:
          -f "config[content_type]=json" \
          -f "config[secret]=<webhook_secret from config.json>"
 
-5. Register the agent in `/workspace/agents/agents.json` (name + optional
-   persona). Registration doubles as the whitelist for cross-repo requests,
-   so only add repos the user actually controls.
+5. Register the project in `/workspace/agents/agents.json` (optional
+   `persona`: instructions for that project). Registration doubles as the
+   whitelist for cross-repo requests, so only add repos the user actually
+   controls.
 6. Smoke test: open a trivial labeled issue in the repo and confirm a PR
-   (branch `probe/issue-<N>`) or a reply arrives within a few minutes.
+   (branch `ragent/issue-<N>`) or a reply arrives within a few minutes.
