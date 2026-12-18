@@ -705,13 +705,30 @@ const WAKE_POLL_MS = Number(setting('RAGENT_WAKE_POLL_MS', null, 30000));
 const MIN_WAKE_MS = Number(setting('RAGENT_MIN_WAKE_SEC', null, 60)) * 1000;
 const MAX_WAKE_MS = 7 * 24 * 3600 * 1000;
 const MAX_AUTO_WAKES = 10;
+const WAKE_RETRY_MS = Number(setting('RAGENT_WAKE_RETRY_SEC', null, 1800)) * 1000; // after a failed timer turn
 
-function checkWakes() {
+let checkingWakes = false;
+async function checkWakes() {
+  if (checkingWakes) return;
+  checkingWakes = true;
+  try { await checkWakesOnce(); } finally { checkingWakes = false; }
+}
+async function checkWakesOnce() {
   const now = Date.now();
   for (const c of conversations.list()) {
     if (!c.wakeAt || c.pinned) continue;
     if (c.status === 'closed') { conversations.update(c.id, { wakeAt: null, wakeReason: null }); continue; }
     if (Date.parse(c.wakeAt) > now) continue;
+    // A conversation that lives only on a PR ends with it (no issue event
+    // closes it): no follow-ups on a merged or closed PR.
+    if (c.prNumber && !c.issueNumber) {
+      const pr = await getPull(c.repo, c.prNumber);
+      if (pr && pr.state !== 'open') {
+        conversations.update(c.id, { status: 'closed', wakeAt: null, wakeReason: null, wakeTarget: null });
+        console.error(`[wake] ${c.id}: PR #${c.prNumber} is ${pr.state}; closed instead of waking`);
+        continue;
+      }
+    }
     if ((c.autoWakes || 0) >= MAX_AUTO_WAKES) {
       conversations.update(c.id, { wakeAt: null, wakeReason: null });
       console.error(`[wake] ${c.id}: ${MAX_AUTO_WAKES} wake-ups in a row with nobody else speaking; not waking again`);
@@ -1485,10 +1502,8 @@ async function runTurn(id) {
     status: 'running', turnSeq: seqAtStart, failures: (conv.failures || 0) + 1,
     // Whatever it was waiting for or had finished, it was written to (or its
     // timer fired): it is working again until it says otherwise. A pending
-    // wake-up was for the situation before this message: it is dropped, and
-    // the turn's status block sets a new one if still needed.
+    // wake-up stays until this turn has delivered (see the final update).
     ...(conv.stage && conv.stage !== 'active' ? { stage: 'active', waitingFor: null } : {}),
-    wakeAt: null, wakeReason: null,
   });
 
   const agent = getAgent(conv.repo);
@@ -1608,7 +1623,9 @@ async function runTurn(id) {
     conv = conversations.update(id, {
       status: closedMeanwhile ? 'closed' : 'idle', processedSeq: seqAtStart, turns: conv.turns + 1,
       lastTurnAt: turnStartedAt, lastError: null, failures: 0,
-      ...(statusPatch || {}),
+      // A pending wake-up was for the situation before this turn: it gives
+      // way to what the turn said (a new one, or none).
+      ...(statusPatch || { wakeAt: null, wakeReason: null, wakeTarget: null }),
       ...(closedMeanwhile ? { wakeAt: null, wakeReason: null, wakeTarget: null } : {}),
     });
     // Close the delegation loop for conversations another agent started.
@@ -1621,8 +1638,15 @@ async function runTurn(id) {
     }
   } catch (e) {
     const latest = conversations.get(id) || conv;
-    // `failures` was already counted when the turn started.
-    conversations.update(id, { status: latest.status === 'closed' ? 'closed' : 'failed', lastError: scrubToken(e.message).slice(0, 500) });
+    // `failures` was already counted when the turn started. A pending
+    // wake-up stays. If the timer itself started this turn, try again later
+    // (bounded like any wake-up chain), or long autonomous work stops at the
+    // first transient failure.
+    const timerTurn = msgsInTurn.some((m) => m.from && m.from.login === 'timer');
+    const retry = timerTurn && !latest.wakeAt && latest.status !== 'closed'
+      ? { wakeAt: new Date(Date.now() + WAKE_RETRY_MS).toISOString(), wakeReason: 'retry after a failed turn', wakeTarget: target }
+      : {};
+    conversations.update(id, { status: latest.status === 'closed' ? 'closed' : 'failed', lastError: scrubToken(e.message).slice(0, 500), ...retry });
     console.error(`[conv] ${id} error: ${scrubToken(e.message)}${e.stderr ? ' | stderr: ' + scrubToken(String(e.stderr).slice(-500)) : ''}${e.stdout ? ' | out: ' + scrubToken(String(e.stdout).slice(-300)) : ''}`);
     if (conv.origin) notifyOrigin({ origin: conv.origin, repo: conv.repo, issue_number: conv.issueNumber || target },
       `⚠️ Failed to handle ${conv.repo}#${conv.issueNumber || target}: ${scrubToken(e.message)}`).catch(() => {});
@@ -2071,6 +2095,12 @@ function refuseAgents(req, res, next) {
   return next();
 }
 app.use(['/api/conversations', '/api/memory', '/api/colleague'], refuseAgents);
+// Writes take JSON only: a cross-site form (which a logged-in browser would
+// send with its basic-auth credentials) cannot be application/json.
+app.use(['/api/conversations', '/api/memory', '/api/colleague'], (req, res, next) => {
+  if (req.method === 'GET' || req.method === 'HEAD' || req.is('application/json')) return next();
+  res.status(415).json({ error: 'send JSON' });
+});
 
 // The colleague's identity and memory of the operator. Only people decide
 // what it remembers: these refuse agents like everything here.
@@ -2591,7 +2621,7 @@ const server = app.listen(PORT, '0.0.0.0', () => {
   console.log(`Serving static assets from: ${staticRoot}`);
   try { releaseOrphanDesks(); } catch (e) { console.error(`[conv] freeing orphan desks failed: ${e.message}`); }
   resumePendingConversations();
-  setInterval(() => { try { checkWakes(); } catch (e) { console.error(`[wake] ${e.message}`); } }, WAKE_POLL_MS);
+  setInterval(() => { checkWakes().catch((e) => console.error(`[wake] ${e.message}`)); }, WAKE_POLL_MS);
   setTimeout(() => {
     reconcileSweep().catch((e) => console.error('[reconcile] sweep failed:', scrubToken(e.message)));
   }, 5000);

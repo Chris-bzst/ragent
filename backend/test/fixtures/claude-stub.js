@@ -138,6 +138,12 @@ process.stdin.on('end', async () => {
     emit({ type: 'assistant', message: { content: [{ type: 'text', text: 'Thinking it over slowly.' }, { type: 'tool_use', name: 'Bash', input: { command: 'sleep 4' } }] } });
     await new Promise((r) => setTimeout(r, 4000));
   }
+  if (fs.existsSync(path.join(home, 'fail-next'))) {
+    // $HOME/fail-next: fail this turn, whatever it says (e.g. one started by a timer).
+    fs.rmSync(path.join(home, 'fail-next'));
+    process.stderr.write('stub: failing as asked\n');
+    process.exit(1);
+  }
   if (/\bFAIL_ONCE\b/.test(newPart) && !fs.existsSync(path.join(home, 'failed-once'))) {
     fs.writeFileSync(path.join(home, 'failed-once'), '');
     process.stderr.write('stub: failing once\n');

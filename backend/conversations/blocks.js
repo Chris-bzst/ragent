@@ -10,30 +10,25 @@
 //
 // They are peeled off the END of the message, in any order. A block runs
 // from its header to the message's final fence, so notes, work notes and
-// spin-off bodies may hold fenced code — as long as those fences pair up
-// (an opener carries a language: ```js … ```). A bare fence that closes
-// nothing means the block ended earlier and prose follows it: then it is
-// not a trailing block, and it is left in the reply rather than swallowing
-// the prose. Simple blocks (status, remember) are also taken from mid-text.
+// spin-off bodies may hold fenced code — as long as those fences pair up the
+// way Markdown pairs them: outside code any fence opens; inside, only a bare
+// fence closes (one with a language is content). An unclosed code block means
+// the block ended earlier and more prose follows it: then it is not a
+// trailing block and stays in the reply rather than swallowing that prose.
+// Simple blocks (status, remember) are also taken from mid-text.
 
 const KINDS = ['notes', 'worknotes', 'status', 'request', 'open-issue', 'remember'];
 const MAY_HOLD_CODE = ['notes', 'worknotes', 'open-issue'];
 const FENCE_LINE = /^\s*```(.*)$/;
 
-// Do the fences inside `body` pair up as code blocks (openers with a
-// language, bare closers)?
+// Do the fences inside `body` pair up as Markdown code blocks?
 function fencesPairUp(body) {
   let open = false;
   for (const line of body.split('\n')) {
     const m = line.match(FENCE_LINE);
     if (!m) continue;
-    const info = m[1].trim();
-    if (!open) {
-      if (!info) return false; // a bare fence closing nothing: the block ended before it
-      open = true;
-    } else if (!info) {
-      open = false;
-    }
+    if (!open) open = true;                 // any fence opens
+    else if (!m[1].trim()) open = false;    // only a bare one closes
   }
   return !open;
 }
@@ -58,10 +53,10 @@ function peelTrailingBlocks(message) {
     blocks.unshift({ kind, body });
     rest = rest.slice(0, start).replace(/\s+$/, '');
   }
-  // Fence-free blocks the agent placed mid-text.
-  const inline = /(^|\n)```ragent-(status|remember)[ \t]*\n([^`]*?)\n?```[ \t]*(?=\n|$)/g;
+  // Fence-free blocks the agent placed mid-text: from the header to the next
+  // fence line (the body may hold inline `code`).
+  const inline = /(^|\n)```ragent-(status|remember)[ \t]*\n((?:(?![ \t]*```)[^\n]*\n)*?)[ \t]*```[ \t]*(?=\n|$)/g;
   rest = rest.replace(inline, (whole, lead, kind, body) => {
-    if (hasFence(body)) return whole;
     blocks.push({ kind, body: body.replace(/\n$/, '') });
     return lead;
   }).replace(/\n{3,}/g, '\n\n').replace(/\s+$/, '');

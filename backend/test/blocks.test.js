@@ -87,3 +87,18 @@ test('remember and status blocks mid-text are taken out too', () => {
   assert.strictEqual(r.text, 'I noticed you use pnpm.\n\nHere is the fix: done.');
   assert.deepStrictEqual(r.blocks, [{ kind: 'remember', body: 'Uses pnpm' }]);
 });
+
+test('notes holding a bare-fenced code block peel (the way Markdown pairs fences)', () => {
+  const msg = ['Done.', `${fence}ragent-notes`, '# Build', 'Run:', fence, 'npm ci', fence, fence,
+    `${fence}ragent-status`, 'status: done', fence].join('\n');
+  const r = peelTrailingBlocks(msg);
+  assert.strictEqual(r.text, 'Done.');
+  assert.deepStrictEqual(r.blocks.map((b) => b.kind), ['notes', 'status']);
+  assert.strictEqual(r.blocks[0].body, `# Build\nRun:\n${fence}\nnpm ci\n${fence}`);
+});
+
+test('mid-text blocks may hold inline code', () => {
+  const r = peelTrailingBlocks(`Done.\n${fence}ragent-remember\nprefers \`pnpm\` over npm\n${fence}\nMore prose.`);
+  assert.deepStrictEqual(r.blocks, [{ kind: 'remember', body: 'prefers `pnpm` over npm' }]);
+  assert.doesNotMatch(r.text, /ragent-remember|pnpm/);
+});

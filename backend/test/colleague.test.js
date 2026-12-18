@@ -75,3 +75,29 @@ test('saving over a newer version, or past the cap, is refused — and nothing i
   assert.throws(() => c.accept(id), (e) => e.status === 413);
   assert.strictEqual(c.proposals().length, 1, 'the proposal is kept');
 });
+
+test('a proposals file that is not a list does not break anything', () => {
+  const c = fresh();
+  fs.writeFileSync(c.proposalsPath, '{}');
+  assert.deepStrictEqual(c.proposals(), []);
+  assert.strictEqual(c.propose('a fact').length, 1);
+  fs.writeFileSync(c.proposalsPath, JSON.stringify([{ id: 'x' }, null, { id: 'y', text: 'ok' }]));
+  assert.deepStrictEqual(c.proposals().map((p) => p.id), ['y']);
+});
+
+test('the confirmed version survives a restart; writes wait while a hand edit is pending', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ragent-colleague-'));
+  const c = new Colleague(dir);
+  c.setMemory('- confirmed fact\n');
+  fs.appendFileSync(c.memoryPath, '- injected while the server was down\n');
+  const again = new Colleague(dir); // restart
+  assert.strictEqual(again.memory(), '- confirmed fact\n');
+  assert.strictEqual(again.drift().memory, true);
+  again.propose('a fact');
+  assert.throws(() => again.accept(again.proposals()[0].id), (e) => e.status === 409);
+  assert.throws(() => again.setIdentity({ name: 'Rex' }), (e) => e.status === 409);
+  assert.match(fs.readFileSync(again.memoryPath, 'utf8'), /injected/, 'the hand edit is not overwritten');
+  again.adopt();
+  again.accept(again.proposals()[0].id);
+  assert.match(again.memory(), /injected[\s\S]*a fact/);
+});

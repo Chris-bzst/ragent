@@ -14,10 +14,13 @@ const { EventEmitter } = require('events');
 // rejects, or edits the memory through Ragent. Emits 'change' on any of it.
 //
 // Agents run as the same OS user and could write these files themselves.
-// So what reaches the agent is the copy the server confirmed — loaded at
-// boot, replaced only through these methods. A file changed behind the
-// server's back is reported (drift()) and ignored until the operator
-// adopts or restores it.
+// So what reaches the agent is the confirmed copy — kept beside the files
+// (memory.confirmed.md, colleague.confirmed.json) so it survives restarts,
+// and replaced only through these methods. A file changed behind the
+// server's back is reported (drift()) and ignored until the operator adopts
+// or restores it; meanwhile writes are refused, so nothing overwrites a
+// hand edit. (Not a hard boundary: a process of the same user can rewrite
+// both copies. Separate OS users would be.)
 
 const DEFAULT_NAME = 'Ragent';
 const MAX_PENDING = 30;
@@ -43,7 +46,28 @@ class Colleague extends EventEmitter {
     this.identityPath = path.join(dir, 'colleague.json');
     this.memoryPath = path.join(dir, 'memory.md');
     this.proposalsPath = path.join(dir, 'memory-proposals.json');
-    this.confirmed = { memory: this._diskMemory(), identity: this._diskIdentity() };
+    this.confirmedMemoryPath = path.join(dir, 'memory.confirmed.md');
+    this.confirmedIdentityPath = path.join(dir, 'colleague.confirmed.json');
+    // First boot (or an instance from before confirmed copies): the files as
+    // they are become the confirmed version.
+    let memory, identity;
+    try { memory = fs.readFileSync(this.confirmedMemoryPath, 'utf8'); } catch (_) { memory = this._diskMemory(); }
+    try { identity = JSON.parse(fs.readFileSync(this.confirmedIdentityPath, 'utf8')); } catch (_) { identity = null; }
+    if (!identity || typeof identity.name !== 'string') identity = this._diskIdentity();
+    this.confirmed = { memory, identity };
+    this._saveConfirmed();
+  }
+
+  _saveConfirmed() {
+    writeAtomic(this.confirmedMemoryPath, this.confirmed.memory);
+    writeAtomic(this.confirmedIdentityPath, JSON.stringify(this.confirmed.identity, null, 2) + '\n');
+  }
+
+  _refuseOverDrift() {
+    const d = this.drift();
+    if (d.memory || d.identity) {
+      throw Object.assign(new Error(`${[d.memory && 'memory.md', d.identity && 'colleague.json'].filter(Boolean).join(' and ')} changed outside Ragent: adopt or restore that change first, so it is not overwritten`), { status: 409 });
+    }
   }
 
   _diskMemory() {
@@ -75,6 +99,7 @@ class Colleague extends EventEmitter {
     const mem = this._diskMemory();
     if (mem.length > MEMORY_MAX) throw tooBig();
     this.confirmed = { memory: mem, identity: this._diskIdentity() };
+    this._saveConfirmed();
     this.emit('change');
   }
 
@@ -94,9 +119,11 @@ class Colleague extends EventEmitter {
   setIdentity({ name, persona }) {
     const n = String(name || '').trim() || DEFAULT_NAME;
     if (!validName(n)) throw Object.assign(new Error('a name is 1-40 characters, on one line, without [ ]'), { status: 400 });
+    this._refuseOverDrift();
     const identity = { name: n, persona: String(persona || '') };
     writeAtomic(this.identityPath, JSON.stringify(identity, null, 2) + '\n');
     this.confirmed.identity = identity;
+    this._saveConfirmed();
     this.emit('change');
     return this.identity();
   }
@@ -118,15 +145,22 @@ class Colleague extends EventEmitter {
     if (version !== undefined && version !== this.version()) {
       throw Object.assign(new Error('the memory changed since you loaded it: reload, then make your edit again'), { status: 409 });
     }
+    this._refuseOverDrift();
     const t = String(text || '');
     if (t.length > MEMORY_MAX) throw tooBig();
     writeAtomic(this.memoryPath, t);
     this.confirmed.memory = t;
+    this._saveConfirmed();
     this.emit('change');
   }
 
   proposals() {
-    try { return JSON.parse(fs.readFileSync(this.proposalsPath, 'utf8')) || []; } catch (_) { return []; }
+    let list;
+    try { list = JSON.parse(fs.readFileSync(this.proposalsPath, 'utf8')); } catch (_) { return []; }
+    // Anyone with the OS user can write this file: take only well-formed entries.
+    return Array.isArray(list)
+      ? list.filter((p) => p && typeof p.id === 'string' && typeof p.text === 'string')
+      : [];
   }
 
   _saveProposals(list) {

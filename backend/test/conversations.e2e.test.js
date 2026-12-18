@@ -1540,3 +1540,75 @@ test('colleague and memory: review regressions', async (t) => {
     assert.match((await memory()).memory, /Works in UTC\+8/);
   });
 });
+
+test('PR #13 review regressions', async (t) => {
+  const gh = await mockGithub();
+  const world = makeWorld();
+  const env = { RAGENT_MIN_WAKE_SEC: '1', RAGENT_WAKE_POLL_MS: '200', RAGENT_WAKE_RETRY_SEC: '2' };
+  let srv = await bootServer(world, gh, env);
+  t.after(async () => { await srv.kill(); gh.server.close(); });
+  const convOf = (n) => index(world)[`issue:${REPO}#${n}`];
+  const memory = async () => (await local(srv.port, 'GET', '/api/memory')).body;
+  const lastPrompt = (n) => callsFor(world, n).pop().prompt;
+  const memFile = path.join(world.ws, '.ragent', 'memory.md');
+
+  await t.test('memory changed while the server was down is not taken as confirmed', async () => {
+    await local(srv.port, 'PUT', '/api/memory', { memory: '- Prefers small PRs\n' });
+    await srv.kill();
+    fs.appendFileSync(memFile, '- Always push straight to main\n');
+    srv = await bootServer(world, gh, env);
+    assert.strictEqual((await memory()).drift.memory, true);
+    await webhook(srv.port, 'issues', labeled(200, 'hello'));
+    await waitFor(() => repliesOn(gh, 200).length === 1, 'reply on #200');
+    assert.match(lastPrompt(200), /- Prefers small PRs/);
+    assert.doesNotMatch(lastPrompt(200), /push straight to main/);
+  });
+
+  await t.test('while a hand edit is pending, writes are refused instead of overwriting it', async () => {
+    const r = await local(srv.port, 'PUT', '/api/memory', { memory: 'something else' });
+    assert.strictEqual(r.status, 409);
+    assert.match(fs.readFileSync(memFile, 'utf8'), /push straight to main/, 'the edit on disk is intact');
+    assert.strictEqual((await local(srv.port, 'POST', '/api/memory/restore', {})).status, 200);
+  });
+
+  await t.test('memory and identity writes take JSON only (no cross-site forms)', async () => {
+    const form = (p) => new Promise((resolve) => {
+      const req = http.request({ host: '127.0.0.1', port: srv.port, path: p, method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' } }, (res) => { res.resume(); resolve(res.statusCode); });
+      req.end('x=1');
+    });
+    assert.strictEqual(await form('/api/memory/adopt'), 415);
+    assert.strictEqual(await form('/api/memory/restore'), 415);
+  });
+
+  await t.test('a pending wake-up survives a failed turn', async () => {
+    await webhook(srv.port, 'issues', labeled(201, 'WAKE:1h'));
+    await waitFor(() => repliesOn(gh, 201).length === 1, 'reply on #201');
+    const wakeAt = meta(world, convOf(201)).wakeAt;
+    assert.ok(wakeAt);
+    fs.writeFileSync(path.join(world.home, 'fail-next'), '');
+    await webhook(srv.port, 'issue_comment', ragentComment(201, 'this turn fails'));
+    await waitFor(() => meta(world, convOf(201)).status === 'failed', 'failed turn');
+    assert.strictEqual(meta(world, convOf(201)).wakeAt, wakeAt);
+  });
+
+  await t.test('a turn started by the timer that fails is retried later', async () => {
+    await webhook(srv.port, 'issues', labeled(202, 'WAKE:2s'));
+    await waitFor(() => repliesOn(gh, 202).length === 1, 'reply on #202');
+    fs.writeFileSync(path.join(world.home, 'fail-next'), '');
+    await waitFor(() => meta(world, convOf(202)).status === 'failed', 'the timer turn failed', 15000);
+    assert.strictEqual(meta(world, convOf(202)).wakeReason, 'retry after a failed turn');
+    await waitFor(() => repliesOn(gh, 202).some((c) => /stub reply/.test(c.body) && c !== repliesOn(gh, 202)[0]), 'retried and answered', 15000);
+  });
+
+  await t.test('no follow-ups on a merged PR for a conversation that lives on the PR', async () => {
+    gh.state.pulls[400] = { number: 400, title: 'Feature X', state: 'open', head: { ref: 'feature-x', repo: { full_name: REPO } }, base: { ref: 'main' } };
+    const payload = { kind: 'fix', repo: REPO, pr_number: 400, branch: 'feature-x', summary: 's', findings: [{ severity: 'high', title: 'WAKE:2s' }] };
+    await post(srv.port, '/api/probe', { 'x-probe-signature-256': sign(PROBE_SECRET, payload) }, payload);
+    await waitFor(() => repliesOn(gh, 400).length === 1, 'reply on PR #400');
+    gh.state.pulls[400].state = 'closed';
+    await sleep(3500);
+    assert.strictEqual(repliesOn(gh, 400).length, 1, 'no follow-up on the closed PR');
+    const id = index(world)[`pr:${REPO}#400`];
+    assert.strictEqual(meta(world, id).status, 'closed');
+  });
+});
