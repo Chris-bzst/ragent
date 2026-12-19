@@ -63,8 +63,8 @@ process.stdin.on('end', async () => {
   }
   if (resume && fs.existsSync(path.join(home, 'too-long'))) {
     // $HOME/too-long: every resumed session has outgrown the context.
+    // Like the real CLI: the reason is only in the result message.
     process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', is_error: true, result: 'Prompt is too long' }) + '\n');
-    process.stderr.write('Prompt is too long\n');
     process.exit(1);
   }
   if (sid) fs.writeFileSync(path.join(sessions, sid), 'x');
@@ -152,7 +152,6 @@ process.stdin.on('end', async () => {
   if (orch && fs.existsSync(path.join(home, 'logged-out'))) {
     // Like the real CLI without credentials.
     process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', is_error: true, result: 'Invalid API key · Please run /login' }) + '\n');
-    process.stderr.write('Invalid API key · Please run /login\n');
     process.exit(1);
   }
   const ragent = (...a) => {

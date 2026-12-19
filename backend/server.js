@@ -1024,7 +1024,7 @@ function runClaudeP(prompt, cwd, extraArgs = [], { onEvent, env } = {}) {
       e.stderr = err;
       // What the CLI itself said (its errors, plain-text lines), as opposed
       // to the stream-json transcript, which holds every tool's output.
-      e.cliSaid = `${err}\n${parser.raw.split('\n').filter((l) => !l.trim().startsWith('{')).join('\n')}`;
+      e.cliSaid = `${err}\n${parser.errorResult || ''}\n${parser.raw.split('\n').filter((l) => !l.trim().startsWith('{')).join('\n')}`;
       reject(e);
     });
     child.stdin.on('error', () => {}); // ignore EPIPE if the child exits early

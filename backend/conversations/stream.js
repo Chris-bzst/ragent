@@ -27,6 +27,7 @@ class StreamParser {
     this.raw = '';
     this.sawJson = false;
     this.result = null;
+    this.errorResult = '';
   }
 
   push(chunk) {
@@ -56,6 +57,8 @@ class StreamParser {
     this.sawJson = true;
     if (m.type === 'result') {
       this.result = typeof m.result === 'string' ? m.result : '';
+      // A failed run says why here (e.g. "Prompt is too long"), not on stderr.
+      if (m.is_error) this.errorResult = this.result;
       return;
     }
     if (m.type !== 'assistant' || !m.message || !Array.isArray(m.message.content)) return;
