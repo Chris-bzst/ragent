@@ -128,7 +128,7 @@ function conversationSummary(c) {
 }
 
 app.get('/api/local/conversations', (req, res) => {
-  const list = conversations.list().sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
+  const list = workers({ includeStopped: true });
   res.json({ conversations: list.map(conversationSummary) });
 });
 
@@ -169,6 +169,7 @@ app.post('/api/local/conversations/:ref/take', async (req, res) => {
   const c = resolveConversation(req.params.ref);
   if (!c) return res.status(404).json({ error: `no conversation matches "${req.params.ref}"` });
   if (c.status === 'closed') return res.status(409).json({ error: 'the conversation is closed' });
+  if (!c.repo) return res.status(409).json({ error: 'this worker is not about a repository: there is no desk to take over' });
   const ac = new AbortController();
   res.on('close', () => { if (!res.writableEnded) ac.abort(); });
   try {
@@ -195,6 +196,115 @@ app.post('/api/local/conversations/:ref/release', express.json(), async (req, re
     if (!res.headersSent) res.status(e.status || 500).json({ error: scrubToken(e.message) });
   }
 });
+
+// ── Orchestrator API: the orchestrator's `ragent worker …` ─────────────
+// Loopback, and the per-boot token that only the orchestrator's environment
+// holds (workers and the terminal do not get it). Mounted before basic auth.
+// Not a hard boundary: every agent runs as the same OS user, so a worker
+// that went looking could read the token from the orchestrator's process.
+function orchRefusal(req) {
+  const a = (req.socket && req.socket.remoteAddress) || '';
+  if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(a) || req.headers['x-forwarded-for']) return 'local only';
+  const given = Buffer.from(String(req.headers['x-ragent-token'] || ''));
+  const want = Buffer.from(ORCH_TOKEN);
+  if (given.length !== want.length || !crypto.timingSafeEqual(given, want)) return 'for the orchestrator only';
+  return null;
+}
+app.use('/api/orch', (req, res, next) => {
+  const refusal = orchRefusal(req);
+  if (refusal) return res.status(403).json({ error: refusal });
+  next();
+});
+const orchJson = express.json({ limit: '1mb' });
+
+function workerSummary(c) {
+  return {
+    id: c.id, short: shortId(c), repo: c.repo || null, where: workerWhere(c), state: workerState(c),
+    title: c.title, branch: c.branch || null, pr: c.prNumber || null, issue: c.issueNumber || null,
+    lastError: c.lastError || null, updatedAt: c.updatedAt,
+  };
+}
+
+async function startWorker({ repo, task }) {
+  repo = String(repo || '').trim();
+  task = String(task || '').trim();
+  if (!task) throw Object.assign(new Error('a task is required'), { status: 400 });
+  if (repo && !/^[\w.-]+\/[\w.-]+$/.test(repo)) throw Object.assign(new Error(`"${repo}" is not owner/repo`), { status: 400 });
+  // Only repositories Ragent already works on: text in a worker's result
+  // (which can quote anyone's comments) must not point a worker, with push
+  // credentials, at a new one. The operator onboards new repositories.
+  if (repo && !knownRepos().includes(repo)) {
+    throw Object.assign(new Error(`${repo} is not one of the repositories Ragent works on (${knownRepos().join(', ') || 'none yet'}); ask the operator to onboard it from the terminal (it goes in /workspace/agents/agents.json)`), { status: 400 });
+  }
+  let base = '';
+  if (repo) {
+    const r = await githubGet(`/repos/${repo}`);
+    if (!r.ok) throw Object.assign(new Error(`cannot reach ${repo} on GitHub (HTTP ${r.status})`), { status: 400 });
+    try { base = JSON.parse(r.body).default_branch || 'main'; } catch (_) { base = 'main'; }
+  }
+  let conv = conversations.create({ repo, title: task.split('\n')[0].slice(0, 80), web: true, orchestrated: true, base, depth: 0, origin: null });
+  if (repo) conv = conversations.update(conv.id, { branch: `ragent/w-${shortId(conv)}` });
+  conversations.addKey(conv.id, `worker:${conv.id}`);
+  conversations.appendMessage(conv.id, { from: { type: 'agent', login: 'orchestrator' }, channel: 'orchestrator', text: task });
+  scheduleConversation(conv.id);
+  return conversations.get(conv.id);
+}
+
+// Starting or messaging a worker is an action; the operator writing in the chat resets the count.
+function countOrchestratorAction() {
+  const o = orchestratorConversation();
+  const n = (o.actionsSinceOperator || 0) + 1;
+  if (n > ORCH_MAX_ACTIONS) {
+    throw Object.assign(new Error(`${ORCH_MAX_ACTIONS} worker actions since the operator last wrote: tell the operator where things stand and ask before going on`), { status: 429 });
+  }
+  conversations.update(o.id, { actionsSinceOperator: n });
+}
+
+const orchHandle = (fn) => async (req, res) => {
+  try {
+    const out = await fn(req);
+    res.status(out.status || 200).json(out.body);
+  } catch (e) {
+    res.status(e.status || 500).json({ error: scrubToken(e.message) });
+  }
+};
+const workerOr404 = (ref) => {
+  const c = resolveConversation(ref);
+  if (!c) throw Object.assign(new Error(`no worker matches "${ref}"`), { status: 404 });
+  return c;
+};
+app.get('/api/orch/workers', orchHandle(async (req) => ({
+  body: { workers: workers({ includeStopped: req.query.all === '1' }).map(workerSummary) },
+})));
+app.post('/api/orch/workers', orchJson, orchHandle(async (req) => {
+  countOrchestratorAction();
+  const conv = await startWorker(req.body || {});
+  return { status: 201, body: { worker: workerSummary(conv) } };
+}));
+app.get('/api/orch/workers/:ref', orchHandle(async (req) => {
+  const c = workerOr404(req.params.ref);
+  const msgs = conversations.messages(c.id).slice(-12).map((m) => ({
+    seq: m.seq, ts: m.ts, from: m.from && m.from.type === 'colleague' ? 'worker' : ((m.from && m.from.login) || 'someone'),
+    channel: m.channel, text: String(m.text || '').slice(0, 4000),
+  }));
+  const activity = conversations.activity(c.id, 30).map((ev) => ({ kind: ev.kind, text: ev.text || ev.detail || ev.tool || '' }));
+  return { body: { worker: workerSummary(c), messages: msgs, activity, workNotes: conversations.workNotes(c.id) } };
+}));
+app.post('/api/orch/workers/:ref/messages', orchJson, orchHandle(async (req) => {
+  const c = workerOr404(req.params.ref);
+  const text = req.body && typeof req.body.text === 'string' ? req.body.text.trim() : '';
+  if (!text) return { status: 400, body: { error: 'empty message' } };
+  countOrchestratorAction();
+  if (c.status === 'closed') conversations.update(c.id, { status: 'idle' }); // more work reopens it
+  conversations.appendMessage(c.id, { from: { type: 'agent', login: 'orchestrator' }, channel: 'orchestrator', text });
+  scheduleConversation(c.id);
+  return { status: 202, body: { worker: workerSummary(conversations.get(c.id)) } };
+}));
+app.post('/api/orch/workers/:ref/stop', orchHandle(async (req) => {
+  const c = workerOr404(req.params.ref);
+  conversations.update(c.id, { status: 'closed', wakeAt: null, wakeReason: null, wakeTarget: null });
+  return { body: { worker: workerSummary(conversations.get(c.id)), running: runningIds.has(c.id) } };
+}));
 
 // ── Probe endpoint (the "wake glue") ──────────────────────────────
 // Probe (an acceptance agent) POSTs a signed message here — most often the
@@ -411,8 +521,9 @@ function getAgent(repo) {
 // projects. `p` supplies the delegation depth of the current task.
 function agentPreamble(agent, p) {
   const me = colleague.identity();
+  if (!agent) agent = { repo: '', registered: false, instructions: '', notesPath: null };
   let notes = '';
-  try { notes = fs.readFileSync(agent.notesPath, 'utf8').slice(0, NOTES_INJECT_MAX); } catch (_) {}
+  try { if (agent.notesPath) notes = fs.readFileSync(agent.notesPath, 'utf8').slice(0, NOTES_INJECT_MAX); } catch (_) {}
   const memory = colleague.memory().trim(); // capped (16 KB) where it is stored, never cut here
   const depth = Number((p && p.depth) || 0);
   const peers = agent.registered ? Object.keys(agentRegistry()).filter((r) => r !== agent.repo) : [];
@@ -427,7 +538,7 @@ The server opens a labeled issue in that repo, which starts its conversation; th
   const depthNote = depth > 0
     ? `\nThis task was delegated from another conversation (delegation depth ${depth}/${MAX_REQUEST_DEPTH}).`
     : '';
-  return `You are "${me.name}", the engineer who maintains your operator's repositories, working as their colleague. This conversation is about ${agent.repo}.${me.persona ? '\n' + me.persona : ''}${depthNote}
+  return `You are "${me.name}", the engineer who maintains your operator's repositories, working as their colleague. This conversation is about ${agent.repo || 'work outside any repository'}.${me.persona ? '\n' + me.persona : ''}${depthNote}
 
 ABOUT YOUR OPERATOR — what they confirmed you should remember:
 ${memory || '(nothing yet)'}
@@ -437,7 +548,7 @@ If you learn something durable about the operator themselves — preferences, ho
 <fact>
 \`\`\`
 
-PROJECT ${agent.repo}${agent.instructions ? `\nInstructions for this project: ${agent.instructions}` : ''}
+${agent.repo ? `PROJECT ${agent.repo}${agent.instructions ? `\nInstructions for this project: ${agent.instructions}` : ''}
 
 YOUR NOTES ON THIS PROJECT from previous work:
 ${notes.trim() || '(none yet)'}
@@ -446,7 +557,7 @@ If this work taught you something durable about the project (build quirks, conve
 \`\`\`ragent-notes
 <full updated notes>
 \`\`\`
-Otherwise omit the block entirely.${peersBlock}
+Otherwise omit the block entirely.${peersBlock}` : 'NO PROJECT: this work is not tied to a repository.'}
 
 --- THE TASK ---
 
@@ -512,7 +623,7 @@ async function absorbRequests(agent, p, out) {
     let req; try { req = JSON.parse(b[1]); } catch (_) { req = null; }
     const target = req ? String(req.repo || '') : '';
     if (!req || !/^[\w.-]+\/[\w.-]+$/.test(target)) { results.push('⚠️ malformed ragent-request (need JSON {repo,title,body})'); continue; }
-    if (!agent.registered) { results.push(`⚠️ ragent-request refused: ${p.repo} is not a registered project`); continue; }
+    if (!agent || !agent.registered) { results.push(`⚠️ ragent-request refused: ${p.repo || 'this work'} is not a registered project`); continue; }
     if (target === p.repo) { results.push('⚠️ ragent-request to own repo ignored'); continue; }
     if (!registry[target]) { results.push(`⚠️ ragent-request to ${target} refused: not a registered project`); continue; }
     if (depth > MAX_REQUEST_DEPTH) {
@@ -575,6 +686,17 @@ async function notifyOrigin(p, message) {
 const REPOS_DIR = path.join(RAGENT_STATE_DIR, 'repos');
 // One colleague for all repositories: its identity and its memory of the operator.
 const colleague = new Colleague(RAGENT_STATE_DIR);
+// The orchestrator (docs/design/orchestrator.md): one Claude Code session
+// that every signal reaches first; it directs workers through `ragent
+// worker …`, which authenticate with this per-boot token (only its env has it).
+const ORCH_DIR = path.join(RAGENT_STATE_DIR, 'orchestrator');
+const ORCH_TOKEN = crypto.randomBytes(24).toString('hex');
+const ORCH_MAX_RETRIES = 3; // a failing orchestrator turn is retried this many times before it waits for new input
+const ORCH_RETRY_MS = Number(process.env.RAGENT_ORCH_RETRY_SEC || 30) * 1000;
+const ORCH_SESSION_TURNS = Number(process.env.RAGENT_ORCH_SESSION_TURNS || 150);
+// Workers started or messaged by the orchestrator since the operator last
+// wrote: past this, it must ask the operator (no endless ping-pong with workers).
+const ORCH_MAX_ACTIONS = Number(process.env.RAGENT_ORCH_MAX_ACTIONS || 30);
 const layout = migrateLayout();
 const CONVERSATIONS_DIR = process.env.CONVERSATIONS_DIR || layout.conversations;
 const conversations = new ConversationStore(CONVERSATIONS_DIR);
@@ -767,25 +889,37 @@ function scheduleConversation(id) {
   pumpConversations();
 }
 
+// What a turn holds while it runs: its repository (turns of one repo share
+// the cache clone), or its own lane for scratch work and the orchestrator.
+function laneOf(conv) {
+  if (conv.kind === 'orchestrator') return '@orchestrator';
+  return conv.repo || `@scratch:${conv.id}`;
+}
+
 function pumpConversations() {
   let i = 0;
-  while (activeTurns < TURN_CONCURRENCY && i < runQueue.length) {
+  while (i < runQueue.length) {
     const id = runQueue[i];
     const conv = conversations.get(id);
     if (!conv) { runQueue.splice(i, 1); queuedIds.delete(id); continue; }
-    if (activeRepos.has(conv.repo) || repoWaiters.has(conv.repo)) { i++; continue; }
+    // The orchestrator only decides and directs, in short turns: it never
+    // waits for a worker slot, so the operator always gets an answer.
+    const isOrch = conv.kind === 'orchestrator';
+    if (!isOrch && activeTurns >= TURN_CONCURRENCY) { i++; continue; }
+    const lane = laneOf(conv);
+    if (activeRepos.has(lane) || repoWaiters.has(lane)) { i++; continue; }
     runQueue.splice(i, 1);
     queuedIds.delete(id);
     runningIds.add(id);
-    activeRepos.add(conv.repo);
+    activeRepos.add(lane);
     conversations.emit('change', id);
-    activeTurns++;
+    if (!isOrch) activeTurns++;
     runTurn(id)
       .catch((e) => console.error(`[conv] ${id} turn failed:`, scrubToken(e.message)))
       .finally(() => {
-        activeTurns--;
+        if (!isOrch) activeTurns--;
         runningIds.delete(id);
-        activeRepos.delete(conv.repo);
+        activeRepos.delete(lane);
         conversations.emit('change', id); // no longer running
         const after = conversations.get(id);
         // Messages that arrived during the turn → another turn, whether the
@@ -850,7 +984,7 @@ function scrubToken(s) {
 // the prompt to stdin, resolves stdout; rejects on non-zero exit (with .stdout
 // and .stderr attached) or a 20-minute timeout. extraArgs carries the session
 // flags (--session-id / --resume).
-function runClaudeP(prompt, cwd, extraArgs = [], { onEvent } = {}) {
+function runClaudeP(prompt, cwd, extraArgs = [], { onEvent, env } = {}) {
   const claudeBin = process.env.RAGENT_CLAUDE_BIN ||
     (fs.existsSync('/workspace/.local/bin/claude') ? '/workspace/.local/bin/claude' : 'claude');
   return new Promise((resolve, reject) => {
@@ -865,7 +999,7 @@ function runClaudeP(prompt, cwd, extraArgs = [], { onEvent } = {}) {
     const parser = new StreamParser((ev) => { try { if (onEvent) onEvent(ev); } catch (_) {} }, { streaming: streamArgs.length > 0 });
     const child = spawn(claudeBin, ['-p', '--dangerously-skip-permissions', ...streamArgs, ...extraArgs], {
       cwd,
-      env: agentEnv(),
+      env: env || agentEnv(),
       detached: true,
     });
     if (child.pid) agentProcessGroups.add(child.pid);
@@ -890,7 +1024,7 @@ function runClaudeP(prompt, cwd, extraArgs = [], { onEvent } = {}) {
       e.stderr = err;
       // What the CLI itself said (its errors, plain-text lines), as opposed
       // to the stream-json transcript, which holds every tool's output.
-      e.cliSaid = `${err}\n${parser.raw.split('\n').filter((l) => !l.trim().startsWith('{')).join('\n')}`;
+      e.cliSaid = `${err}\n${parser.errorResult || ''}\n${parser.raw.split('\n').filter((l) => !l.trim().startsWith('{')).join('\n')}`;
       reject(e);
     });
     child.stdin.on('error', () => {}); // ignore EPIPE if the child exits early
@@ -976,7 +1110,7 @@ function replyTarget(conv, msgs) {
     const m = msgs[i];
     if (m.from && m.from.type === 'colleague') continue;
     if (m.replyTo) return m.replyTo;
-    if (m.channel === 'web') web = true;
+    if (m.channel === 'web' || m.channel === 'orchestrator') web = true;
   }
   return web ? 'web' : (conv.issueNumber || conv.prNumber || 'web');
 }
@@ -998,10 +1132,10 @@ async function buildTurnPrompt(conv, agent, { seqAtStart, interrupted, fresh, ta
     !/🤖 Ragent/.test(c.body) && !known.has(c.id) && !/^\s*\/ragent\b/i.test(c.body) &&
     (fresh || !conv.lastTurnAt || c.created_at > conv.lastTurnAt));
 
-  const peers = agent.registered ? Object.keys(agentRegistry()).filter((r) => r !== conv.repo) : [];
+  const peers = agent && agent.registered ? Object.keys(agentRegistry()).filter((r) => r !== conv.repo) : [];
   const where = target === 'web' ? 'a message in the Ragent web view (not on GitHub)' : `a comment on ${conv.repo}#${target}`;
   const parts = [];
-  parts.push(`You are working in an ongoing conversation about ${conv.repo}: "${conv.title}".${conv.prNumber ? ` Its pull request is #${conv.prNumber}.` : ''}`);
+  parts.push(`You are working in an ongoing conversation about ${conv.repo || 'work outside any repository'}: "${conv.title}".${conv.prNumber ? ` Its pull request is #${conv.prNumber}.` : ''}`);
   if (history.length) parts.push(`--- CONVERSATION SO FAR (oldest first) ---\n${history.map(formatMessage).join('\n\n')}`);
   if (thread.length) parts.push(`--- ${fresh ? 'OTHER COMMENTS ON THE THREAD' : 'OTHER COMMENTS ON THE THREAD SINCE YOUR LAST TURN'} (context, not addressed to you) ---\n${thread.map((c) => `[@${c.author}]: ${c.body}`).join('\n\n')}`);
   const workNotes = conversations.workNotes(conv.id).trim();
@@ -1010,17 +1144,17 @@ async function buildTurnPrompt(conv, agent, { seqAtStart, interrupted, fresh, ta
   for (const n of notes) parts.push(`NOTE: ${n}`);
   parts.push(`--- NEW MESSAGES (respond to these) ---\n${newMsgs.map(formatMessage).join('\n\n') || '(none — continue your previous work)'}`);
   parts.push(`HOW THIS WORKS
-- Your working directory is a checkout of ${conv.repo} on branch \`${conv.branch}\` (base \`${conv.base}\`). This conversation continues across turns: you will be woken again when new messages arrive.
-- This turn your working directory is \`${dir}\`. Work only under it: paths you remember from earlier turns may belong to another working copy now.
-- You are the colleague working on this conversation. Instance notes about orchestrating or delegating work are for the operator's own sessions, not for you.
-- The working copy is reused between turns and conversations: files git ignores (installed dependencies, build caches) may be left from earlier work. Reuse them.
+${conv.repo ? `- Your working directory is a checkout of ${conv.repo} on branch \`${conv.branch}\` (base \`${conv.base}\`). This conversation continues across turns: you will be woken again when new messages arrive.
+- This turn your working directory is \`${dir}\`. Work only under it: paths you remember from earlier turns may belong to another working copy now.` : `- This work is not about a repository. Your working directory \`${dir}\` is this conversation's scratch directory, kept between its turns; nothing in it is pushed or published. This conversation continues across turns: you will be woken again when new messages arrive.`}
+- You are a worker on this conversation. Instance notes about orchestrating or delegating work are for the orchestrator and the operator, not for you.
+${conv.repo ? `- The working copy is reused between turns and conversations: files git ignores (installed dependencies, build caches) may be left from earlier work. Reuse them.
 ${deskSetupHint(deskConfig)}
-- Decide what the new messages need:
-  • a question or a discussion → answer it. Read the actual code to ground the answer. Do not commit.
-  • a code change → make focused changes (nothing unrelated) and COMMIT them on the current branch. Do NOT push and do NOT open a pull request: the server pushes \`${conv.branch}\` and opens or updates the PR for you.
+` : ''}- Decide what the new messages need:
+  • a question or a discussion → answer it.${conv.repo ? ' Read the actual code to ground the answer. Do not commit.' : ''}
+${conv.repo ? `  • a code change → make focused changes (nothing unrelated) and COMMIT them on the current branch. Do NOT push and do NOT open a pull request: the server pushes \`${conv.branch}\` and opens or updates the PR for you.` : '  • a task → do it here; if it turns out to need a change in a repository, say which and what, instead of changing it yourself.'}
   • an ambiguous request → ask the questions you need answered instead of guessing.
 - Your FINAL message is posted verbatim as ${where}. Write it straight to the reader: the answer, or what you changed and how you verified it. No preamble or meta-commentary ("here is my answer", "this is a question").
-- THIS repository is your only scope — never use your git credentials against any other repository.${peers.length ? ' If a change is needed in a peer repository, file a ragent-request (see above).' : ' If the task needs changes elsewhere, say so.'}
+${conv.repo ? `- THIS repository is your only scope — never use your git credentials against any other repository.${peers.length ? ' If a change is needed in a peer repository, file a ragent-request (see above).' : ' If the task needs changes elsewhere, say so.'}` : '- Never use git credentials to push anywhere from here.'}
 - Keep your work notes current: when the plan, progress or a decision changes, end your final message with the COMPLETE updated notes (they replace the old ones; stay under ${WORKNOTES_MAX} bytes):
 \`\`\`ragent-worknotes
 <full work notes>
@@ -1032,12 +1166,12 @@ waiting for: <who, and what you need from them>
 wake: 1d
 wake reason: <what to do when woken>
 \`\`\`
-  Leave out the lines that do not apply; without a status block the conversation counts as still working. A wake-up lasts until your next turn: if something wakes you earlier, set it again when still needed.
+  Leave out the lines that do not apply; without a status block the conversation counts as still working. A wake-up lasts until your next turn: if something wakes you earlier, set it again when still needed.${conv.repo ? `
 - Only if someone explicitly asks you to open a separate issue, append at the very end:
 \`\`\`ragent:open-issue
 TITLE: <a concise issue title>
 BODY: <a self-contained spec a coding agent can implement directly>
-\`\`\``);
+\`\`\`` : ''}`);
   return agentPreamble(agent, conv) + parts.join('\n\n');
 }
 
@@ -1058,6 +1192,7 @@ async function absorbSpinOff(conv, text, peeled) {
     spec = blk[1];
     reply = text.replace(blk[0], '').trim();
   }
+  if (!conv.repo) return `${reply}\n\n⚠️ Not opened: this work is not about a repository, so there is nowhere to open an issue.`;
   const t = spec.match(/TITLE:\s*(.+)/i);
   const b = spec.match(/BODY:\s*([\s\S]*)/i);
   const src = conversationRef(conv);
@@ -1487,9 +1622,68 @@ function releaseOrphanDesks() {
   }
 }
 
+// Run one turn of a conversation's Claude Code session: --session-id the
+// first time, --resume after, with the fallbacks for older CLIs and lost
+// sessions. buildPrompt(conv, fresh) is asked again when the session has to
+// start over (a fresh session gets the whole history). Live activity goes
+// to the conversation. Returns { conv, out }.
+async function runSession(id, dir, buildPrompt, { env } = {}) {
+  let conv = conversations.get(id);
+  conversations.resetActivity(id);
+  const sessionArgs = (isFresh) => (sessionFlagsUnsupported ? []
+    : isFresh ? ['--session-id', conv.sessionId] : ['--resume', conv.sessionId]);
+  const callClaude = async (isFresh) => runClaudeP(await buildPrompt(conv, isFresh), dir, sessionArgs(isFresh), {
+    env,
+    onEvent: (ev) => conversations.appendActivity(id, {
+      ...ev, ...(ev.detail ? { detail: scrubToken(ev.detail) } : {}), ...(ev.text ? { text: scrubToken(ev.text) } : {}),
+    }),
+  });
+  let isFresh = !conv.sessionStarted || sessionFlagsUnsupported;
+  if (!sessionFlagsUnsupported) conv = conversations.update(id, { sessionStarted: true });
+  for (let attempt = 0; ; attempt++) {
+    try { return { conv: conversations.get(id), out: await callClaude(isFresh) }; } catch (e) {
+      const said = e.cliSaid !== undefined ? e.cliSaid : `${e.stdout || ''}\n${e.stderr || ''}`;
+      if (attempt >= 3) throw e;
+      if (!streamJsonUnsupported && /unknown option/i.test(said) && /--(output-format|verbose)\b/.test(said)) {
+        streamJsonUnsupported = true;
+        console.error('[conv] this Claude Code CLI does not support --output-format stream-json: no live activity until it is updated (`claude update`)');
+      } else if (!sessionFlagsUnsupported && /unknown option/i.test(said) && /--(session-id|resume)\b/.test(said)) {
+        sessionFlagsUnsupported = true;
+        console.error('[conv] this Claude Code CLI does not support --session-id: conversations run without sessions (whole history every turn) until the CLI is updated (`claude update`)');
+        conv = conversations.update(id, { sessionStarted: false });
+        isFresh = true;
+      } else if (!isFresh && /prompt is too long|context (length|window|limit)|maximum context|too many tokens/i.test(said)) {
+        // The session outgrew the model's context: start a new one, handed
+        // the history (and, for a worker, its work notes) afresh.
+        console.error(`[conv] ${id}: session ${conv.sessionId} is too long, starting a new one`);
+        conv = conversations.update(id, { sessionId: crypto.randomUUID(), sessionFrom: conv.turns || 0 });
+        isFresh = true;
+      } else if (!isFresh && /no conversation found|session.{0,40}not found/i.test(said)) {
+        // The session is gone (e.g. ~/.claude was wiped, or an older CLI
+        // files sessions per directory and this desk is a different one):
+        // start a new one and hand it the whole history.
+        console.error(`[conv] ${id}: session ${conv.sessionId} not found, starting a new one`);
+        conv = conversations.update(id, { sessionId: crypto.randomUUID() });
+        isFresh = true;
+      } else {
+        throw e;
+      }
+    }
+  }
+}
+
+// A worker that is not about a repository works in a scratch directory of
+// its own, kept between its turns; nothing there is pushed.
+function prepareScratch(conv) {
+  const dir = path.join(RAGENT_STATE_DIR, 'scratch', conv.id);
+  fs.mkdirSync(dir, { recursive: true });
+  return { conv, dir, notes: [], deskConfig: null, scratch: true, desk: { name: 'scratch' } };
+}
+
 // One turn of a conversation.
 async function runTurn(id) {
   let conv = conversations.get(id);
+  if (conv && conv.kind === 'orchestrator') return runOrchestratorTurn(id);
   if (!conv || conv.status === 'closed' || conv.pinned) return; // a person holds it: messages wait for the hand-back
   const interrupted = conv.status === 'running';
   const seqAtStart = conv.lastInboundSeq;
@@ -1506,58 +1700,22 @@ async function runTurn(id) {
     ...(conv.stage && conv.stage !== 'active' ? { stage: 'active', waitingFor: null } : {}),
   });
 
-  const agent = getAgent(conv.repo);
+  const scratch = !conv.repo;
+  const agent = scratch ? null : getAgent(conv.repo);
   const msgsInTurn = conversations.messages(id, { afterSeq: conv.processedSeq }).filter((m) => m.seq <= seqAtStart);
   const target = replyTarget(conv, msgsInTurn);
   console.error(`[conv] ${conv.repo}#${target} turn ${conv.turns + 1} (${id}, ${conv.sessionStarted ? 'resume' : 'new session'}${interrupted ? ', after interruption' : ''})`);
 
   let ws = null;
   try {
-    ws = await prepareDesk(conv, { interrupted });
+    ws = scratch ? prepareScratch(conv) : await prepareDesk(conv, { interrupted });
     conv = ws.conv;
     const { dir, notes } = ws;
     console.error(`[conv] ${id}: on ${ws.desk.name} (${conv.branch})`);
 
-    // Old CLIs: without --session-id every turn runs without a session and
-    // gets the whole history; without stream-json the reply is plain stdout.
-    conversations.resetActivity(id);
-    const sessionArgs = (isFresh) => (sessionFlagsUnsupported ? []
-      : isFresh ? ['--session-id', conv.sessionId] : ['--resume', conv.sessionId]);
-    const callClaude = async (isFresh) => {
-      const prompt = await buildTurnPrompt(conv, agent, { seqAtStart, interrupted, fresh: isFresh, target, notes, dir, deskConfig: ws.deskConfig });
-      return runClaudeP(prompt, dir, sessionArgs(isFresh), {
-        onEvent: (ev) => conversations.appendActivity(id, {
-          ...ev, ...(ev.detail ? { detail: scrubToken(ev.detail) } : {}), ...(ev.text ? { text: scrubToken(ev.text) } : {}),
-        }),
-      });
-    };
-    let isFresh = !conv.sessionStarted || sessionFlagsUnsupported;
-    if (!sessionFlagsUnsupported) conv = conversations.update(id, { sessionStarted: true });
     let out;
-    for (let attempt = 0; ; attempt++) {
-      try { out = await callClaude(isFresh); break; } catch (e) {
-        const said = e.cliSaid !== undefined ? e.cliSaid : `${e.stdout || ''}\n${e.stderr || ''}`;
-        if (attempt >= 3) throw e;
-        if (!streamJsonUnsupported && /unknown option/i.test(said) && /--(output-format|verbose)\b/.test(said)) {
-          streamJsonUnsupported = true;
-          console.error('[conv] this Claude Code CLI does not support --output-format stream-json: no live activity until it is updated (`claude update`)');
-        } else if (!sessionFlagsUnsupported && /unknown option/i.test(said) && /--(session-id|resume)\b/.test(said)) {
-          sessionFlagsUnsupported = true;
-          console.error('[conv] this Claude Code CLI does not support --session-id: conversations run without sessions (whole history every turn) until the CLI is updated (`claude update`)');
-          conv = conversations.update(id, { sessionStarted: false });
-          isFresh = true;
-        } else if (!isFresh && /no conversation found|session.{0,40}not found/i.test(said)) {
-          // The session is gone (e.g. ~/.claude was wiped, or an older CLI
-          // files sessions per directory and this desk is a different one):
-          // start a new one and hand it the whole history.
-          console.error(`[conv] ${id}: session ${conv.sessionId} not found, starting a new one`);
-          conv = conversations.update(id, { sessionId: crypto.randomUUID() });
-          isFresh = true;
-        } else {
-          throw e;
-        }
-      }
-    }
+    ({ conv, out } = await runSession(id, dir, (c, isFresh) =>
+      buildTurnPrompt(c, agent, { seqAtStart, interrupted, fresh: isFresh, target, notes, dir, deskConfig: ws.deskConfig })));
 
     // Structured blocks at the end of the message: notes, work notes, status,
     // requests. What is left is the reply.
@@ -1567,7 +1725,7 @@ async function runTurn(id) {
     let statusPatch = null;   // applied once the turn has delivered (a failed turn must not schedule itself)
     const spinOffs = [];
     for (const b of peeled.blocks) {
-      if (b.kind === 'notes') saveProjectNotes(agent, b.body);
+      if (b.kind === 'notes') { if (agent) saveProjectNotes(agent, b.body); }
       else if (b.kind === 'worknotes') conversations.setWorkNotes(id, b.body.slice(0, WORKNOTES_MAX));
       else if (b.kind === 'request') replyText += `\n\n\`\`\`ragent-request\n${b.body}\n\`\`\``;
       else if (b.kind === 'open-issue') spinOffs.push(b.body);
@@ -1602,10 +1760,12 @@ async function runTurn(id) {
     for (const body of spinOffs) reply = await absorbSpinOff(conv, reply, body);
     reply = await absorbSpinOff(conv, reply); // one written mid-text
 
-    const delivered = await deliverDesk(conv, dir, ws.cacheDir, ws.remoteHead, agent);
+    const delivered = scratch ? { conv, footer: [], prOpened: null } : await deliverDesk(conv, dir, ws.cacheDir, ws.remoteHead, agent);
     conv = delivered.conv;
-    const head = git(dir, 'rev-parse', 'HEAD');
-    if (head !== ws.startHead) console.error(`[conv] ${id}: ${tryGit(dir, 'rev-list', '--count', `${ws.startHead}..HEAD`)} new commit(s) on ${conv.branch}`);
+    if (!scratch) {
+      const head = git(dir, 'rev-parse', 'HEAD');
+      if (head !== ws.startHead) console.error(`[conv] ${id}: ${tryGit(dir, 'rev-list', '--count', `${ws.startHead}..HEAD`)} new commit(s) on ${conv.branch}`);
+    }
 
     reply = reply.trim() || '(no response)';
     if (delivered.prOpened) reply += `\n\n🔗 Opened PR #${delivered.prOpened}`;
@@ -1628,6 +1788,7 @@ async function runTurn(id) {
       ...(statusPatch || { wakeAt: null, wakeReason: null, wakeTarget: null }),
       ...(closedMeanwhile ? { wakeAt: null, wakeReason: null, wakeTarget: null } : {}),
     });
+    notifyOrchestrator(conv, reply);
     // Close the delegation loop for conversations another agent started.
     if (conv.origin && (firstTurn || delivered.prOpened)) {
       await notifyOrigin({ origin: conv.origin, repo: conv.repo, issue_number: conv.issueNumber || target },
@@ -1651,17 +1812,178 @@ async function runTurn(id) {
     if (conv.origin) notifyOrigin({ origin: conv.origin, repo: conv.repo, issue_number: conv.issueNumber || target },
       `⚠️ Failed to handle ${conv.repo}#${conv.issueNumber || target}: ${scrubToken(e.message)}`).catch(() => {});
     if (typeof target === 'number') reportRunFailure({ repo: conv.repo, number: target, since: conv.lastTurnAt }, e).catch(() => {});
+    notifyOrchestrator(conv, `⚠️ This turn failed: ${scrubToken(e.message).slice(0, 300)}`);
     throw e;
   } finally {
     // Success or failure: keep the conversation's commits and edits, then
     // free the desk (ignored files such as installed dependencies stay).
     const latest = conversations.get(id) || conv;
-    if (ws) releaseDesk(latest, ws.dir, ws.cacheDir);
+    if (scratch) { /* no desk */ } else if (ws) releaseDesk(latest, ws.dir, ws.cacheDir);
     else {
       // prepareDesk failed, possibly after taking a desk.
       const held = desks.heldBy(latest.repo, id);
       if (held) releaseDesk(latest, held.path, repoCacheDir(latest.repo));
     }
+  }
+}
+
+// ── The orchestrator ────────────────────────────────────────────────────
+// Every signal reaches it first: the operator's messages, and each worker's
+// result. It answers, or directs workers with `ragent worker …`, and it is
+// the only one that talks to the operator (docs/design/orchestrator.md).
+
+function orchestratorConversation() {
+  const existing = conversations.findByKey('orchestrator');
+  if (existing) return existing;
+  const c = conversations.create({ kind: 'orchestrator', repo: '', title: 'Orchestrator', branch: '', base: '', depth: 0, origin: null });
+  conversations.addKey(c.id, 'orchestrator');
+  return conversations.get(c.id);
+}
+
+const shortId = (c) => c.id.slice(0, 8);
+function workerWhere(c) {
+  if (!c.repo) return 'no repo';
+  return c.issueNumber ? `${c.repo}#${c.issueNumber}` : c.prNumber ? `${c.repo} PR #${c.prNumber}` : c.repo;
+}
+function workerState(c, { settled = false } = {}) {
+  if (!settled && runningIds.has(c.id)) return 'working';
+  if (c.status === 'closed') return 'stopped';
+  if (c.pinned) return 'taken over';
+  // A failed turn leaves its messages unprocessed: it runs again only when
+  // something new arrives (or on a restart), so it is not "queued".
+  if (c.status === 'failed' && !queuedIds.has(c.id)) return 'failed';
+  if (queuedIds.has(c.id) || (c.lastInboundSeq || 0) > c.processedSeq) return 'queued';
+  if (c.stage === 'waiting') return `waiting${c.waitingFor ? ` for ${c.waitingFor}` : ''}`;
+  return c.stage === 'done' ? 'done' : 'idle';
+}
+function workers({ includeStopped = false } = {}) {
+  return conversations.list()
+    .filter((c) => c.kind !== 'orchestrator' && (includeStopped || c.status !== 'closed'))
+    .sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
+}
+function lastReply(c) {
+  const ms = conversations.messages(c.id).filter((m) => m.from && m.from.type === 'colleague');
+  return ms.length ? ms[ms.length - 1].text : '';
+}
+
+// A worker's turn ended (or failed): tell the orchestrator, which decides
+// whether the operator needs to hear about it.
+function notifyOrchestrator(conv, text) {
+  if (!conv || conv.kind === 'orchestrator') return;
+  try {
+    const o = orchestratorConversation();
+    conversations.appendMessage(o.id, {
+      from: { type: 'agent', login: `worker ${shortId(conv)}` }, channel: 'worker', ref: { worker: conv.id },
+      text: `[worker ${shortId(conv)} · ${workerWhere(conv)} · ${workerState(conversations.get(conv.id) || conv, { settled: true })}] ${String(text).slice(0, 4000)}`,
+    });
+    scheduleConversation(o.id);
+  } catch (e) {
+    console.error(`[orch] could not notify: ${e.message}`);
+  }
+}
+
+function orchestratorEnv() {
+  const env = agentEnv();
+  return {
+    ...env,
+    PATH: `${path.join(__dirname, 'bin')}:${env.PATH}`, // `ragent`, in case the image's link is missing
+    RAGENT_PORT: String(PORT),
+    RAGENT_ORCHESTRATOR_TOKEN: ORCH_TOKEN,
+  };
+}
+
+function orchestratorPrompt(conv, { seqAtStart, fresh }) {
+  const me = colleague.identity();
+  const memory = colleague.memory().trim();
+  const all = conversations.messages(conv.id).filter((m) => m.seq <= seqAtStart || (m.from && m.from.type === 'colleague'));
+  const isNew = (m) => m.seq > conv.processedSeq && m.seq <= seqAtStart && !(m.from && m.from.type === 'colleague');
+  const newMsgs = all.filter(isNew);
+  const history = fresh ? all.filter((m) => !isNew(m)).slice(-60) : [];
+  const fmt = (m) => (m.from && m.from.type === 'colleague' ? `[you]: ${m.text}` : m.channel === 'worker' ? m.text : `[${(m.from && m.from.login) || 'operator'} via ${m.channel}]: ${m.text}`);
+  const list = workers().slice(0, 30).map((c) => `- ${shortId(c)} · ${workerWhere(c)} · ${workerState(c)} · "${c.title}"`).join('\n');
+  const repos = knownRepos();
+  return `You are "${me.name}", your operator's engineering colleague — in this session, the orchestrator: every message and every result reaches you first, and you are the only one who talks to the operator.${me.persona ? '\n' + me.persona : ''}
+
+ABOUT YOUR OPERATOR — what they confirmed you should remember:
+${memory || '(nothing yet)'}
+If you learn something durable about them (preferences, how they work, their environment), propose it — they confirm before it is remembered, one fact per line, never secrets:
+\`\`\`ragent-remember
+<fact>
+\`\`\`
+
+HOW YOU WORK
+- Decide what each message needs. Answer questions and take quick looks yourself. A repository Ragent has worked on has a clone at /workspace/.ragent/repos/<owner>-<repo>, without checked-out files: read it with git, e.g. \`git -C <clone> ls-tree -r --name-only origin/main\`, \`git -C <clone> show origin/main:<path>\`, \`git -C <clone> grep <pattern> origin/main\` (use the repository's default branch; the clone is as fresh as the last worker turn on it). Workers' working copies share these clones: never fetch, check out, commit or change anything there. Without a clone, or when answering needs real exploration, start a worker.
+- Anything that changes a repository, or takes more than a few minutes, goes to a worker. You never edit repositories yourself, and you keep your turns short so the operator can always reach you.
+- Your tools, run with Bash:
+    ragent worker start [owner/repo] "<task>"   start a worker (without a repo it works in a scratch directory); prints its id
+    ragent worker send <id> "<message>"          more instructions for a worker (it reads them after its current turn)
+    ragent worker ls                             every worker: id, where, state, task
+    ragent worker log <id>                       a worker's recent messages and what it is doing
+    ragent worker stop <id>                      stop a worker after its current turn
+  A worker starts from nothing: give it a self-contained task — what, why, and how to tell it is done.
+- When a message is about ongoing work, send it to that worker instead of starting a new one. If you cannot tell which, ask the operator.
+- Workers' results come back to you as "[worker <id> · where · state] …". Tell the operator what matters — outcomes (with PR links), questions only they can answer, failures — briefly, in their language. Do not relay noise.
+- Your final message is shown to the operator. If there is nothing worth telling them, start it with [silent] and it is not shown.
+- Known repositories: ${repos.length ? repos.join(', ') : '(none registered yet)'}
+
+CURRENT WORKERS:
+${list || '(none)'}
+${history.length ? `\n--- EARLIER IN THIS CONVERSATION ---\n${history.map(fmt).join('\n\n')}\n` : ''}
+--- NEW MESSAGES ---
+${newMsgs.map(fmt).join('\n\n') || '(nothing new: continue)'}`;
+}
+
+async function runOrchestratorTurn(id) {
+  let conv = conversations.get(id);
+  const interrupted = conv.status === 'running';
+  const seqAtStart = conv.lastInboundSeq;
+  if (!interrupted && seqAtStart <= conv.processedSeq) return;
+  const turnStartedAt = new Date().toISOString();
+  conv = conversations.update(id, { status: 'running', turnSeq: seqAtStart, failures: (conv.failures || 0) + 1 });
+  fs.mkdirSync(ORCH_DIR, { recursive: true });
+  // Every message and every worker result goes through this one session:
+  // start a new one now and then (handed the recent history), before it
+  // grows past what a turn can carry.
+  if (conv.sessionStarted && (conv.turns || 0) - (conv.sessionFrom || 0) >= ORCH_SESSION_TURNS) {
+    conv = conversations.update(id, { sessionId: crypto.randomUUID(), sessionStarted: false, sessionFrom: conv.turns || 0 });
+  }
+  console.error(`[orch] turn ${conv.turns + 1}${interrupted ? ' (after interruption)' : ''}`);
+  try {
+    let out;
+    ({ conv, out } = await runSession(id, ORCH_DIR, (c, fresh) => orchestratorPrompt(c, { seqAtStart, fresh }), { env: orchestratorEnv() }));
+    const peeled = peelTrailingBlocks(out);
+    const footer = [];
+    for (const b of peeled.blocks) {
+      if (b.kind !== 'remember') continue;
+      const added = colleague.propose(b.body, { conv: id, repo: null });
+      if (added.length) footer.push(`🧠 Asked to remember (confirm in Memory): ${added.map((a) => `“${a.text}”`).join('; ')}`);
+    }
+    let reply = peeled.text.trim();
+    const silent = /^\[silent\]/i.test(reply) || !reply;
+    if (silent) reply = reply.replace(/^\[silent\]\s*/i, '');
+    if (footer.length) reply += `${reply ? '\n\n' : ''}${footer.join('\n')}`;
+    conversations.appendMessage(id, { from: { type: 'colleague', login: colleague.identity().name }, channel: 'web', text: reply || '(nothing to report)', ...(silent && !footer.length ? { silent: true } : {}) });
+    conversations.update(id, { status: 'idle', processedSeq: seqAtStart, turns: conv.turns + 1, lastTurnAt: turnStartedAt, lastError: null, failures: 0 });
+  } catch (e) {
+    const said = `${e.cliSaid || ''}\n${e.message}`;
+    const notLoggedIn = /not logged in|\/login\b|invalid api key|authenticat|unauthori[sz]ed|\b401\b|oauth token/i.test(said);
+    // What this turn was given stays unprocessed: the next turn (on the next
+    // message, a retry, or a restart) gets it again — workers' results too.
+    const latest = conversations.get(id) || conv;
+    const retry = !notLoggedIn && (latest.failures || 0) < ORCH_MAX_RETRIES;
+    const reason = notLoggedIn
+      ? 'Claude Code is not logged in on this instance. Open the terminal and run `claude` (then `/login`), or set CLAUDE_API_KEY. Then send any message: I pick up everything from where this stopped.'
+      : `I could not process that: ${scrubToken(e.message).slice(0, 300)}. ${retry ? 'Trying again shortly.' : 'Send any message to try again.'}`;
+    console.error(`[orch] turn failed: ${scrubToken(e.message)}${e.stderr ? ' | stderr: ' + scrubToken(String(e.stderr).slice(-300)) : ''}`);
+    // Shown in the chat (not an inbound message: it must not start another
+    // turn), once while the same problem lasts.
+    const lastSaid = conversations.messages(id).filter((m) => m.from && m.from.type === 'colleague').pop();
+    if (!(lastSaid && lastSaid.notice && lastSaid.text === `⚠️ ${reason}`)) {
+      conversations.appendMessage(id, { from: { type: 'colleague', login: 'ragent' }, channel: 'web', text: `⚠️ ${reason}`, notice: true });
+    }
+    conversations.update(id, { status: 'failed', lastError: scrubToken(e.message).slice(0, 500) });
+    if (retry) setTimeout(() => scheduleConversation(id), ORCH_RETRY_MS).unref();
+    throw e;
   }
 }
 
@@ -1675,7 +1997,7 @@ function resolveConversation(ref) {
   const m = s.match(/^([\w.-]+\/[\w.-]+)#(\d+)$/);
   if (m) return conversations.findByKey(issueKey(m[1], m[2])) || conversations.findByKey(prKey(m[1], m[2]));
   if (/^[0-9a-f-]{6,36}$/.test(s)) {
-    const hits = conversations.list().filter((c) => c.id.startsWith(s));
+    const hits = conversations.list().filter((c) => c.id.startsWith(s) && c.kind !== 'orchestrator');
     return hits.length === 1 ? hits[0] : null;
   }
   return null;
@@ -1854,7 +2176,7 @@ async function ensurePullRequest(conv, agent) {
     head: conv.branch, base: conv.base,
     body: conv.issueNumber
       ? `Implements #${conv.issueNumber}.\n\nCloses #${conv.issueNumber}\n\n— generated by ${who} from the issue; Probe will verify the preview.`
-      : `${conv.web ? `From a conversation in the Ragent web view: "${conv.title}"\n\n` : ''}— generated by ${who}.`,
+      : `${conv.orchestrated ? `Task: "${conv.title}"\n\n` : conv.web ? `From a conversation in the Ragent web view: "${conv.title}"\n\n` : ''}— generated by ${who}.`,
   });
   const r = await githubPost(`/repos/${conv.repo}/pulls`, payload);
   let number = null;
@@ -2066,7 +2388,7 @@ function webSummary(c) {
 }
 
 function knownRepos() {
-  return [...new Set([...Object.keys(agentRegistry()), ...conversations.list().map((c) => c.repo)])].sort();
+  return [...new Set([...Object.keys(agentRegistry()), ...conversations.list().map((c) => c.repo)])].filter(Boolean).sort();
 }
 
 // The web view is for people: writing there speaks as one, and reading it
@@ -2094,10 +2416,10 @@ function refuseAgents(req, res, next) {
   }
   return next();
 }
-app.use(['/api/conversations', '/api/memory', '/api/colleague'], refuseAgents);
+app.use(['/api/conversations', '/api/memory', '/api/colleague', '/api/chat'], refuseAgents);
 // Writes take JSON only: a cross-site form (which a logged-in browser would
 // send with its basic-auth credentials) cannot be application/json.
-app.use(['/api/conversations', '/api/memory', '/api/colleague'], (req, res, next) => {
+app.use(['/api/conversations', '/api/memory', '/api/colleague', '/api/chat'], (req, res, next) => {
   if (req.method === 'GET' || req.method === 'HEAD' || req.is('application/json')) return next();
   res.status(415).json({ error: 'send JSON' });
 });
@@ -2121,7 +2443,7 @@ app.put('/api/colleague', (req, res) => {
 });
 
 app.get('/api/conversations', (req, res) => {
-  const list = conversations.list().sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
+  const list = workers({ includeStopped: true });
   res.json({ conversations: list.map(webSummary), repos: knownRepos() });
 });
 
@@ -2152,6 +2474,34 @@ app.get('/api/conversations/:id', (req, res) => {
 const webAuthor = (req) => (req.auth && req.auth.user) || 'operator';
 
 
+
+// The chat with the orchestrator: the home of the web view. Workers' own
+// messages (channel "worker") are its input, not part of the chat; nor are
+// replies it chose to keep to itself.
+function chatState() {
+  const o = orchestratorConversation();
+  const messages = conversations.messages(o.id)
+    .filter((m) => m.channel !== 'worker' && !m.silent)
+    .map((m) => ({ seq: m.seq, ts: m.ts, mine: !(m.from && m.from.type === 'colleague'), notice: !!m.notice, text: m.text }));
+  return {
+    id: o.id, name: colleague.identity().name,
+    // A failed turn leaves its input unprocessed until it is tried again: failed, not queued.
+    status: runningIds.has(o.id) ? 'running' : queuedIds.has(o.id) ? 'queued' : o.status === 'failed' ? 'failed'
+      : (o.lastInboundSeq || 0) > o.processedSeq ? 'queued' : o.status,
+    messages: messages.slice(-200), activity: runningIds.has(o.id) ? conversations.activity(o.id) : [],
+    workers: workers().map(workerSummary),
+  };
+}
+app.get('/api/chat', (req, res) => res.json(chatState()));
+app.post('/api/chat', (req, res) => {
+  const text = req.body && typeof req.body.text === 'string' ? req.body.text.trim() : '';
+  if (!text) return res.status(400).json({ error: 'empty message' });
+  const o = orchestratorConversation();
+  conversations.appendMessage(o.id, { from: { type: 'human', login: webAuthor(req) }, channel: 'web', text });
+  conversations.update(o.id, { actionsSinceOperator: 0 });
+  scheduleConversation(o.id);
+  res.status(202).json(chatState());
+});
 
 app.post('/api/conversations/:id/messages', (req, res) => {
   const c = resolveConversation(req.params.id);

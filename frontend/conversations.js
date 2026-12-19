@@ -1,8 +1,9 @@
-// Ragent web view: conversations, their messages, the agent's live activity.
+// Ragent web view: the chat with the orchestrator (home), the workers it
+// directs with their messages and live activity, and the colleague's memory.
 // Plain DOM, no dependencies; everything from the server is rendered as text.
 (function () {
   const $ = (sel) => document.querySelector(sel);
-  const state = { list: [], repos: [], current: null, detail: null, mode: 'list' };
+  const state = { list: [], repos: [], current: null, detail: null, mode: 'chat', chat: null };
 
   function el(tag, attrs, ...children) {
     const e = document.createElement(tag);
@@ -40,6 +41,7 @@
   }
 
   function where(c) {
+    if (!c.repo) return 'no repo';
     if (c.issue) return `${c.repo}#${c.issue}`;
     if (c.pr) return `${c.repo}#${c.pr}`;
     return c.repo;
@@ -87,15 +89,20 @@
   function renderList() {
     const list = $('#list');
     list.replaceChildren();
+    const name = (state.chat && state.chat.name) || 'Ragent';
+    list.append(el('div', { class: `item chat${state.mode === 'chat' ? ' sel' : ''}`, onclick: () => openChat() },
+      el('div', { class: 'top' }, el('span', { class: 'title' }, `💬 ${name}`), state.chat ? chatBadge(state.chat) : null),
+      el('div', { class: 'sub' }, 'Tell it what you need; it puts workers on it and reports back')));
+    list.append(el('div', { class: 'group' }, 'Workers'));
     if (!state.list.length) {
-      list.append(el('div', { class: 'empty' }, 'No conversations yet. Label an issue, comment /ragent, or start one here.'));
+      list.append(el('div', { class: 'empty' }, 'No workers yet. They start when you ask for something in the chat, label an issue, or comment /ragent.'));
       return;
     }
     for (const c of state.list) {
       const last = c.last ? `${c.last.who === 'colleague' ? 'Ragent' : c.last.who}: ${c.last.text}` : '';
       list.append(el('div', { class: `item${state.current === c.id ? ' sel' : ''}`, onclick: () => open(c.id) },
         el('div', { class: 'top' }, el('span', { class: 'title' }, c.title || where(c)), badge(c)),
-        el('div', { class: 'sub' }, `${where(c)}${c.web ? ' · web' : ''} · ${ago(c.updatedAt)}${c.wakeAt ? ` · ⏰ ${when(c.wakeAt)}` : ''}`),
+        el('div', { class: 'sub' }, `${c.id.slice(0, 8)} · ${where(c)} · ${ago(c.updatedAt)}${c.wakeAt ? ` · ⏰ ${when(c.wakeAt)}` : ''}`),
         last ? el('div', { class: 'sub' }, last) : null));
     }
   }
@@ -136,9 +143,8 @@
     const meta = el('div', { class: 'meta' },
       c.issue ? el('span', {}, 'issue ', ghLink(c, c.issue)) : null,
       c.pr ? el('span', {}, 'PR ', ghLink(c, c.pr)) : null,
-      el('span', {}, 'branch ', el('code', {}, c.branch)),
-      c.web && !c.issue ? el('span', {}, 'started here') : null,
-      el('span', {}, 'take over: ', el('code', {}, `ragent take ${c.id.slice(0, 8)}`)),
+      c.branch ? el('span', {}, 'branch ', el('code', {}, c.branch)) : el('span', {}, 'no repository: works in a scratch directory'),
+      c.repo ? el('span', {}, 'take over: ', el('code', {}, `ragent take ${c.id.slice(0, 8)}`)) : null,
       c.wakeAt ? el('span', {}, `⏰ next check-in ${when(c.wakeAt)}${c.wakeReason ? ` — ${c.wakeReason}` : ''}`) : null,
       c.lastError && c.status === 'failed' ? el('span', { class: 'err' }, c.lastError) : null);
     const notesOpen = document.querySelector('#worknotes') ? document.querySelector('#worknotes').open : false;
@@ -172,7 +178,7 @@
     const send = el('button', { class: 'primary', onclick: () => submit(input, send) }, 'Send');
     input.addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) submit(input, send); });
     const composer = el('div', { class: 'composer' }, el('div', { style: 'flex:1' }, input,
-      el('div', { class: 'hint' }, c.pinned ? 'Taken over in the terminal: it reads this after you hand it back.' : 'Replies to messages sent here stay here. ⌘/Ctrl+Enter sends.')), send);
+      el('div', { class: 'hint' }, c.pinned ? 'Taken over in the terminal: it reads this after you hand it back.' : 'Write to this worker directly; usually the chat is enough. Replies stay here. ⌘/Ctrl+Enter sends.')), send);
 
     $('#pane').replaceChildren(head, t, composer);
     t.scrollTop = keepScroll !== null ? keepScroll : t.scrollHeight;
@@ -209,39 +215,91 @@
     button.disabled = false;
   }
 
+  // On a phone: back to the list. On a wide screen the list is always there.
   function back() {
     state.current = null;
     state.mode = 'list';
     history.replaceState(null, '', location.pathname);
     $('#main').classList.remove('detail');
-    $('#pane').replaceChildren(el('div', { class: 'empty' }, 'Pick a conversation, or start a new one.'));
     renderList();
   }
 
-  // ── new conversation ─────────────────────────────────────────────────
-  function newConversation() {
+  // ── the chat with the orchestrator ───────────────────────────────────
+  function chatBadge(ch) {
+    if (ch.status === 'running') return el('span', { class: 'badge running' }, 'thinking');
+    if (ch.status === 'queued') return el('span', { class: 'badge waiting' }, 'queued');
+    if (ch.status === 'failed') return el('span', { class: 'badge failed' }, 'failed');
+    const busy = ch.workers.filter((w) => w.state === 'working').length;
+    return busy ? el('span', { class: 'badge running' }, `${busy} working`) : null;
+  }
+
+  async function openChat() {
     state.current = null;
-    state.mode = 'new';
+    state.mode = 'chat';
+    if (location.hash) history.replaceState(null, '', location.pathname);
     $('#main').classList.add('detail');
     renderList();
-    const repo = el('select', {}, state.repos.map((r) => el('option', { value: r }, r)));
-    const text = el('textarea', { rows: 5, placeholder: 'What should it do? It can ask back, answer, or change code and open a PR.' });
-    const err = el('div', { class: 'err' });
-    const go = el('button', { class: 'primary', onclick: async () => {
-      if (!text.value.trim()) return;
-      go.disabled = true;
-      try {
-        const r = await api('POST', '/api/conversations', { repo: repo.value, text: text.value });
-        await loadList();
-        open(r.conversation.id);
-      } catch (e) { err.textContent = e.message; go.disabled = false; }
-    } }, 'Start');
-    const head = el('div', { class: 'head' }, el('div', { class: 'title' }, el('button', { class: 'back', onclick: back }, '‹'), 'New conversation'));
-    const body = state.repos.length
-      ? el('div', { class: 'newform' }, el('label', {}, 'Repository ', repo), text, el('div', {}, go), err)
-      : el('div', { class: 'empty' }, 'No repositories yet: register one in /workspace/agents/agents.json.');
-    $('#pane').replaceChildren(head, body);
-    text.focus();
+    await loadChat();
+  }
+
+  async function loadChat() {
+    let ch;
+    try { ch = await api('GET', '/api/chat'); } catch (e) {
+      if (state.mode === 'chat') $('#pane').replaceChildren(el('div', { class: 'empty' }, e.message));
+      return;
+    }
+    state.chat = ch;
+    if (state.mode === 'chat') renderChat();
+    renderList();
+  }
+
+  function renderChat() {
+    const ch = state.chat;
+    const thread = $('#thread');
+    const keepScroll = thread && thread.scrollHeight - thread.scrollTop - thread.clientHeight > 80 ? thread.scrollTop : null;
+    const head = el('div', { class: 'head' },
+      el('div', { class: 'title' }, el('button', { class: 'back', onclick: back }, '‹'), el('span', {}, ch.name), chatBadge(ch)),
+      el('div', { class: 'meta' }, el('span', {}, 'Your colleague: it answers, or puts workers on the task and tells you what came of it.')));
+    const t = el('div', { id: 'thread' });
+    if (!ch.messages.length) {
+      t.append(el('div', { class: 'chat-intro' },
+        'Say what you need — "add rate limiting to owner/repo", "why is CI red on owner/repo#12?", "what are you working on?". ',
+        'It works out what to do, starts workers for the real work (each with its own working copy), and reports back here. ',
+        `Repositories it knows: ${state.repos.length ? state.repos.join(', ') : 'none yet (it can still work on any repository the token can reach)'}.`));
+    }
+    for (const m of ch.messages) {
+      t.append(el('div', { class: `msg${m.mine ? ' mine' : ''}${m.notice ? ' notice' : ''}` },
+        el('div', { class: 'who' }, `${m.mine ? 'you' : m.notice ? 'Ragent' : ch.name} · ${ago(m.ts)}`),
+        el('div', { class: 'body' }, linkified(m.text))));
+    }
+    if (ch.status === 'running') t.append(activityBox({ status: 'running' }, ch.activity));
+
+    const prev = document.querySelector('#pane .composer textarea');
+    const draft = prev && prev.dataset.conv === 'chat'
+      ? { value: prev.value, focused: document.activeElement === prev, start: prev.selectionStart, end: prev.selectionEnd }
+      : null;
+    const input = el('textarea', { rows: 2, 'data-conv': 'chat', placeholder: 'What do you need?' });
+    if (draft) input.value = draft.value;
+    const send = el('button', { class: 'primary', onclick: () => submitChat(input, send) }, 'Send');
+    input.addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) submitChat(input, send); });
+    const composer = el('div', { class: 'composer' }, el('div', { style: 'flex:1' }, input,
+      el('div', { class: 'hint' }, '⌘/Ctrl+Enter sends. You can write while it works.')), send);
+    $('#pane').replaceChildren(head, t, composer);
+    t.scrollTop = keepScroll !== null ? keepScroll : t.scrollHeight;
+    // Focus when the chat opens on a wide screen, and keep it across live updates.
+    if (draft ? draft.focused : !prev && matchMedia('(min-width: 761px)').matches) { input.focus(); if (draft) input.setSelectionRange(draft.start, draft.end); }
+  }
+
+  async function submitChat(input, button) {
+    const text = input.value.trim();
+    if (!text) return;
+    button.disabled = true;
+    try {
+      state.chat = await api('POST', '/api/chat', { text });
+      input.value = '';
+      if (state.mode === 'chat') renderChat();
+    } catch (e) { alert(e.message); }
+    button.disabled = false;
   }
 
   // ── memory: what the colleague knows about you ──────────────────────
@@ -334,7 +392,7 @@
   }
 
   // ── live updates ─────────────────────────────────────────────────────
-  let listTimer = null, detailTimer = null;
+  let listTimer = null, detailTimer = null, chatTimer = null;
   function connect() {
     const es = new EventSource('/api/conversations/stream');
     es.onopen = () => $('#live').classList.add('on');
@@ -344,6 +402,7 @@
       clearTimeout(listTimer);
       listTimer = setTimeout(() => loadList().catch(() => {}), 300);
       if (id === state.current) { clearTimeout(detailTimer); detailTimer = setTimeout(() => loadDetail(), 300); }
+      if (state.chat && (id === state.chat.id || state.mode === 'chat')) { clearTimeout(chatTimer); chatTimer = setTimeout(() => loadChat(), 300); }
     });
     es.addEventListener('memory', () => {
       // Refresh the count; refresh the page only if nothing is being edited there.
@@ -354,6 +413,13 @@
     });
     es.addEventListener('activity', (e) => {
       const { id, ev } = JSON.parse(e.data);
+      if (state.mode === 'chat' && state.chat && id === state.chat.id) {
+        state.chat.activity.push(ev);
+        const ol = document.querySelector('#activity ol');
+        if (ol) { ol.append(activityItem(ev)); ol.scrollTop = ol.scrollHeight; }
+        else { clearTimeout(chatTimer); chatTimer = setTimeout(() => loadChat(), 100); }
+        return;
+      }
       if (id !== state.current || !state.detail) return;
       state.detail.activity.push(ev);
       const ol = document.querySelector('#activity ol');
@@ -362,9 +428,8 @@
     });
   }
 
-  $('#new-btn').addEventListener('click', newConversation);
   $('#memory-btn').addEventListener('click', openMemory);
-  const route = (h) => { if (h === 'memory') openMemory(); else if (h && h !== state.current) open(h); };
+  const route = (h) => { if (h === 'memory') openMemory(); else if (!h) openChat(); else if (h !== state.current) open(h); };
   window.addEventListener('hashchange', () => route(location.hash.slice(1)));
   loadMemoryCount();
   loadList().then(() => route(location.hash.slice(1))).catch((e) => {

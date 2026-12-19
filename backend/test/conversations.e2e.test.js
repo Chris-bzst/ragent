@@ -45,6 +45,7 @@ function mockGithub() {
       const p = u.pathname;
       const j = body ? JSON.parse(body) : {};
       let m;
+      if (p === '/repos/o/gone') return send(404, { message: 'Not Found' });
       if (req.method === 'GET' && /^\/repos\/[^/]+\/[^/]+$/.test(p)) return send(200, { default_branch: 'main' });
       if ((m = p.match(/^\/repos\/[^/]+\/[^/]+\/issues\/(\d+)\/comments$/))) {
         const n = Number(m[1]);
@@ -153,9 +154,13 @@ const ragentComment = (n, text, { pr = false, assoc = 'OWNER' } = {}) => ({
   comment: { id: commentSeq++, body: `/ragent ${text}`, author_association: assoc, user: { login: 'chris' } },
 });
 
-function stubCalls(world) {
-  try { return fs.readFileSync(path.join(world.home, 'stub-calls.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)); }
+// The workers' calls; the orchestrator's (each worker result reaches it) with { orchestrator: true }.
+function stubCalls(world, { orchestrator = false } = {}) {
+  let all = [];
+  try { all = fs.readFileSync(path.join(world.home, 'stub-calls.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)); }
   catch (_) { return []; }
+  const orchDir = path.join(world.ws, '.ragent', 'orchestrator');
+  return all.filter((c) => (c.cwd === orchDir) === orchestrator);
 }
 const repliesOn = (gh, n) => (gh.state.comments[n] || []).filter((c) => /🤖 Ragent/.test(c.body));
 const index = (world) => JSON.parse(fs.readFileSync(path.join(world.ws, '.ragent', 'conversations', 'index.json'), 'utf8'));
@@ -407,6 +412,9 @@ test('review regressions', async (t) => {
 
   // Keep last: once the server sees an old CLI it stops using sessions.
   await t.test('a CLI without --session-id degrades to session-less turns with the whole history', async () => {
+    // The orchestrator hears of every worker result: let it finish first, or
+    // it may be the one that finds the old CLI.
+    await orchestratorIdle(srv.port);
     fs.writeFileSync(path.join(world.home, 'stub-old-cli'), '');
     await webhook(srv.port, 'issues', labeled(20, 'old cli please'));
     await waitFor(() => repliesOn(gh, 20).length === 1, 'reply on #20');
@@ -431,6 +439,12 @@ function local(port, method, urlPath, body, headers = {}) {
   });
 }
 const enc = (n) => encodeURIComponent(`${REPO}#${n}`);
+const orchestratorIdle = async (port) => {
+  for (let i = 0; i < 2; i++) {
+    await waitFor(async () => !['running', 'queued'].includes((await local(port, 'GET', '/api/chat')).body.status), 'the orchestrator idle');
+    await sleep(300);
+  }
+};
 const callsFor = (world, n) => stubCalls(world).filter((c) => new RegExp(`(Issue|Thing) ${n}\\b|#${n}\\b`).test(c.prompt));
 
 test('desks: reuse and taking over', async (t) => {
@@ -1610,5 +1624,234 @@ test('PR #13 review regressions', async (t) => {
     assert.strictEqual(repliesOn(gh, 400).length, 1, 'no follow-up on the closed PR');
     const id = index(world)[`pr:${REPO}#400`];
     assert.strictEqual(meta(world, id).status, 'closed');
+  });
+});
+
+// ── The orchestrator (docs/design/orchestrator.md) ──────────────────────
+test('the orchestrator directs workers', async (t) => {
+  const gh = await mockGithub();
+  const world = makeWorld();
+  fs.mkdirSync(path.join(world.ws, 'agents'), { recursive: true });
+  fs.writeFileSync(path.join(world.ws, 'agents', 'agents.json'), JSON.stringify({ [REPO]: {}, 'o/gone': {} }));
+  const srv = await bootServer(world, gh, { RAGENT_CONCURRENCY: '2', RAGENT_ORCH_RETRY_SEC: '1', RAGENT_ORCH_MAX_ACTIONS: '3' });
+  t.after(async () => { await srv.kill(); gh.server.close(); });
+  const chat = async () => (await local(srv.port, 'GET', '/api/chat')).body;
+  const say = async (text) => {
+    const before = (await chat()).messages.filter((m) => !m.mine).length;
+    const r = await local(srv.port, 'POST', '/api/chat', { text });
+    assert.strictEqual(r.status, 202);
+    return before;
+  };
+  const answers = async () => (await chat()).messages.filter((m) => !m.mine);
+  const waitAnswers = (n, what) => waitFor(async () => (await answers()).length >= n && (await answers()), what);
+  const orchCalls = () => stubCalls(world, { orchestrator: true });
+  const workersNow = async () => (await chat()).workers;
+  const quietOrchestrator = () => orchestratorIdle(srv.port);
+  // Nothing running or waiting to run: the orchestrator and every worker are idle.
+  const quiet = async () => {
+    for (let i = 0; i < 2; i++) {
+      await waitFor(async () => { const c = await chat(); return !['running', 'queued'].includes(c.status) && c.workers.every((w) => !['working', 'queued'].includes(w.state)); }, 'quiet', 30000);
+      await sleep(300);
+    }
+  };
+
+  let w1;
+  await t.test('1. a task for a repo: a worker opens a PR, and the result comes back to the chat', async () => {
+    await say(`please ORCH_START:${REPO}|Add a file MAKE_COMMIT:orch.txt`);
+    const a = await waitAnswers(1, 'orchestrator answer');
+    assert.match(a[0].text, /Started worker [0-9a-f]{8} on o\/r \(branch ragent\/w-[0-9a-f]{8}\)/);
+    w1 = (await workersNow())[0];
+    assert.strictEqual(w1.repo, REPO);
+    const relayed = await waitAnswers(2, 'the worker result relayed');
+    assert.match(relayed[1].text, new RegExp(`^relay: \\[worker ${w1.short} · o/r PR #\\d+ · (idle|done)\\] stub reply: committed orch\\.txt[\\s\\S]*Opened PR #\\d+`));
+    const pr = Object.values(gh.state.pulls).find((p) => p.head.ref === w1.branch);
+    assert.ok(pr, 'PR opened from the worker branch');
+    assert.strictEqual(remoteFile(world, w1.branch, 'orch.txt'), 'content of orch.txt\n');
+    assert.deepStrictEqual(Object.keys(gh.state.comments), [], 'nothing posted on GitHub');
+    // The chat shows the operator's words and the orchestrator's, not the workers' raw results.
+    assert.ok((await chat()).messages.every((m) => !/^\[worker /.test(m.text)));
+    // The worker got the task from the orchestrator, without its token.
+    const wcall = stubCalls(world).find((c) => /MAKE_COMMIT:orch\.txt/.test(c.prompt) && c.cwd !== path.join(world.ws, '.ragent', 'orchestrator'));
+    assert.match(wcall.prompt, /\[orchestrator via orchestrator\]/);
+  });
+
+  await t.test('2. a question is answered directly, with no worker', async () => {
+    const n = (await answers()).length;
+    await say('what is going on?');
+    const a = await waitAnswers(n + 1, 'direct answer');
+    assert.strictEqual(a[n].text, 'stub reply: answered');
+    assert.strictEqual((await workersNow()).length, 1);
+    const last = orchCalls().pop();
+    assert.match(last.prompt, /CURRENT WORKERS:\n- [0-9a-f]{8} · o\/r PR #\d+ · /);
+    assert.ok(last.args.includes('--resume'), 'one session for the orchestrator');
+  });
+
+  await t.test('3. a follow-up goes to the existing worker', async () => {
+    const n = (await answers()).length;
+    await say('ORCH_SEND:CHECK_WIP:orch.txt');
+    const a = await waitAnswers(n + 2, 'sent, then relayed');
+    assert.match(a[n].text, new RegExp(`Sent to ${w1.short}`));
+    assert.match(a[n + 1].text, /relay: \[worker .*\] stub reply: wip orch\.txt present/);
+    assert.strictEqual((await workersNow()).length, 1);
+  });
+
+  await t.test('4. two tasks run at once, and the orchestrator answers meanwhile', async () => {
+    const n = (await answers()).length;
+    await say('ORCH_START:-|SLOW CAT:x one\nORCH_START:-|SLOW CAT:x two');
+    await waitAnswers(n + 1, 'started both');
+    await waitFor(async () => (await workersNow()).filter((w) => w.state === 'working').length === 2, 'both working');
+    // Both worker slots are taken, and still the operator gets an answer.
+    await say('still there?');
+    const a = await waitAnswers(n + 2, 'answer while workers run');
+    assert.strictEqual(a[n + 1].text, 'stub reply: answered');
+    assert.strictEqual((await workersNow()).filter((w) => w.state === 'working').length, 2, 'answered before the workers finished');
+    await waitFor(async () => (await answers()).filter((m) => /relay: .*no repo/.test(m.text)).length >= 2, 'both results', 30000);
+    const scratch = (await workersNow()).filter((w) => !w.repo);
+    assert.strictEqual(scratch.length, 2);
+    for (const w of scratch) assert.ok(fs.existsSync(path.join(world.ws, '.ragent', 'scratch', w.id)), 'a scratch directory of its own');
+  });
+
+  await t.test('5. a labeled issue: its worker replies on GitHub, and the orchestrator knows', async () => {
+    fs.writeFileSync(path.join(world.home, 'orch-quiet'), '');
+    const before = orchCalls().length;
+    await webhook(srv.port, 'issues', labeled(700, 'hello from GitHub'));
+    await waitFor(() => repliesOn(gh, 700).length === 1, 'reply on #700');
+    await waitFor(() => orchCalls().length > before, 'the orchestrator heard of it');
+    await waitFor(async () => (await local(srv.port, 'GET', `/api/conversations/${(await chat()).id}`)).status === 404, 'not listed as a conversation');
+    const call = orchCalls().pop();
+    assert.match(call.prompt.split('--- NEW MESSAGES')[1], /\[worker [0-9a-f]{8} · o\/r#700 · (idle|done)\] stub reply/);
+    // It kept that to itself: the [silent] reply is not in the chat.
+    await sleep(500);
+    assert.ok((await chat()).messages.every((m) => !/nothing worth telling/.test(m.text)));
+    fs.rmSync(path.join(world.home, 'orch-quiet'));
+  });
+
+  await t.test('the tools: ls, log, stop; and [silent]', async () => {
+    const n = (await answers()).length;
+    await say('ORCH_LS ORCH_LOG');
+    const a = await waitAnswers(n + 1, 'ls and log');
+    assert.match(a[n].text, /ls=\[[0-9a-f]{8}  o\/r#700/);
+    assert.match(a[n].text, /log=\[[0-9a-f]{8} .*\n[\s\S]*\[worker · /);
+    await say('ORCH_STOP ORCH_SILENT');
+    await waitFor(async () => (await workersNow()).length === 3, 'one worker stopped');
+    await sleep(300);
+    assert.strictEqual((await answers()).length, n + 1, 'the [silent] reply is not shown');
+    const list = (await local(srv.port, 'GET', '/api/conversations')).body.conversations;
+    assert.ok(list.every((c) => c.title !== 'Orchestrator'), 'the orchestrator is not a worker');
+    assert.ok(list.some((c) => c.status === 'closed'), 'the stopped one is still listed on the Workers page');
+  });
+
+  await t.test('only the orchestrator can use the worker API', async () => {
+    assert.strictEqual((await local(srv.port, 'GET', '/api/orch/workers')).status, 403);
+    assert.strictEqual((await local(srv.port, 'GET', '/api/orch/workers', null, { 'x-ragent-token': 'guess' })).status, 403);
+    const r = await local(srv.port, 'POST', `/api/conversations/${w1.id}/messages`, { text: 'CALL_ORCH' });
+    assert.strictEqual(r.status, 202);
+    await waitFor(async () => /orch api: 403/.test(JSON.stringify((await local(srv.port, 'GET', `/api/conversations/${w1.id}`)).body.messages.slice(-1))), 'worker refused');
+    const last = (await local(srv.port, 'GET', `/api/conversations/${w1.id}`)).body.messages.pop();
+    assert.match(last.text, /ragent worker: refused \(ragent: `ragent worker` is for the orchestrator/);
+    // And the orchestrator itself can (its env holds the token).
+    await quiet();
+    const n = (await answers()).length;
+    await say('CALL_ORCH');
+    const a = await waitAnswers(n + 1, 'orchestrator call');
+    assert.match(a[n].text, /orch api: 200/);
+  });
+
+  await t.test('a scratch worker has no desk to take over', async () => {
+    const scratch = (await workersNow()).find((w) => !w.repo);
+    const r = await local(srv.port, 'POST', `/api/local/conversations/${scratch.id}/take`);
+    assert.strictEqual(r.status, 409);
+  });
+
+  await t.test('6. not logged in: the chat says so, once', async () => {
+    await quiet();
+    fs.writeFileSync(path.join(world.home, 'logged-out'), '');
+    const n = (await answers()).length;
+    const before = orchCalls().length;
+    await say('hello?');
+    const a = await waitAnswers(n + 1, 'the notice');
+    assert.ok(a[n].notice);
+    assert.match(a[n].text, /not logged in[\s\S]*run `claude`/);
+    await sleep(1500);
+    assert.strictEqual(orchCalls().length, before + 1, 'no retry loop');
+    assert.strictEqual((await chat()).status, 'failed');
+    await say('anyone?');
+    await waitFor(() => orchCalls().length === before + 2, 'tried again on the new message');
+    await sleep(500);
+    assert.strictEqual((await answers()).length, n + 1, 'the same notice is not repeated');
+    fs.rmSync(path.join(world.home, 'logged-out'));
+    await say('and now?');
+    const b = await waitAnswers(n + 2, 'answered after logging in');
+    assert.strictEqual(b[n + 1].text, 'stub reply: answered');
+    assert.match(orchCalls().pop().prompt.split('--- NEW MESSAGES')[1], /hello\?[\s\S]*anyone\?[\s\S]*and now\?/, 'nothing said meanwhile is lost');
+  });
+
+  await t.test('review: a failed orchestrator turn keeps workers\' results and tries again', async () => {
+    await quiet();
+    const n = (await answers()).length;
+    await say('ORCH_START:-|SLOW CAT:y quick look');
+    await waitAnswers(n + 1, 'started');
+    await quietOrchestrator();
+    fs.writeFileSync(path.join(world.home, 'orch-fail-once'), '');
+    // The worker's result reaches the orchestrator, whose turn fails once.
+    const a = await waitAnswers(n + 3, 'the notice, then the relay after the retry');
+    assert.match(a[n + 1].text, /could not process that[\s\S]*Trying again shortly/);
+    assert.match(a[n + 2].text, /^relay: \[worker [0-9a-f]{8} · no repo · idle\] stub reply: y=\[\]/);
+  });
+
+  await t.test('review: workers only on known, reachable repositories', async () => {
+    await quiet();
+    const n = (await answers()).length;
+    await say('ORCH_START:x/y|do things\nORCH_START:o/gone|do things');
+    const a = await waitAnswers(n + 1, 'refused');
+    assert.match(a[n].text, /ERR ragent: x\/y is not one of the repositories Ragent works on \(o\/gone, o\/r\)/);
+    assert.match(a[n].text, /ERR ragent: cannot reach o\/gone on GitHub \(HTTP 404\)/);
+    assert.ok((await workersNow()).every((w) => w.repo !== 'x/y' && w.repo !== 'o/gone'));
+  });
+
+  await t.test('review: a failed worker reads as failed; a scratch worker opens no issues', async () => {
+    await quiet();
+    const n = (await answers()).length;
+    await say('ORCH_START:-|FAIL now\nORCH_START:-|OPEN_ISSUE:nowhere please');
+    await waitFor(async () => (await answers()).slice(n).filter((m) => /^relay: /.test(m.text)).length >= 2, 'both results', 30000);
+    const relays = (await answers()).slice(n).filter((m) => /^relay: /.test(m.text)).map((m) => m.text).join('\n');
+    assert.match(relays, /· no repo · failed\] ⚠️ This turn failed/);
+    assert.match(relays, /Not opened: this work is not about a repository/);
+    assert.strictEqual(gh.state.issues.length, 0);
+    const scratchCall = stubCalls(world).find((c) => /OPEN_ISSUE:nowhere/.test(c.prompt));
+    assert.doesNotMatch(scratchCall.prompt, /ragent:open-issue/);
+    const failed = (await workersNow()).find((w) => /FAIL now/.test(w.title));
+    assert.strictEqual(failed.state, 'failed');
+  });
+
+  await t.test('review: no endless directing of workers without the operator', async () => {
+    await quiet();
+    const n = (await answers()).length;
+    await say('ORCH_START:-|one\nORCH_START:-|two\nORCH_SEND:three\nORCH_SEND:four');
+    const a = await waitAnswers(n + 1, 'answer');
+    assert.strictEqual((a[n].text.match(/Started worker|Sent to/g) || []).length, 3);
+    assert.match(a[n].text, /ERR ragent: 3 worker actions since the operator last wrote: tell the operator/);
+    await quiet();
+    // Writing in the chat resets the count.
+    const m = (await answers()).length;
+    await say('ORCH_SEND:five');
+    const b = await waitAnswers(m + 1, 'answer');
+    assert.match(b[m].text, /Sent to/);
+  });
+
+  await t.test('review: a session grown past the context starts over with the recent history', async () => {
+    await quiet();
+    const before = orchCalls().length;
+    fs.writeFileSync(path.join(world.home, 'too-long'), '');
+    const n = (await answers()).length;
+    await say('long time no see');
+    const a = await waitAnswers(n + 1, 'answer');
+    fs.rmSync(path.join(world.home, 'too-long'));
+    assert.strictEqual(a[n].text, 'stub reply: answered');
+    const calls = orchCalls().slice(before);
+    assert.ok(calls[0].args.includes('--resume'));
+    assert.ok(calls[1].args.includes('--session-id'), 'a new session');
+    assert.match(calls[1].prompt, /EARLIER IN THIS CONVERSATION[\s\S]*still there\?[\s\S]*--- NEW MESSAGES ---\n[\s\S]*long time no see/);
+    assert.match(calls[1].prompt, /git -C <clone> show origin\/main:<path>/);
   });
 });

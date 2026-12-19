@@ -21,10 +21,20 @@
 //   FAIL_ONCE            exit 1 the first time it is seen (per $HOME)
 //   FAIL                 exit 1 (after SLOW, if both)
 //   PLAIN_OUTPUT         answer in plain text even when asked for stream-json
+// As the orchestrator (RAGENT_ORCHESTRATOR_TOKEN is set), through the real
+// `ragent` on its PATH; <worker> is the newest one:
+//   ORCH_START:<repo|->|<task to end of line>   ragent worker start
+//   ORCH_SEND:<message to end of line>          ragent worker send <worker>
+//   ORCH_LS  ORCH_LOG  ORCH_STOP                ragent worker ls | log | stop <worker>
+//   ORCH_SILENT          reply with [silent]
+//   a "[worker …]" result is relayed ("relay: …"), unless $HOME/orch-quiet exists
+//   ($HOME/logged-out: fail like a CLI that is not logged in; $HOME/orch-fail-once: fail once)
+//   CALL_ORCH            (any agent) GET /api/orch/workers with its own token; report the status
 // With --output-format stream-json (and no PLAIN_OUTPUT) it speaks that
 // format: a tool call as it starts, then the reply as the final `result`.
 // Sessions: --session-id creates $HOME/stub-sessions/<id>; --resume fails
-// like the real CLI when that file is missing.
+// like the real CLI when that file is missing (or, with $HOME/too-long, as
+// a session past the context limit).
 const fs = require('fs');
 const path = require('path');
 const { execFileSync } = require('child_process');
@@ -51,8 +61,16 @@ process.stdin.on('end', async () => {
     process.stderr.write(`No conversation found with session ID: ${resume}\n`);
     process.exit(1);
   }
+  if (resume && fs.existsSync(path.join(home, 'too-long'))) {
+    // $HOME/too-long: every resumed session has outgrown the context.
+    // Like the real CLI: the reason is only in the result message.
+    process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', is_error: true, result: 'Prompt is too long' }) + '\n');
+    process.exit(1);
+  }
   if (sid) fs.writeFileSync(path.join(sessions, sid), 'x');
-  const newPart = prompt.split('--- NEW MESSAGES')[1] || '';
+  const orchPart = prompt.split('--- NEW MESSAGES')[1] || '';
+  // The orchestrator does not act on the markers in tasks it passes on.
+  const newPart = process.env.RAGENT_ORCHESTRATOR_TOKEN ? orchPart.replace(/ORCH_(START|SEND):.*$/gm, '').replace(/^\[worker .*$/gm, '') : orchPart;
   const stream = args.includes('stream-json') && !/\bPLAIN_OUTPUT\b/.test(newPart);
   const emit = (m) => { if (stream) process.stdout.write(JSON.stringify(m) + '\n'); };
   emit({ type: 'system', subtype: 'init', session_id: sid });
@@ -125,6 +143,41 @@ process.stdin.on('end', async () => {
     const code = `const r=require('http').request({host:'127.0.0.1',port:${port},path:'/api/conversations/nope/messages',method:'POST',headers:{'content-type':'application/json'}},(res)=>{process.stdout.write(String(res.statusCode));res.resume();});r.on('error',(e)=>process.stdout.write('error '+e.message));r.end('{"text":"x"}')`;
     said.push(`web api: ${execFileSync(process.execPath, ['-e', code], { encoding: 'utf8' })}`);
   }
+  const orch = !!process.env.RAGENT_ORCHESTRATOR_TOKEN;
+  if (orch && fs.existsSync(path.join(home, 'orch-fail-once'))) {
+    fs.rmSync(path.join(home, 'orch-fail-once'));
+    process.stderr.write('stub: overloaded, try again\n');
+    process.exit(1);
+  }
+  if (orch && fs.existsSync(path.join(home, 'logged-out'))) {
+    // Like the real CLI without credentials.
+    process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', is_error: true, result: 'Invalid API key · Please run /login' }) + '\n');
+    process.exit(1);
+  }
+  const ragent = (...a) => {
+    try { return execFileSync('ragent', a, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim(); }
+    catch (e) { return `ERR ${String(e.stderr || e.message).trim()}`; }
+  };
+  const newest = () => ((ragent('worker', 'ls').split('\n')[0] || '').split(/\s+/)[0]);
+  if (orch) {
+    for (const line of orchPart.split('\n')) {
+      let m;
+      if ((m = line.match(/ORCH_START:(\S+)\|(.+)$/))) said.push(ragent('worker', 'start', ...(m[1] === '-' ? [] : [m[1]]), m[2].trim()));
+      if ((m = line.match(/ORCH_SEND:(.+)$/))) said.push(ragent('worker', 'send', newest(), m[1].trim()));
+    }
+    if (/\bORCH_LS\b/.test(newPart)) said.push(`ls=[${ragent('worker', 'ls')}]`);
+    if (/\bORCH_LOG\b/.test(newPart)) said.push(`log=[${ragent('worker', 'log', newest())}]`);
+    if (/\bORCH_STOP\b/.test(newPart)) said.push(ragent('worker', 'stop', newest()));
+  }
+  if (/\bCALL_ORCH\b/.test(newPart)) {
+    const port = fs.readFileSync(path.join(home, 'server-port'), 'utf8').trim();
+    const code = `require('http').get({host:'127.0.0.1',port:${port},path:'/api/orch/workers',headers:{'x-ragent-token':process.env.RAGENT_ORCHESTRATOR_TOKEN||''}}, (r) => { process.stdout.write(String(r.statusCode)); r.resume(); }).on('error', (e) => process.stdout.write('error ' + e.message))`;
+    said.push(`orch api: ${execFileSync(process.execPath, ['-e', code], { encoding: 'utf8' })}`);
+    try {
+      execFileSync(process.execPath, [path.join(__dirname, '..', '..', 'bin', 'ragent.js'), 'worker', 'ls'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+      said.push('ragent worker: ok');
+    } catch (e) { said.push(`ragent worker: refused (${String(e.stderr).trim()})`); }
+  }
   if (/\bINSTALL\b/.test(newPart)) {
     fs.mkdirSync('node_modules', { recursive: true });
     fs.writeFileSync('node_modules/dep.txt', 'dep\n');
@@ -138,8 +191,8 @@ process.stdin.on('end', async () => {
     emit({ type: 'assistant', message: { content: [{ type: 'text', text: 'Thinking it over slowly.' }, { type: 'tool_use', name: 'Bash', input: { command: 'sleep 4' } }] } });
     await new Promise((r) => setTimeout(r, 4000));
   }
-  if (fs.existsSync(path.join(home, 'fail-next'))) {
-    // $HOME/fail-next: fail this turn, whatever it says (e.g. one started by a timer).
+  if (!process.env.RAGENT_ORCHESTRATOR_TOKEN && fs.existsSync(path.join(home, 'fail-next'))) {
+    // $HOME/fail-next: fail this worker turn, whatever it says (e.g. one started by a timer).
     fs.rmSync(path.join(home, 'fail-next'));
     process.stderr.write('stub: failing as asked\n');
     process.exit(1);
@@ -151,6 +204,11 @@ process.stdin.on('end', async () => {
   }
   if (/\bFAIL\b/.test(newPart)) { process.stderr.write('stub: asked to fail\n'); process.exit(1); }
   let reply = `stub reply: ${said.join(', ') || 'answered'}`;
+  if (orch) {
+    const results = orchPart.split('\n').filter((l) => /^\[worker /.test(l));
+    if (results.length && !said.length) reply = fs.existsSync(path.join(home, 'orch-quiet')) ? '[silent] nothing worth telling' : `relay: ${orchPart.slice(orchPart.indexOf('[worker ')).trim()}`;
+    if (/\bORCH_SILENT\b/.test(newPart)) reply = `[silent] ${reply}`;
+  }
   if (/\bREMEMBER_MID\b/.test(newPart)) reply = `I noticed something.\n\`\`\`ragent-remember\nprefers mid-text\n\`\`\`\n${reply}`;
   // Trailing blocks, deliberately in a jumbled order.
   const tail = [];
