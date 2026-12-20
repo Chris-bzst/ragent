@@ -13,7 +13,7 @@
 // <conversation> is "owner/repo#N" (an issue or PR) or an id prefix from `ragent ls`.
 //
 // The orchestrator's tools (they need its token, RAGENT_ORCHESTRATOR_TOKEN):
-//   ragent worker start [owner/repo] "task"   start a worker; prints its id
+//   ragent worker start [owner/repo] [--title "title"] "task"   start a worker; prints its id
 //   ragent worker send <id> "message"         more instructions for a worker
 //   ragent worker ls [--all]                  workers and what they are doing
 //   ragent worker log <id>                    a worker's recent messages and activity
@@ -56,10 +56,16 @@ async function worker(sub, args) {
   const enc = encodeURIComponent;
   const line = (w) => `${w.short}  ${w.where.padEnd(28)} ${w.state.padEnd(20)} ${w.title}`;
   if (sub === 'start') {
+    let title = '';
+    const t = args.findIndex((a) => a === '--title' || a.startsWith('--title='));
+    if (t >= 0) {
+      title = args[t].startsWith('--title=') ? args[t].slice(8) : (args[t + 1] || '');
+      args.splice(t, args[t].startsWith('--title=') ? 1 : 2);
+    }
     const repo = args.length > 1 && REPO_RE.test(args[0]) ? args.shift() : '';
     const task = args.join(' ').trim();
-    if (!task) throw new Error('usage: ragent worker start [owner/repo] "task"');
-    const { worker: w } = await call('POST', '/api/orch/workers', { repo, task });
+    if (!task) throw new Error('usage: ragent worker start [owner/repo] [--title "title"] "task"');
+    const { worker: w } = await call('POST', '/api/orch/workers', { repo, task, title });
     console.log(`Started worker ${w.short}${w.repo ? ` on ${w.repo} (branch ${w.branch})` : ' (no repo)'}. Its results come back to you.`);
   } else if (sub === 'send' && args.length >= 2) {
     const { worker: w } = await call('POST', `/api/orch/workers/${enc(args[0])}/messages`, { text: args.slice(1).join(' ') });
@@ -82,7 +88,7 @@ async function worker(sub, args) {
     const r = await call('POST', `/api/orch/workers/${enc(args[0])}/stop`);
     console.log(`Stopped ${r.worker.short}${r.running ? ' (its current turn finishes first)' : ''}.`);
   } else {
-    throw new Error('usage: ragent worker start [owner/repo] "task" | send <id> "message" | ls [--all] | log <id> | stop <id>');
+    throw new Error('usage: ragent worker start [owner/repo] [--title "title"] "task" | send <id> "message" | ls [--all] | log <id> | stop <id>');
   }
 }
 
@@ -104,7 +110,6 @@ async function main() {
     for (const n of r.notes) console.log(`note: ${n}`);
     console.log('The agent waits until you hand it back. Work here:');
     console.log(`  cd ${r.path}`);
-    if (r.test) console.log(`Tests: ${r.test}`);
     console.log(`When done:  ragent release ${ref} "what you want the agent to do next"`);
   } else if (cmd === 'release' && ref) {
     const message = rest.join(' ').trim();
