@@ -15,8 +15,6 @@
 //   ($HOME/keep-waking: always ask to be woken in 1s)
 //   REMEMBER:<w>         ask to remember "prefers <w>" about the operator
 //   CALL_MEMORY          try to accept a memory proposal through the web and local APIs
-//   MAKE_DESK            commit a .ragent/desk.json
-//   UNDESK               remove it again (also on Ragent's "Remove it from your branch")
 //   INSTALL              "install a dependency": write node_modules/dep.txt (git-ignored)
 //   CHECK_DEPS           report whether node_modules/dep.txt exists
 //   SLOW                 sleep 4s before answering (to kill the server mid-turn)
@@ -94,19 +92,8 @@ process.stdin.on('end', async () => {
     execFileSync('git', ['commit', '-q', '-m', `Add ${m[1]}`]);
     said.push(`committed ${m[1]}`);
   }
-  if (/\bMAKE_DESK\b/.test(newPart) && !fs.existsSync('.ragent/desk.json')) {
-    // Propose a desk setup, as the prompt asks when a repo has none.
-    fs.mkdirSync('.ragent', { recursive: true });
-    fs.writeFileSync('.ragent/desk.json', '{"setup": "", "test": "npm test"}\n');
-    execFileSync('git', ['add', '.ragent/desk.json']);
-    execFileSync('git', ['commit', '-q', '-m', 'Add .ragent/desk.json']);
-    said.push('proposed a desk setup');
-  }
-  if ((/\bUNDESK\b/.test(newPart) || /Remove it from your branch/.test(newPart)) && fs.existsSync('.ragent/desk.json')) {
-    execFileSync('git', ['rm', '-q', '.ragent/desk.json']);
-    execFileSync('git', ['commit', '-q', '-m', 'Remove .ragent/desk.json']);
-    said.push('removed the desk setup');
-  }
+
+
   for (const m of newPart.matchAll(/BRANCH_COMMIT:([\w.-]+)/g)) {
     // Commit on a side branch, off the conversation's branch.
     if (fs.existsSync(m[1])) { said.push(`${m[1]} already committed`); continue; }

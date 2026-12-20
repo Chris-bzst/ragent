@@ -110,7 +110,6 @@ async function main() {
     for (const n of r.notes) console.log(`note: ${n}`);
     console.log('The agent waits until you hand it back. Work here:');
     console.log(`  cd ${r.path}`);
-    if (r.test) console.log(`Tests: ${r.test}`);
     console.log(`When done:  ragent release ${ref} "what you want the agent to do next"`);
   } else if (cmd === 'release' && ref) {
     const message = rest.join(' ').trim();

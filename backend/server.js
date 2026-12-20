@@ -174,7 +174,7 @@ app.post('/api/local/conversations/:ref/take', async (req, res) => {
   res.on('close', () => { if (!res.writableEnded) ac.abort(); });
   try {
     const r = await takeConversation(c.id, ac.signal);
-    res.json({ conversation: conversationSummary(r.conv), path: r.desk.path, already: !!r.already, notes: r.notes || [], test: r.test || null });
+    res.json({ conversation: conversationSummary(r.conv), path: r.desk.path, already: !!r.already, notes: r.notes || [] });
   } catch (e) {
     console.error(`[conv] take ${c.id} failed: ${scrubToken(e.message)}`);
     if (!res.headersSent) res.status(e.status || 500).json({ error: scrubToken(e.message) });
@@ -1093,91 +1093,9 @@ function tryGit(dir, ...args) {
   try { return git(dir, ...args); } catch (_) { return null; }
 }
 
-// One .ragent/desk.json proposal per repository: the first conversation
-// whose pushed branch adds one (to the default branch) is recorded here;
-// while it is open, other workers are told not to add another. Network
-// checks run first; the file is then re-read and changed synchronously, so
-// concurrent turns never write over each other's records.
-const DESK_PROPOSALS = path.join(RAGENT_STATE_DIR, 'desk-proposals.json');
-function deskProposals() {
-  try { return JSON.parse(fs.readFileSync(DESK_PROPOSALS, 'utf8')) || {}; } catch (_) { return {}; }
-}
-function updateDeskProposals(fn) {
-  const all = deskProposals();
-  if (fn(all) === false) return;
-  try { fs.mkdirSync(RAGENT_STATE_DIR, { recursive: true }); fs.writeFileSync(DESK_PROPOSALS, JSON.stringify(all, null, 2)); }
-  catch (e) { console.error(`[desk] could not save desk proposals: ${e.message}`); }
-}
-// Drops the record only if it is still the one that was read (`at` names it).
-const dropDeskProposal = (repo, rec) => updateDeskProposals((all) => {
-  if (!all[repo] || all[repo].conv !== rec.conv || all[repo].at !== rec.at) return false; // replaced meanwhile
-  delete all[repo];
-});
-// The repository's live proposal, or null. It is the branch and PR it was
-// made on: it ends when that PR is no longer open (or, before there is a
-// PR, when its conversation closes or moves to another branch).
-async function liveDeskProposal(repo) {
-  const rec = deskProposals()[repo];
-  if (!rec) return null;
-  const owner = conversations.get(rec.conv);
-  let live = !!owner;
-  if (live && !rec.pr && owner.prNumber && owner.branch === rec.branch) {
-    // Its PR was opened after the push that made the proposal.
-    rec.pr = owner.prNumber;
-    updateDeskProposals((all) => { if (!all[repo] || all[repo].conv !== rec.conv) return false; all[repo].pr = rec.pr; });
-  }
-  if (live && rec.pr) {
-    const pr = await getPull(repo, rec.pr);
-    if (pr && pr.state !== 'open') live = false; // unknown (null): keep it
-  } else if (live) {
-    live = owner.status !== 'closed' && owner.branch === rec.branch;
-  }
-  if (!live) { dropDeskProposal(repo, rec); return null; }
-  return { conv: rec.conv, branch: rec.branch, pr: rec.pr || null, at: rec.at };
-}
-// After a push. Returns a note for the conversation when its branch adds a
-// second proposal.
-async function recordDeskProposal(conv, dir) {
-  const diff = tryGit(dir, 'diff', '--name-only', '--diff-filter=A', `refs/remotes/origin/${conv.base}...HEAD`, '--', '.ragent/desk.json');
-  if (diff === null) return null; // git failed: change nothing
-  const adds = !!diff;
-  const live = await liveDeskProposal(conv.repo);
-  if (live && live.conv === conv.id) {
-    if (!adds) dropDeskProposal(conv.repo, live); // it took the file out again
-    else if (conv.prNumber && !live.pr) updateDeskProposals((all) => { if (!all[conv.repo] || all[conv.repo].conv !== conv.id) return false; all[conv.repo].pr = conv.prNumber; });
-    return null;
-  }
-  if (!adds) return null;
-  // Only a branch onto the default branch proposes the desk setup (the
-  // one the server reads); one for another base competes with nothing.
-  if (conv.base !== await repoDefaultBranch(conv.repo)) return null;
-  if (live) return live;
-  let taken = null;
-  updateDeskProposals((all) => {
-    if (all[conv.repo] && all[conv.repo].conv !== conv.id) { taken = all[conv.repo]; return false; } // recorded meanwhile
-    all[conv.repo] = { conv: conv.id, branch: conv.branch, pr: conv.prNumber || null, at: new Date().toISOString() };
-  });
-  return taken ? { conv: taken.conv, branch: taken.branch, pr: taken.pr || null } : null;
-}
-
-function deskSetupHint(cfg, elsewhere) {
-  if (!cfg) {
-    if (elsewhere && elsewhere.mine) {
-      return `- Dependencies are not set up for you: reinstall them yourself when the lockfile differs from what is installed. Your branch proposes this repository's \`.ragent/desk.json\`${elsewhere.pr ? ` (PR #${elsewhere.pr})` : ''}: keep it correct if what you learn changes it. No need to mention it again.`;
-    }
-    if (elsewhere) {
-      return `- Dependencies are not set up for you: reinstall them yourself when the lockfile differs from what is installed. This repository has no \`.ragent/desk.json\` on its default branch yet; one is already proposed on \`${elsewhere.branch}\`${elsewhere.pr ? ` (PR #${elsewhere.pr})` : ''}: do NOT add one to your branch${elsewhere.remove ? ' (if your branch adds one, remove it)' : ' (leave any that is already there as it is)'}, unless your task is about the desk setup itself.`;
-    }
-    return '- Dependencies are not set up for you: reinstall them yourself when the lockfile differs from what is installed. This repository has no `.ragent/desk.json` yet; once you know how to install its dependencies and run its tests, add one to your branch, e.g. `{"setup": "npm ci", "inputs": ["package-lock.json"], "test": "npm test"}` — the server then sets up every working copy before work starts (it takes effect when merged into the default branch). Mention it in your reply: it is not part of the task.';
-  }
-  if (cfg.error) {
-    return `- \`.ragent/desk.json\` exists on \`${cfg.branch}\` but is invalid (see the note above): fix it in your branch. Until then, reinstall dependencies yourself when the lockfile differs from what is installed.`;
-  }
-  const lines = [];
-  if (cfg.setup.length) lines.push(`- Dependencies are installed by the server before each turn (\`${cfg.setup.join(' && ')}\`, rerun when ${cfg.inputs.length ? cfg.inputs.map((f) => `\`${f}\``).join(', ') : 'the setup'} change). If you change one of those inputs during the turn, run the setup yourself.`);
-  if (cfg.test) lines.push(`- To verify your work: \`${cfg.test}\`.`);
-  return lines.join('\n') || '- `.ragent/desk.json` lists no setup or test command.';
-}
+// Dependencies: desks are reused and keep the files git ignores, so what an
+// agent installs stays for the next conversation on that desk.
+const DEPS_HINT = '- Dependencies are not installed for you, but the working copy keeps what you install (files git ignores) for later work: install them when they are missing, and reinstall when the lockfile differs from what is installed. Once you know how this project installs its dependencies and runs its tests, keep that in the project notes.';
 
 function formatMessage(m) {
   const who = m.from && m.from.type === 'colleague' ? 'you' : ((m.from && (m.from.login || m.from.type)) || 'unknown');
@@ -1198,15 +1116,7 @@ function replyTarget(conv, msgs) {
   return web ? 'web' : (conv.issueNumber || conv.prNumber || 'web');
 }
 
-async function buildTurnPrompt(conv, agent, { seqAtStart, interrupted, fresh, target, notes = [], dir, deskConfig }) {
-  let deskElsewhere = null;
-  if (!deskConfig && conv.repo) {
-    const live = await liveDeskProposal(conv.repo).catch(() => null);
-    if (live && live.conv === conv.id) deskElsewhere = { ...live, mine: true };
-    // Everyone else adds none; only Ragent's own branches onto the default
-    // branch are told to remove theirs (a person's PR keeps what they put there).
-    else if (live) deskElsewhere = { ...live, remove: /^ragent\//.test(conv.branch) && conv.base === await repoDefaultBranch(conv.repo) };
-  }
+async function buildTurnPrompt(conv, agent, { seqAtStart, interrupted, fresh, target, notes = [], dir }) {
   // Inbound messages that arrived after the turn started belong to the next turn.
   const all = conversations.messages(conv.id).filter((m) => m.seq <= seqAtStart || (m.from && m.from.type === 'colleague'));
   const isNew = (m) => m.seq > conv.processedSeq && m.seq <= seqAtStart && !(m.from && m.from.type === 'colleague');
@@ -1239,7 +1149,7 @@ ${conv.repo ? `- Your working directory is a checkout of ${conv.repo} on branch 
 - This turn your working directory is \`${dir}\`. Work only under it: paths you remember from earlier turns may belong to another working copy now.` : `- This work is not about a repository. Your working directory \`${dir}\` is this conversation's scratch directory, kept between its turns; nothing in it is pushed or published. This conversation continues across turns: you will be woken again when new messages arrive.`}
 - You are a worker on this conversation. Instance notes about orchestrating or delegating work are for the orchestrator and the operator, not for you.
 ${conv.repo ? `- The working copy is reused between turns and conversations: files git ignores (installed dependencies, build caches) may be left from earlier work. Reuse them.
-${deskSetupHint(deskConfig, deskElsewhere)}
+${DEPS_HINT}
 ` : ''}- Decide what the new messages need:
   • a question or a discussion → answer it.${conv.repo ? ' Read the actual code to ground the answer. Do not commit.' : ''}
 ${conv.repo ? `  • a code change → make focused changes (nothing unrelated) and COMMIT them on the current branch. Do NOT push and do NOT open a pull request: the server pushes \`${conv.branch}\` and opens or updates the PR for you.` : '  • a task → do it here; if it turns out to need a change in a repository, say which and what, instead of changing it yourself.'}
@@ -1342,141 +1252,6 @@ function saveDeskState(dir, cacheDir, conv) {
 
 function isAncestor(dir, a, b) {
   return tryGit(dir, 'merge-base', '--is-ancestor', a, b) !== null;
-}
-
-// ── Desk setup: the project's own install command ──────────────────────────
-// A repo describes how to get a working copy ready in .ragent/desk.json:
-//   { "setup": "npm ci" | ["cmd", ...], "inputs": ["package-lock.json"], "test": "npm test" }
-// Only the copy on the default branch counts — merging it is the human's
-// confirmation (the agent may propose one in a PR). Before each turn, and when
-// a person takes a conversation over, the desk is set up if the setup
-// commands or the contents of the `inputs` files differ from what this desk
-// was last set up with; installed files persist on the desk (ignored files
-// survive between conversations), so it usually does nothing.
-const SETUP_TIMEOUT_MS = Number(setting('RAGENT_SETUP_TIMEOUT_MIN', null, 15)) * 60 * 1000;
-
-const SETUP_RETRY_MS = 30 * 60 * 1000; // a failed setup is retried after this, or as soon as config/inputs change
-
-// The repo's default branch as the cache clone knows it (origin/HEAD), else
-// as GitHub says; fetched so its desk.json can be read.
-async function defaultBranchRef(cacheDir, repo) {
-  let name = (tryGit(cacheDir, 'symbolic-ref', '-q', '--short', 'refs/remotes/origin/HEAD') || '').replace(/^origin\//, '');
-  if (!name) name = await repoDefaultBranch(repo);
-  try { fetchBranch(cacheDir, name); } catch (_) { return null; }
-  return { name, ref: `refs/remotes/origin/${name}` };
-}
-
-function readDeskConfig(cacheDir, def) {
-  const raw = tryGit(cacheDir, 'show', `${def.ref}:.ragent/desk.json`);
-  if (raw === null) return null;
-  let j;
-  try { j = JSON.parse(raw); } catch (e) { return { error: `not valid JSON: ${e.message}`, branch: def.name }; }
-  if (!j || typeof j !== 'object') return { error: 'not a JSON object', branch: def.name };
-  const list = (v) => (v == null ? [] : Array.isArray(v) ? v : [v]);
-  const setup = list(j.setup).filter((c) => typeof c === 'string' && c.trim());
-  const inputs = list(j.inputs).filter((f) => typeof f === 'string' && f && !path.isAbsolute(f) && !f.split(/[\\/]/).includes('..'));
-  return { setup, inputs, test: typeof j.test === 'string' && j.test.trim() ? j.test.trim() : null, branch: def.name };
-}
-
-function setupFingerprint(dir, cfg) {
-  const h = crypto.createHash('sha256').update(JSON.stringify(cfg.setup));
-  for (const f of cfg.inputs) {
-    h.update(`\0${f}\0`);
-    try { h.update(fs.readFileSync(path.join(dir, f))); } catch (_) { h.update('<missing>'); }
-  }
-  return h.digest('hex');
-}
-
-// A shell command in a desk, async, with the agent's env and no stdin (a
-// prompt for input fails fast instead of hanging). Done when the command
-// exits: anything it left running in its process group is killed then,
-// background processes holding the output pipes included. Resolves
-// { code, out } (out: the last 4 KB).
-function runInDesk(cmd, cwd, timeoutMs) {
-  return new Promise((resolve) => {
-    const child = spawn('bash', ['-lc', cmd], { cwd, env: agentEnv(), detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
-    if (child.pid) agentProcessGroups.add(child.pid); // repo-defined code: no local API either
-    let out = '';
-    let finished = false;
-    const keep = (d) => { out = (out + d).slice(-4096); };
-    child.stdout.on('data', keep);
-    child.stderr.on('data', keep);
-    const done = (code) => {
-      if (finished) return;
-      finished = true;
-      clearTimeout(timer);
-      try { process.kill(-child.pid, 'SIGKILL'); } catch (_) {}
-      agentProcessGroups.delete(child.pid);
-      child.stdout.destroy();
-      child.stderr.destroy();
-      resolve({ code, out });
-    };
-    const timer = setTimeout(() => { keep(`\n[timed out after ${Math.round(timeoutMs / 60000)} min]`); done(124); }, timeoutMs);
-    child.on('error', (e) => { keep(String(e.message)); done(127); });
-    // 'exit' can come before the pipes are drained (and they never close if
-    // the step left a background process holding them): wait for 'close',
-    // at most a second.
-    let exitCode = null;
-    child.on('exit', (code, signal) => {
-      exitCode = code === null ? 128 + (signal === 'SIGKILL' ? 9 : 15) : code;
-      setTimeout(() => done(exitCode), 1000);
-    });
-    child.on('close', (code) => done(exitCode !== null ? exitCode : (code === null ? 137 : code)));
-  });
-}
-
-// Returns the desk config ({ error } when invalid, null when absent), after
-// running its setup if needed. Problems become notes for whoever works on
-// the desk next. Runs on a clean checkout and leaves it clean.
-async function setUpDesk(conv, desk, dir, cacheDir, notes) {
-  const def = await defaultBranchRef(cacheDir, conv.repo);
-  const cfg = def ? readDeskConfig(cacheDir, def) : null;
-  if (!cfg) return null;
-  if (cfg.error) {
-    notes.push(`\`.ragent/desk.json\` on \`${cfg.branch}\` is ${cfg.error}; the desk was not set up.`);
-    return cfg;
-  }
-  if (!cfg.setup.length) return cfg;
-  const fp = setupFingerprint(dir, cfg);
-  if (desk.setupFingerprint === fp) return cfg;
-  const failed = desk.setupFailure;
-  if (failed && failed.fp === fp && Date.now() - failed.at < SETUP_RETRY_MS) {
-    notes.push(`Desk setup is broken: step \`${failed.cmd}\` failed with exit code ${failed.code} ${Math.round((Date.now() - failed.at) / 60000)} min ago (retried after 30 min, or when \`.ragent/desk.json\` or its inputs change). Dependencies may be missing or stale. Last output:\n\`\`\`\n${failed.out}\n\`\`\``);
-    return cfg;
-  }
-  // Forget what the desk was set up with before touching it: a setup cut
-  // off half-way must not pass for a finished one.
-  desks.setFingerprint(conv.repo, conv.id, null);
-  const started = Date.now();
-  for (const cmd of cfg.setup) {
-    const r = await runInDesk(cmd, dir, SETUP_TIMEOUT_MS);
-    if (r.code !== 0) {
-      const out = scrubToken(r.out.trim()).slice(-2000);
-      desks.setSetupFailure(conv.repo, conv.id, { fp, at: Date.now(), cmd, code: r.code, out });
-      tryGit(dir, 'reset', '-q', '--hard');
-      tryGit(dir, 'clean', '-fdq');
-      console.error(`[desk] ${conv.repo} ${desk.name}: setup \`${cmd}\` failed (exit ${r.code})`);
-      notes.push(`Desk setup step \`${cmd}\` (from \`.ragent/desk.json\`) failed with exit code ${r.code}. Dependencies may be missing or stale. Last output:\n\`\`\`\n${out}\n\`\`\``);
-      return cfg;
-    }
-  }
-  // Setup must only produce files git ignores. Anything else (a rewritten
-  // lockfile, generated sources) would be taken for the conversation's own
-  // work: undo it, and keep re-running until the repo ignores its outputs.
-  const files = [
-    ...(tryGit(dir, 'diff', '--name-only', 'HEAD') || '').split('\n'),
-    ...(tryGit(dir, 'ls-files', '--others', '--exclude-standard') || '').split('\n'),
-  ].filter(Boolean).sort();
-  if (files.length) {
-    tryGit(dir, 'reset', '-q', '--hard');
-    tryGit(dir, 'clean', '-fdq');
-    notes.push(`Desk setup changed files git does not ignore (${files.slice(0, 10).map((f) => `\`${f}\``).join(', ')}${files.length > 10 ? ', …' : ''}); those changes were undone. If they are the setup's output, add them to .gitignore; if the setup rewrites tracked files (e.g. a lockfile), use a command that does not (e.g. \`npm ci\`).`);
-    console.error(`[desk] ${conv.repo} ${desk.name}: setup touched ${files.length} non-ignored file(s); undone`);
-    return cfg;
-  }
-  desks.setFingerprint(conv.repo, conv.id, fp, { setup: cfg.setup, inputs: cfg.inputs });
-  console.error(`[desk] ${conv.repo} ${desk.name}: set up (${cfg.setup.join(' && ')}) in ${Math.round((Date.now() - started) / 1000)}s`);
-  return cfg;
 }
 
 // Hold a repo's cache clone for git work outside a turn (taking a
@@ -1620,9 +1395,6 @@ async function prepareDesk(conv, { interrupted = false } = {}) {
     conv = conversations.update(id, { strayCommits: null });
   }
   const startHead = git(dir, 'rev-parse', 'HEAD');
-  // Set up on the branch as committed — before the conversation's own
-  // uncommitted work comes back, so the two never mix.
-  const deskConfig = await setUpDesk(conv, desk, dir, cacheDir, notes);
   const wipSha = tryGit(cacheDir, 'rev-parse', '--verify', '-q', wipRef);
   if (wipSha) {
     tryGit(cacheDir, 'update-ref', '-d', wipRef);
@@ -1636,13 +1408,13 @@ async function prepareDesk(conv, { interrupted = false } = {}) {
       notes.push(`Uncommitted work from your previous turn no longer applies cleanly on top of the branch. It is saved as a stash at \`${keep}\` (see it with \`git stash show -p ${keep}\`).`);
     }
   }
-  return { conv, desk, dir, cacheDir, remoteHead, startHead, notes, deskConfig };
+  return { conv, desk, dir, cacheDir, remoteHead, startHead, notes };
 }
 
 // Deliver a desk's commits: push the conversation branch (rebase and retry
 // once if the remote moved), keep convRef, open or link the PR. Returns
 // { conv, footer, prOpened }.
-async function deliverDesk(conv, dir, cacheDir, remoteHead, agent, { handBack = false } = {}) {
+async function deliverDesk(conv, dir, cacheDir, remoteHead, agent) {
   const footer = [];
   let head = git(dir, 'rev-parse', 'HEAD');
   const ahead = Number(git(dir, 'rev-list', '--count', `refs/remotes/origin/${conv.base}..HEAD`)) > 0;
@@ -1680,20 +1452,6 @@ async function deliverDesk(conv, dir, cacheDir, remoteHead, agent, { handBack = 
     if (pr && pr.opened) prOpened = pr.number;
     conv = conversations.get(conv.id);
   }
-  if (pushedNow) {
-    // A second desk setup proposal: ask the conversation (once) to take it out.
-    const other = await recordDeskProposal(conv, dir).catch((e) => { console.error(`[desk] ${conv.repo}: ${e.message}`); return null; });
-    // Only on Ragent's own branches: a person's PR keeps what they put there.
-    // Not on a hand-back either: what a person committed stays.
-    if (other && !handBack && !conv.deskDuplicateNoted && /^ragent\//.test(conv.branch)) {
-      conversations.appendMessage(conv.id, {
-        from: { type: 'system', login: 'ragent' }, channel: 'ragent',
-        text: `Your branch adds .ragent/desk.json, but one is already proposed on \`${other.branch}\`${other.pr ? ` (PR #${other.pr})` : ''}. Remove it from your branch (commit the removal) unless your task is about the desk setup itself.`,
-      });
-      conv = conversations.update(conv.id, { deskDuplicateNoted: true });
-      setImmediate(() => scheduleConversation(conv.id));
-    }
-  }
   return { conv, footer, prOpened };
 }
 
@@ -1703,13 +1461,6 @@ function releaseDesk(conv, dir, cacheDir) {
   try { saveDeskState(dir, cacheDir, conv); } catch (e) {
     console.error(`[conv] ${conv.id}: could not save ${dir} (${scrubToken(e.message)}); keeping it held`);
     return;
-  }
-  // If the setup inputs changed during the work (a lockfile edited, maybe
-  // reinstalled), the desk no longer matches what it was set up with: let
-  // the next conversation set it up again.
-  const held = desks.heldBy(conv.repo, conv.id);
-  if (held && held.setupFingerprint && held.setupConfig && setupFingerprint(dir, held.setupConfig) !== held.setupFingerprint) {
-    desks.setFingerprint(conv.repo, conv.id, null);
   }
   desks.release(conv.repo, conv.id);
 }
@@ -1783,7 +1534,7 @@ async function runSession(id, dir, buildPrompt, { env } = {}) {
 function prepareScratch(conv) {
   const dir = path.join(RAGENT_STATE_DIR, 'scratch', conv.id);
   fs.mkdirSync(dir, { recursive: true });
-  return { conv, dir, notes: [], deskConfig: null, scratch: true, desk: { name: 'scratch' } };
+  return { conv, dir, notes: [], scratch: true, desk: { name: 'scratch' } };
 }
 
 // One turn of a conversation.
@@ -1821,7 +1572,7 @@ async function runTurn(id) {
 
     let out;
     ({ conv, out } = await runSession(id, dir, (c, isFresh) =>
-      buildTurnPrompt(c, agent, { seqAtStart, interrupted, fresh: isFresh, target, notes, dir, deskConfig: ws.deskConfig })));
+      buildTurnPrompt(c, agent, { seqAtStart, interrupted, fresh: isFresh, target, notes, dir })));
 
     // Structured blocks at the end of the message: notes, work notes, status,
     // requests. What is left is the reply.
@@ -2137,7 +1888,7 @@ async function takeConversation(id, signal) {
     desks.setPinned(conv.repo, id, true);
     const pinnedConv = conversations.update(id, { pinned: true });
     console.error(`[conv] ${id}: taken over on ${ws.desk.name}`);
-    return { conv: pinnedConv, desk: ws.desk, notes: ws.notes, test: ws.deskConfig && ws.deskConfig.test };
+    return { conv: pinnedConv, desk: ws.desk, notes: ws.notes };
   }, signal);
 }
 
@@ -2169,7 +1920,7 @@ async function releaseConversation(id, message, signal) {
         delivered.footer.push(`PR #${conv.prNumber} is already closed or merged, so nothing was pushed to \`${conv.branch}\`. Your commits are kept; the agent's next turn moves them onto a fresh branch${message ? '.' : ' (send it a message to wake it).'}`);
       } else if (fs.existsSync(path.join(held.path, '.git'))) {
         // Commits are delivered now; uncommitted edits are saved by releaseDesk.
-        delivered = await deliverDesk(conv, held.path, cacheDir, remoteHead, getAgent(conv.repo), { handBack: true });
+        delivered = await deliverDesk(conv, held.path, cacheDir, remoteHead, getAgent(conv.repo));
         conv = delivered.conv;
       }
       releaseDesk(conv, held.path, cacheDir);

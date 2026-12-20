@@ -64,13 +64,7 @@ Each registered project also gets:
 
 **Desks**: turns run on reusable working copies, a pool per repo (`/workspace/.ragent/desks/`). Between conversations a desk is reset to a clean checkout but keeps files git ignores, so installed dependencies and build caches are reused. A conversation's commits and uncommitted edits are saved when its turn ends — even a failed one — and restored the next time it gets a desk.
 
-**Desk setup**: a repo can describe how to get a working copy ready in `.ragent/desk.json` on its default branch:
-
-```json
-{ "setup": "npm ci", "inputs": ["package-lock.json"], "test": "npm test" }
-```
-
-Before each turn (and when you take a conversation over) the server runs `setup` on the desk if the setup commands or the contents of the `inputs` files changed since that desk was last set up; failures are reported to the agent. `test` tells the agent (and `ragent take`) how to verify. Only the default branch's copy counts, so merging it is the confirmation; the agent proposes one in a PR when a repo has none. `RAGENT_SETUP_TIMEOUT_MIN` (default 15) bounds each setup step.
+**Dependencies**: desks keep what an agent installs (files git ignores) for later work, so dependencies are installed once and reinstalled only when the lockfile changes. How a project installs and tests is something the colleague learns and keeps in that project's notes — nothing is added to your repository for it.
 
 **Work notes, status, wake-ups**: each conversation has the agent's own work notes (plan, progress, decisions), given to it every turn, so long work survives context limits and new sessions. The agent says where the work stands — working, waiting (for whom and what), done, abandoned — and can ask to be woken later (`wake: 1d`); when the time comes, a timer message starts a turn (kept across restarts; at most 10 wake-ups in a row without anyone else speaking). The web view and `ragent ls` show all of it.
 
