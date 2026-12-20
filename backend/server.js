@@ -1165,7 +1165,7 @@ function deskSetupHint(cfg, elsewhere) {
       return `- Dependencies are not set up for you: reinstall them yourself when the lockfile differs from what is installed. Your branch proposes this repository's \`.ragent/desk.json\`${elsewhere.pr ? ` (PR #${elsewhere.pr})` : ''}: keep it correct if what you learn changes it. No need to mention it again.`;
     }
     if (elsewhere) {
-      return `- Dependencies are not set up for you: reinstall them yourself when the lockfile differs from what is installed. This repository has no \`.ragent/desk.json\` on its default branch yet; one is already proposed on \`${elsewhere.branch}\`${elsewhere.pr ? ` (PR #${elsewhere.pr})` : ''}: do NOT add one to your branch (if your branch adds one, remove it).`;
+      return `- Dependencies are not set up for you: reinstall them yourself when the lockfile differs from what is installed. This repository has no \`.ragent/desk.json\` on its default branch yet; one is already proposed on \`${elsewhere.branch}\`${elsewhere.pr ? ` (PR #${elsewhere.pr})` : ''}: do NOT add one to your branch (if your branch adds one, remove it), unless your task is about the desk setup itself.`;
     }
     return '- Dependencies are not set up for you: reinstall them yourself when the lockfile differs from what is installed. This repository has no `.ragent/desk.json` yet; once you know how to install its dependencies and run its tests, add one to your branch, e.g. `{"setup": "npm ci", "inputs": ["package-lock.json"], "test": "npm test"}` — the server then sets up every working copy before work starts (it takes effect when merged into the default branch). Mention it in your reply: it is not part of the task.';
   }
@@ -1202,7 +1202,8 @@ async function buildTurnPrompt(conv, agent, { seqAtStart, interrupted, fresh, ta
   if (!deskConfig && conv.repo) {
     const live = await liveDeskProposal(conv.repo).catch(() => null);
     if (live && live.conv === conv.id) deskElsewhere = { ...live, mine: true };
-    else if (live && conv.base === await repoDefaultBranch(conv.repo)) deskElsewhere = live;
+    // Only Ragent's own branches: a person's PR keeps what they put there.
+    else if (live && /^ragent\//.test(conv.branch) && conv.base === await repoDefaultBranch(conv.repo)) deskElsewhere = live;
   }
   // Inbound messages that arrived after the turn started belong to the next turn.
   const all = conversations.messages(conv.id).filter((m) => m.seq <= seqAtStart || (m.from && m.from.type === 'colleague'));

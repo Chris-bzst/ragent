@@ -1893,7 +1893,7 @@ test('the orchestrator directs workers', async (t) => {
     await say(`ORCH_START_T:${REPO}|Another change|MAKE_COMMIT:desk-b.txt`);
     await waitAnswers(m + 2, 'second worker done');
     const second = deskHint(/desk-b\.txt/);
-    assert.match(second, new RegExp(`one is already proposed on \`${first.branch}\` \\(PR #${first.pr}\\): do NOT add one to your branch \\(if your branch adds one, remove it\\)\\.`));
+    assert.match(second, new RegExp(`one is already proposed on \`${first.branch}\` \\(PR #${first.pr}\\): do NOT add one to your branch \\(if your branch adds one, remove it\\), unless your task is about the desk setup itself\\.`));
     assert.doesNotMatch(second, /npm test"\}/, 'the other branch\'s file is not quoted');
     assert.match(second, /Write it in the language of the messages you are answering/);
     // Once that PR is closed without merging, the next worker may propose one again.
@@ -1964,6 +1964,7 @@ test('the orchestrator directs workers', async (t) => {
     await waitFor(() => remoteFile(world, 'human-desk', 'human.txt'), 'pushed to the human branch');
     await quiet();
     const hid = index(world)[`pr:${REPO}#902`];
+    assert.doesNotMatch(lastPrompt(/human\.txt/), /already proposed/, 'not told to remove it either');
     assert.strictEqual((await local(srv.port, 'GET', `/api/conversations/${hid}`)).body.messages.filter((m) => m.channel === 'ragent').length, 0);
     assert.strictEqual(remoteFile(world, 'human-desk', '.ragent/desk.json'), '{"test": "make test"}\n');
     // The owner's PR closed unmerged: the proposal ends, even though its conversation lives on.
