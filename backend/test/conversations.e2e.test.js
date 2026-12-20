@@ -1885,7 +1885,8 @@ test('the orchestrator directs workers', async (t) => {
     let m = (await answers()).length;
     await say('ORCH_SEND:CHECK_WIP:desk-a.txt');
     await waitAnswers(m + 2, 'follow-up done');
-    assert.doesNotMatch(deskHint(/CHECK_WIP:desk-a\.txt/), /already proposed/);
+    assert.doesNotMatch(deskHint(/CHECK_WIP:desk-a\.txt/), /already proposed|add one to your branch/);
+    assert.match(deskHint(/CHECK_WIP:desk-a\.txt/), new RegExp(`Your branch proposes this repository's \`\\.ragent/desk\\.json\` \\(PR #\\d+\\): keep it correct`));
     // Another worker is told not to add one.
     await quiet();
     m = (await answers()).length;
@@ -1951,6 +1952,20 @@ test('the orchestrator directs workers', async (t) => {
     assert.doesNotMatch(lastPrompt(/stacked\.txt/), /already proposed/);
     assert.ok(remoteFile(world, 'stack-1', '.ragent/desk.json'), 'kept: it is not a duplicate');
     assert.strictEqual(proposals()[REPO].conv, c.id);
+    // A person's PR that adds one keeps it: only Ragent's own branches are asked to remove a duplicate.
+    const tmp = fs.mkdtempSync(path.join(world.root, 'human-'));
+    execFileSync('git', ['clone', '-q', world.bare, tmp]);
+    fs.mkdirSync(path.join(tmp, '.ragent'));
+    fs.writeFileSync(path.join(tmp, '.ragent', 'desk.json'), '{"test": "make test"}\n');
+    const hg = (...a) => execFileSync('git', ['-C', tmp, '-c', 'user.name=h', '-c', 'user.email=h@h', ...a], { stdio: 'ignore' });
+    hg('checkout', '-q', '-b', 'human-desk'); hg('add', '.'); hg('commit', '-q', '-m', 'desk'); hg('push', '-q', 'origin', 'human-desk');
+    gh.state.pulls[902] = { number: 902, title: 'Human desk', state: 'open', head: { ref: 'human-desk', repo: { full_name: REPO } }, base: { ref: 'main' } };
+    await webhook(srv.port, 'issue_comment', ragentComment(902, 'MAKE_COMMIT:human.txt', { pr: true }));
+    await waitFor(() => remoteFile(world, 'human-desk', 'human.txt'), 'pushed to the human branch');
+    await quiet();
+    const hid = index(world)[`pr:${REPO}#902`];
+    assert.strictEqual((await local(srv.port, 'GET', `/api/conversations/${hid}`)).body.messages.filter((m) => m.channel === 'ragent').length, 0);
+    assert.strictEqual(remoteFile(world, 'human-desk', '.ragent/desk.json'), '{"test": "make test"}\n');
     // The owner's PR closed unmerged: the proposal ends, even though its conversation lives on.
     gh.state.pulls[c.pr].state = 'closed';
     n = (await answers()).length;

@@ -1120,6 +1120,11 @@ async function liveDeskProposal(repo) {
   if (!rec) return null;
   const owner = conversations.get(rec.conv);
   let live = !!owner;
+  if (live && !rec.pr && owner.prNumber && owner.branch === rec.branch) {
+    // Its PR was opened after the push that made the proposal.
+    rec.pr = owner.prNumber;
+    updateDeskProposals((all) => { if (!all[repo] || all[repo].conv !== rec.conv) return false; all[repo].pr = rec.pr; });
+  }
   if (live && rec.pr) {
     const pr = await getPull(repo, rec.pr);
     if (pr && pr.state !== 'open') live = false; // unknown (null): keep it
@@ -1156,6 +1161,9 @@ async function recordDeskProposal(conv, dir) {
 
 function deskSetupHint(cfg, elsewhere) {
   if (!cfg) {
+    if (elsewhere && elsewhere.mine) {
+      return `- Dependencies are not set up for you: reinstall them yourself when the lockfile differs from what is installed. Your branch proposes this repository's \`.ragent/desk.json\`${elsewhere.pr ? ` (PR #${elsewhere.pr})` : ''}: keep it correct if what you learn changes it. No need to mention it again.`;
+    }
     if (elsewhere) {
       return `- Dependencies are not set up for you: reinstall them yourself when the lockfile differs from what is installed. This repository has no \`.ragent/desk.json\` on its default branch yet; one is already proposed on \`${elsewhere.branch}\`${elsewhere.pr ? ` (PR #${elsewhere.pr})` : ''}: do NOT add one to your branch (if your branch adds one, remove it).`;
     }
@@ -1193,7 +1201,8 @@ async function buildTurnPrompt(conv, agent, { seqAtStart, interrupted, fresh, ta
   let deskElsewhere = null;
   if (!deskConfig && conv.repo) {
     const live = await liveDeskProposal(conv.repo).catch(() => null);
-    if (live && live.conv !== conv.id && conv.base === await repoDefaultBranch(conv.repo)) deskElsewhere = live;
+    if (live && live.conv === conv.id) deskElsewhere = { ...live, mine: true };
+    else if (live && conv.base === await repoDefaultBranch(conv.repo)) deskElsewhere = live;
   }
   // Inbound messages that arrived after the turn started belong to the next turn.
   const all = conversations.messages(conv.id).filter((m) => m.seq <= seqAtStart || (m.from && m.from.type === 'colleague'));
@@ -1671,10 +1680,11 @@ async function deliverDesk(conv, dir, cacheDir, remoteHead, agent) {
   if (pushedNow) {
     // A second desk setup proposal: ask the conversation (once) to take it out.
     const other = await recordDeskProposal(conv, dir).catch((e) => { console.error(`[desk] ${conv.repo}: ${e.message}`); return null; });
-    if (other && !conv.deskDuplicateNoted) {
+    // Only on Ragent's own branches: a person's PR keeps what they put there.
+    if (other && !conv.deskDuplicateNoted && /^ragent\//.test(conv.branch)) {
       conversations.appendMessage(conv.id, {
         from: { type: 'system', login: 'ragent' }, channel: 'ragent',
-        text: `Your branch adds .ragent/desk.json, but one is already proposed on \`${other.branch}\`${other.pr ? ` (PR #${other.pr})` : ''}. Remove it from your branch (commit the removal); nothing else to do.`,
+        text: `Your branch adds .ragent/desk.json, but one is already proposed on \`${other.branch}\`${other.pr ? ` (PR #${other.pr})` : ''}. Remove it from your branch (commit the removal) unless your task is about the desk setup itself.`,
       });
       conv = conversations.update(conv.id, { deskDuplicateNoted: true });
       setImmediate(() => scheduleConversation(conv.id));
