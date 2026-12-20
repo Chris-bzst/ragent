@@ -227,13 +227,6 @@ function workerSummary(c) {
 
 // A title for a list or a PR: the given one, or the task's first line, cut
 // at a word boundary.
-// The task an orchestrated worker was given, for its PR description.
-function taskOf(conv) {
-  const first = conversations.messages(conv.id).find((m) => m.channel === 'orchestrator');
-  const text = first ? String(first.text).trim() : conv.title;
-  return `**Task**\n\n${text.length > 3000 ? `${text.slice(0, 3000)}…` : text}`;
-}
-
 function shortTitle(given, task) {
   const t = String(given || '').replace(/\s+/g, ' ').trim() || String(task || '').split('\n')[0].trim();
   if (t.length <= 72) return t;
@@ -1100,26 +1093,48 @@ function tryGit(dir, ...args) {
   try { return git(dir, ...args); } catch (_) { return null; }
 }
 
-// Another open conversation of this repo whose branch already adds a
-// .ragent/desk.json: one proposal per repository, not one per PR.
-function deskProposedElsewhere(conv) {
-  if (!conv || !conv.repo) return null;
-  const cacheDir = repoCacheDir(conv.repo);
-  for (const c of conversations.list()) {
-    if (c.id === conv.id || c.repo !== conv.repo || c.status === 'closed' || !c.branch) continue;
-    for (const ref of [`refs/remotes/origin/${c.branch}`, `refs/ragent/conv/${c.id}`]) {
-      const body = tryGit(cacheDir, 'show', `${ref}:.ragent/desk.json`);
-      if (body !== null) return { branch: c.branch, pr: c.prNumber || null, body: body.slice(0, 1000) };
-    }
+// One .ragent/desk.json proposal per repository: the first conversation
+// whose pushed branch adds one (to the default branch) is recorded here;
+// while it is open, other workers are told not to add another.
+const DESK_PROPOSALS = path.join(RAGENT_STATE_DIR, 'desk-proposals.json');
+function deskProposals() {
+  try { return JSON.parse(fs.readFileSync(DESK_PROPOSALS, 'utf8')) || {}; } catch (_) { return {}; }
+}
+function saveDeskProposals(all) {
+  try { fs.mkdirSync(RAGENT_STATE_DIR, { recursive: true }); fs.writeFileSync(DESK_PROPOSALS, JSON.stringify(all, null, 2)); }
+  catch (e) { console.error(`[desk] could not save desk proposals: ${e.message}`); }
+}
+// The live proposal of conv's repository, or null (none, it is conv's own,
+// or it ended: its conversation closed or its PR is no longer open).
+async function liveDeskProposal(repo) {
+  const all = deskProposals();
+  const rec = all[repo];
+  if (!rec) return null;
+  const owner = conversations.get(rec.conv);
+  let live = !!owner && owner.status !== 'closed';
+  if (live && owner.prNumber) {
+    const pr = await getPull(repo, owner.prNumber);
+    if (pr && pr.state !== 'open') live = false; // unknown (null): keep it
   }
-  return null;
+  if (!live) { delete all[repo]; saveDeskProposals(all); return null; }
+  return { conv: owner.id, branch: owner.branch, pr: owner.prNumber || null };
+}
+// After a push: does this branch add .ragent/desk.json to the default branch? Then it is the proposal, unless one is live.
+async function recordDeskProposal(conv, dir) {
+  const added = tryGit(dir, 'diff', '--name-only', '--diff-filter=A', `refs/remotes/origin/${conv.base}...HEAD`, '--', '.ragent/desk.json');
+  if (!added) return;
+  if (conv.base !== await repoDefaultBranch(conv.repo)) return;
+  const live = await liveDeskProposal(conv.repo);
+  if (live) return;
+  const all = deskProposals();
+  all[conv.repo] = { conv: conv.id, at: new Date().toISOString() };
+  saveDeskProposals(all);
 }
 
-function deskSetupHint(cfg, conv) {
+function deskSetupHint(cfg, elsewhere) {
   if (!cfg) {
-    const elsewhere = deskProposedElsewhere(conv);
     if (elsewhere) {
-      return `- Dependencies are not set up for you: reinstall them yourself when the lockfile differs from what is installed. This repository has no \`.ragent/desk.json\` on its default branch yet; one is already proposed on \`${elsewhere.branch}\`${elsewhere.pr ? ` (PR #${elsewhere.pr})` : ''}: do NOT add one to your branch. It says: ${elsewhere.body.replace(/\s+/g, ' ').trim()}`;
+      return `- Dependencies are not set up for you: reinstall them yourself when the lockfile differs from what is installed. This repository has no \`.ragent/desk.json\` on its default branch yet; one is already proposed on \`${elsewhere.branch}\`${elsewhere.pr ? ` (PR #${elsewhere.pr})` : ''}: do NOT add one to your branch (if your branch adds one, remove it).`;
     }
     return '- Dependencies are not set up for you: reinstall them yourself when the lockfile differs from what is installed. This repository has no `.ragent/desk.json` yet; once you know how to install its dependencies and run its tests, add one to your branch, e.g. `{"setup": "npm ci", "inputs": ["package-lock.json"], "test": "npm test"}` — the server then sets up every working copy before work starts (it takes effect when merged into the default branch). Mention it in your reply: it is not part of the task.';
   }
@@ -1152,6 +1167,11 @@ function replyTarget(conv, msgs) {
 }
 
 async function buildTurnPrompt(conv, agent, { seqAtStart, interrupted, fresh, target, notes = [], dir, deskConfig }) {
+  let deskElsewhere = null;
+  if (!deskConfig && conv.repo) {
+    const live = await liveDeskProposal(conv.repo).catch(() => null);
+    if (live && live.conv !== conv.id) deskElsewhere = live;
+  }
   // Inbound messages that arrived after the turn started belong to the next turn.
   const all = conversations.messages(conv.id).filter((m) => m.seq <= seqAtStart || (m.from && m.from.type === 'colleague'));
   const isNew = (m) => m.seq > conv.processedSeq && m.seq <= seqAtStart && !(m.from && m.from.type === 'colleague');
@@ -1184,7 +1204,7 @@ ${conv.repo ? `- Your working directory is a checkout of ${conv.repo} on branch 
 - This turn your working directory is \`${dir}\`. Work only under it: paths you remember from earlier turns may belong to another working copy now.` : `- This work is not about a repository. Your working directory \`${dir}\` is this conversation's scratch directory, kept between its turns; nothing in it is pushed or published. This conversation continues across turns: you will be woken again when new messages arrive.`}
 - You are a worker on this conversation. Instance notes about orchestrating or delegating work are for the orchestrator and the operator, not for you.
 ${conv.repo ? `- The working copy is reused between turns and conversations: files git ignores (installed dependencies, build caches) may be left from earlier work. Reuse them.
-${deskSetupHint(deskConfig, conv)}
+${deskSetupHint(deskConfig, deskElsewhere)}
 ` : ''}- Decide what the new messages need:
   • a question or a discussion → answer it.${conv.repo ? ' Read the actual code to ground the answer. Do not commit.' : ''}
 ${conv.repo ? `  • a code change → make focused changes (nothing unrelated) and COMMIT them on the current branch. Do NOT push and do NOT open a pull request: the server pushes \`${conv.branch}\` and opens or updates the PR for you.` : '  • a task → do it here; if it turns out to need a change in a repository, say which and what, instead of changing it yourself.'}
@@ -1619,6 +1639,7 @@ async function deliverDesk(conv, dir, cacheDir, remoteHead, agent) {
   if (ahead) git(cacheDir, 'update-ref', `refs/ragent/conv/${conv.id}`, head);
   else tryGit(cacheDir, 'update-ref', '-d', `refs/ragent/conv/${conv.id}`);
   conv = conversations.update(conv.id, { pushedHead });
+  if (pushedNow) await recordDeskProposal(conv, dir).catch((e) => console.error(`[desk] ${conv.repo}: ${e.message}`));
   let prOpened = null;
   if (ahead && pushedHead === head && (pushedNow || !conv.prNumber)) {
     const pr = await ensurePullRequest(conv, agent);
@@ -2216,7 +2237,7 @@ async function ensurePullRequest(conv, agent) {
     head: conv.branch, base: conv.base,
     body: conv.issueNumber
       ? `Implements #${conv.issueNumber}.\n\nCloses #${conv.issueNumber}\n\n— generated by ${who} from the issue; Probe will verify the preview.`
-      : `${conv.orchestrated ? `${taskOf(conv)}\n\n` : conv.web ? `From a conversation in the Ragent web view: "${conv.title}"\n\n` : ''}— generated by ${who}.`,
+      : `${conv.orchestrated ? `Task: "${conv.title}"\n\n` : conv.web ? `From a conversation in the Ragent web view: "${conv.title}"\n\n` : ''}— generated by ${who}.`,
   });
   const r = await githubPost(`/repos/${conv.repo}/pulls`, payload);
   let number = null;

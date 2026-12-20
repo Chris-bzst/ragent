@@ -1864,7 +1864,7 @@ test('the orchestrator directs workers', async (t) => {
     assert.ok(w, 'the worker carries the title');
     const pr = Object.values(gh.state.pulls).find((p) => p.head.ref === w.branch);
     assert.strictEqual(pr.title, 'Add a greeting file');
-    assert.match(pr.body, /\*\*Task\*\*\n\nPlease add a greeting file MAKE_COMMIT:greet\.txt so that visitors/);
+    assert.match(pr.body, /^Task: "Add a greeting file"/, 'the title only: task text can hold what should not go public');
     await quiet();
     const m = (await answers()).length;
     await say('ORCH_START:-|Look into the flaky integration tests of the payment service and write down what you find, with the exact failing assertions');
@@ -1874,18 +1874,35 @@ test('the orchestrator directs workers', async (t) => {
   });
 
   await t.test('desk setup is proposed once per repository, not in every PR', async () => {
+    const deskHint = (re) => stubCalls(world).filter((c) => re.test(c.prompt)).pop().prompt;
     await quiet();
     const n = (await answers()).length;
     await say(`ORCH_START_T:${REPO}|Set up the desk|MAKE_DESK MAKE_COMMIT:desk-a.txt`);
     await waitAnswers(n + 2, 'first worker done');
     const first = (await workersNow()).find((x) => x.title === 'Set up the desk');
+    // Its own later turns are not told it is someone else's.
     await quiet();
-    const m = (await answers()).length;
+    let m = (await answers()).length;
+    await say('ORCH_SEND:CHECK_WIP:desk-a.txt');
+    await waitAnswers(m + 2, 'follow-up done');
+    assert.doesNotMatch(deskHint(/CHECK_WIP:desk-a\.txt/), /already proposed/);
+    // Another worker is told not to add one.
+    await quiet();
+    m = (await answers()).length;
     await say(`ORCH_START_T:${REPO}|Another change|MAKE_COMMIT:desk-b.txt`);
     await waitAnswers(m + 2, 'second worker done');
-    const call = stubCalls(world).filter((c) => /desk-b\.txt/.test(c.prompt)).pop();
-    assert.match(call.prompt, new RegExp(`one is already proposed on \`${first.branch}\` \\(PR #\\d+\\): do NOT add one to your branch\\. It says: \\{"setup": "", "test": "npm test"\\}`));
-    assert.doesNotMatch(call.prompt, /add one to your branch, e\.g\./);
-    assert.match(call.prompt, /Write it in the language of the messages you are answering/);
+    const second = deskHint(/desk-b\.txt/);
+    assert.match(second, new RegExp(`one is already proposed on \`${first.branch}\` \\(PR #${first.pr}\\): do NOT add one to your branch \\(if your branch adds one, remove it\\)\\.`));
+    assert.doesNotMatch(second, /npm test"\}/, 'the other branch\'s file is not quoted');
+    assert.match(second, /Write it in the language of the messages you are answering/);
+    // Once that PR is closed without merging, the next worker may propose one again.
+    gh.state.pulls[first.pr].state = 'closed';
+    await quiet();
+    m = (await answers()).length;
+    await say(`ORCH_START_T:${REPO}|A third change|MAKE_COMMIT:desk-c.txt`);
+    await waitAnswers(m + 2, 'third worker done');
+    const third = deskHint(/desk-c\.txt/);
+    assert.doesNotMatch(third, /already proposed/);
+    assert.match(third, /add one to your branch, e\.g\./);
   });
 });
