@@ -1095,40 +1095,59 @@ function tryGit(dir, ...args) {
 
 // One .ragent/desk.json proposal per repository: the first conversation
 // whose pushed branch adds one (to the default branch) is recorded here;
-// while it is open, other workers are told not to add another.
+// while it is open, other workers are told not to add another. Network
+// checks run first; the file is then re-read and changed synchronously, so
+// concurrent turns never write over each other's records.
 const DESK_PROPOSALS = path.join(RAGENT_STATE_DIR, 'desk-proposals.json');
 function deskProposals() {
   try { return JSON.parse(fs.readFileSync(DESK_PROPOSALS, 'utf8')) || {}; } catch (_) { return {}; }
 }
-function saveDeskProposals(all) {
+function updateDeskProposals(fn) {
+  const all = deskProposals();
+  if (fn(all) === false) return;
   try { fs.mkdirSync(RAGENT_STATE_DIR, { recursive: true }); fs.writeFileSync(DESK_PROPOSALS, JSON.stringify(all, null, 2)); }
   catch (e) { console.error(`[desk] could not save desk proposals: ${e.message}`); }
 }
-// The live proposal of conv's repository, or null (none, it is conv's own,
-// or it ended: its conversation closed or its PR is no longer open).
+const dropDeskProposal = (repo, convId) => updateDeskProposals((all) => {
+  if (!all[repo] || all[repo].conv !== convId) return false; // someone else's by now
+  delete all[repo];
+});
+// The repository's live proposal, or null. It ends when its PR is no longer
+// open (or, before it has a PR, when its conversation closes).
 async function liveDeskProposal(repo) {
-  const all = deskProposals();
-  const rec = all[repo];
+  const rec = deskProposals()[repo];
   if (!rec) return null;
   const owner = conversations.get(rec.conv);
-  let live = !!owner && owner.status !== 'closed';
+  let live = !!owner;
   if (live && owner.prNumber) {
     const pr = await getPull(repo, owner.prNumber);
     if (pr && pr.state !== 'open') live = false; // unknown (null): keep it
+  } else if (live && owner.status === 'closed') {
+    live = false;
   }
-  if (!live) { delete all[repo]; saveDeskProposals(all); return null; }
+  if (!live) { dropDeskProposal(repo, rec.conv); return null; }
   return { conv: owner.id, branch: owner.branch, pr: owner.prNumber || null };
 }
-// After a push: does this branch add .ragent/desk.json to the default branch? Then it is the proposal, unless one is live.
+// After a push. Returns a note for the conversation when its branch adds a
+// second proposal.
 async function recordDeskProposal(conv, dir) {
-  const added = tryGit(dir, 'diff', '--name-only', '--diff-filter=A', `refs/remotes/origin/${conv.base}...HEAD`, '--', '.ragent/desk.json');
-  if (!added) return;
-  if (conv.base !== await repoDefaultBranch(conv.repo)) return;
+  const adds = !!tryGit(dir, 'diff', '--name-only', '--diff-filter=A', `refs/remotes/origin/${conv.base}...HEAD`, '--', '.ragent/desk.json');
   const live = await liveDeskProposal(conv.repo);
-  if (live) return;
-  const all = deskProposals();
-  all[conv.repo] = { conv: conv.id, at: new Date().toISOString() };
-  saveDeskProposals(all);
+  if (live && live.conv === conv.id) {
+    if (!adds) dropDeskProposal(conv.repo, conv.id); // it took the file out again
+    return null;
+  }
+  if (!adds) return null;
+  if (live) return live;
+  if (conv.base !== await repoDefaultBranch(conv.repo)) return null; // proposes to another base, not the default branch
+  let taken = null;
+  updateDeskProposals((all) => {
+    if (all[conv.repo] && all[conv.repo].conv !== conv.id) { taken = all[conv.repo]; return false; } // recorded meanwhile
+    all[conv.repo] = { conv: conv.id, at: new Date().toISOString() };
+  });
+  if (!taken) return null;
+  const owner = conversations.get(taken.conv);
+  return owner ? { conv: owner.id, branch: owner.branch, pr: owner.prNumber || null } : null;
 }
 
 function deskSetupHint(cfg, elsewhere) {
@@ -1161,7 +1180,7 @@ function replyTarget(conv, msgs) {
     const m = msgs[i];
     if (m.from && m.from.type === 'colleague') continue;
     if (m.replyTo) return m.replyTo;
-    if (m.channel === 'web' || m.channel === 'orchestrator') web = true;
+    if (m.channel === 'web' || m.channel === 'orchestrator' || m.channel === 'ragent') web = true; // replies to these stay in Ragent
   }
   return web ? 'web' : (conv.issueNumber || conv.prNumber || 'web');
 }
@@ -1639,7 +1658,18 @@ async function deliverDesk(conv, dir, cacheDir, remoteHead, agent) {
   if (ahead) git(cacheDir, 'update-ref', `refs/ragent/conv/${conv.id}`, head);
   else tryGit(cacheDir, 'update-ref', '-d', `refs/ragent/conv/${conv.id}`);
   conv = conversations.update(conv.id, { pushedHead });
-  if (pushedNow) await recordDeskProposal(conv, dir).catch((e) => console.error(`[desk] ${conv.repo}: ${e.message}`));
+  if (pushedNow) {
+    // A second desk setup proposal: ask the conversation (once) to take it out.
+    const other = await recordDeskProposal(conv, dir).catch((e) => { console.error(`[desk] ${conv.repo}: ${e.message}`); return null; });
+    if (other && !conv.deskDuplicateNoted) {
+      conversations.appendMessage(conv.id, {
+        from: { type: 'system', login: 'ragent' }, channel: 'ragent',
+        text: `Your branch adds .ragent/desk.json, but one is already proposed on \`${other.branch}\`${other.pr ? ` (PR #${other.pr})` : ''}. Remove it from your branch (commit the removal); nothing else to do.`,
+      });
+      conv = conversations.update(conv.id, { deskDuplicateNoted: true });
+      setImmediate(() => scheduleConversation(conv.id));
+    }
+  }
   let prOpened = null;
   if (ahead && pushedHead === head && (pushedNow || !conv.prNumber)) {
     const pr = await ensurePullRequest(conv, agent);

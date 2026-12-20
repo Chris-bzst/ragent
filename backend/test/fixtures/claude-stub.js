@@ -16,6 +16,7 @@
 //   REMEMBER:<w>         ask to remember "prefers <w>" about the operator
 //   CALL_MEMORY          try to accept a memory proposal through the web and local APIs
 //   MAKE_DESK            commit a .ragent/desk.json
+//   UNDESK               remove it again (also on Ragent's "Remove it from your branch")
 //   INSTALL              "install a dependency": write node_modules/dep.txt (git-ignored)
 //   CHECK_DEPS           report whether node_modules/dep.txt exists
 //   SLOW                 sleep 4s before answering (to kill the server mid-turn)
@@ -26,6 +27,7 @@
 // `ragent` on its PATH; <worker> is the newest one:
 //   ORCH_START:<repo|->|<task to end of line>   ragent worker start
 //   ORCH_START_T:<repo|->|<title>|<task>        the same, with --title
+//   ORCH_SEND_T:<title>|<message>               ragent worker send, to the worker with that title
 //   ORCH_SEND:<message to end of line>          ragent worker send <worker>
 //   ORCH_LS  ORCH_LOG  ORCH_STOP                ragent worker ls | log | stop <worker>
 //   ORCH_SILENT          reply with [silent]
@@ -72,7 +74,7 @@ process.stdin.on('end', async () => {
   if (sid) fs.writeFileSync(path.join(sessions, sid), 'x');
   const orchPart = prompt.split('--- NEW MESSAGES')[1] || '';
   // The orchestrator does not act on the markers in tasks it passes on.
-  const newPart = process.env.RAGENT_ORCHESTRATOR_TOKEN ? orchPart.replace(/ORCH_(START|START_T|SEND):.*$/gm, '').replace(/^\[worker .*$/gm, '') : orchPart;
+  const newPart = process.env.RAGENT_ORCHESTRATOR_TOKEN ? orchPart.replace(/ORCH_(START|START_T|SEND|SEND_T):.*$/gm, '').replace(/^\[worker .*$/gm, '') : orchPart;
   const stream = args.includes('stream-json') && !/\bPLAIN_OUTPUT\b/.test(newPart);
   const emit = (m) => { if (stream) process.stdout.write(JSON.stringify(m) + '\n'); };
   emit({ type: 'system', subtype: 'init', session_id: sid });
@@ -99,6 +101,11 @@ process.stdin.on('end', async () => {
     execFileSync('git', ['add', '.ragent/desk.json']);
     execFileSync('git', ['commit', '-q', '-m', 'Add .ragent/desk.json']);
     said.push('proposed a desk setup');
+  }
+  if ((/\bUNDESK\b/.test(newPart) || /Remove it from your branch/.test(newPart)) && fs.existsSync('.ragent/desk.json')) {
+    execFileSync('git', ['rm', '-q', '.ragent/desk.json']);
+    execFileSync('git', ['commit', '-q', '-m', 'Remove .ragent/desk.json']);
+    said.push('removed the desk setup');
   }
   for (const m of newPart.matchAll(/BRANCH_COMMIT:([\w.-]+)/g)) {
     // Commit on a side branch, off the conversation's branch.
@@ -175,6 +182,10 @@ process.stdin.on('end', async () => {
       if ((m = line.match(/ORCH_START:(\S+)\|(.+)$/))) said.push(ragent('worker', 'start', ...(m[1] === '-' ? [] : [m[1]]), m[2].trim()));
       if ((m = line.match(/ORCH_START_T:(\S+)\|([^|]+)\|(.+)$/))) said.push(ragent('worker', 'start', ...(m[1] === '-' ? [] : [m[1]]), '--title', m[2].trim(), m[3].trim()));
       if ((m = line.match(/ORCH_SEND:(.+)$/))) said.push(ragent('worker', 'send', newest(), m[1].trim()));
+      if ((m = line.match(/ORCH_SEND_T:([^|]+)\|(.+)$/))) {
+        const row = ragent('worker', 'ls', '--all').split('\n').find((l) => l.endsWith(` ${m[1].trim()}`));
+        said.push(ragent('worker', 'send', (row || '').split(/\s+/)[0], m[2].trim()));
+      }
     }
     if (/\bORCH_LS\b/.test(newPart)) said.push(`ls=[${ragent('worker', 'ls')}]`);
     if (/\bORCH_LOG\b/.test(newPart)) said.push(`log=[${ragent('worker', 'log', newest())}]`);

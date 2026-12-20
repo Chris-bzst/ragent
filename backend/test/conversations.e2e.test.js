@@ -1905,4 +1905,42 @@ test('the orchestrator directs workers', async (t) => {
     assert.doesNotMatch(third, /already proposed/);
     assert.match(third, /add one to your branch, e\.g\./);
   });
+
+  await t.test('review: desk setup proposals under concurrency, removal and a stopped owner', async () => {
+    const proposals = () => { try { return JSON.parse(fs.readFileSync(path.join(world.ws, '.ragent', 'desk-proposals.json'), 'utf8')); } catch (_) { return {}; } };
+    const byTitle = async (t) => (await workersNow()).find((x) => x.title === t);
+    const lastPrompt = (re) => stubCalls(world).filter((c) => re.test(c.prompt)).pop().prompt;
+    await quiet();
+    // Two workers both add one (turns of a repo run one at a time, so A pushes first): A's is the proposal; B is asked to take its copy out.
+    await say(`ORCH_START_T:${REPO}|Desk A|MAKE_DESK SLOW MAKE_COMMIT:da.txt\nORCH_START_T:${REPO}|Desk B|MAKE_DESK MAKE_COMMIT:db.txt`);
+    await waitFor(async () => (await byTitle('Desk A')) && (await byTitle('Desk B')), 'both started');
+    await quiet();
+    const a = await byTitle('Desk A');
+    const b = await byTitle('Desk B');
+    assert.strictEqual(proposals()[REPO].conv, a.id, 'A pushed first');
+    assert.strictEqual(remoteFile(world, a.branch, '.ragent/desk.json'), '{"setup": "", "test": "npm test"}\n');
+    assert.strictEqual(remoteFile(world, b.branch, '.ragent/desk.json'), null, 'B took its copy out');
+    const bMsgs = (await local(srv.port, 'GET', `/api/conversations/${b.id}`)).body.messages;
+    assert.strictEqual(bMsgs.filter((m) => m.channel === 'ragent').length, 1, 'asked once');
+    assert.strictEqual(bMsgs.pop().channel, 'web', 'the answer stays in Ragent');
+    // The owner takes its file out: the proposal ends, the next worker may propose one.
+    let n = (await answers()).length;
+    await say('ORCH_SEND_T:Desk A|UNDESK');
+    await waitAnswers(n + 2, 'A removed it');
+    await quiet();
+    assert.strictEqual(proposals()[REPO], undefined);
+    n = (await answers()).length;
+    await say(`ORCH_START_T:${REPO}|Desk C|MAKE_DESK MAKE_COMMIT:dc.txt`);
+    await waitAnswers(n + 2, 'C proposed one');
+    await quiet();
+    const c = await byTitle('Desk C');
+    assert.strictEqual(proposals()[REPO].conv, c.id);
+    // Stopping the owner leaves its PR open: still the proposal.
+    const metaPath = path.join(world.ws, '.ragent', 'conversations', c.id, 'meta.json');
+    fs.writeFileSync(metaPath, JSON.stringify({ ...JSON.parse(fs.readFileSync(metaPath, 'utf8')), status: 'closed' }));
+    n = (await answers()).length;
+    await say(`ORCH_START_T:${REPO}|Desk D|MAKE_COMMIT:dd.txt`);
+    await waitAnswers(n + 2, 'D done');
+    assert.match(lastPrompt(/dd\.txt/), new RegExp(`already proposed on \`${c.branch}\``));
+  });
 });
