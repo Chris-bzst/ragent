@@ -1942,5 +1942,21 @@ test('the orchestrator directs workers', async (t) => {
     await say(`ORCH_START_T:${REPO}|Desk D|MAKE_COMMIT:dd.txt`);
     await waitAnswers(n + 2, 'D done');
     assert.match(lastPrompt(/dd\.txt/), new RegExp(`already proposed on \`${c.branch}\``));
+    // A PR onto another base is no competing proposal: no hint, and not asked to take its file out.
+    execFileSync('git', ['-C', world.bare, 'branch', 'stack-1', 'feature-x']);
+    gh.state.pulls[901] = { number: 901, title: 'Stacked', state: 'open', head: { ref: 'stack-1', repo: { full_name: REPO } }, base: { ref: 'feature-x' } };
+    await webhook(srv.port, 'issue_comment', ragentComment(901, 'MAKE_DESK MAKE_COMMIT:stacked.txt', { pr: true }));
+    await waitFor(() => remoteFile(world, 'stack-1', 'stacked.txt'), 'stacked commit pushed');
+    await quiet();
+    assert.doesNotMatch(lastPrompt(/stacked\.txt/), /already proposed/);
+    assert.ok(remoteFile(world, 'stack-1', '.ragent/desk.json'), 'kept: it is not a duplicate');
+    assert.strictEqual(proposals()[REPO].conv, c.id);
+    // The owner's PR closed unmerged: the proposal ends, even though its conversation lives on.
+    gh.state.pulls[c.pr].state = 'closed';
+    n = (await answers()).length;
+    await say(`ORCH_START_T:${REPO}|Desk E|MAKE_COMMIT:de.txt`);
+    await waitAnswers(n + 2, 'E done');
+    assert.match(lastPrompt(/de\.txt/), /add one to your branch, e\.g\./);
+    assert.strictEqual(proposals()[REPO], undefined);
   });
 });

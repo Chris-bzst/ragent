@@ -1112,42 +1112,46 @@ const dropDeskProposal = (repo, convId) => updateDeskProposals((all) => {
   if (!all[repo] || all[repo].conv !== convId) return false; // someone else's by now
   delete all[repo];
 });
-// The repository's live proposal, or null. It ends when its PR is no longer
-// open (or, before it has a PR, when its conversation closes).
+// The repository's live proposal, or null. It is the branch and PR it was
+// made on: it ends when that PR is no longer open (or, before there is a
+// PR, when its conversation closes or moves to another branch).
 async function liveDeskProposal(repo) {
   const rec = deskProposals()[repo];
   if (!rec) return null;
   const owner = conversations.get(rec.conv);
   let live = !!owner;
-  if (live && owner.prNumber) {
-    const pr = await getPull(repo, owner.prNumber);
+  if (live && rec.pr) {
+    const pr = await getPull(repo, rec.pr);
     if (pr && pr.state !== 'open') live = false; // unknown (null): keep it
-  } else if (live && owner.status === 'closed') {
-    live = false;
+  } else if (live) {
+    live = owner.status !== 'closed' && owner.branch === rec.branch;
   }
   if (!live) { dropDeskProposal(repo, rec.conv); return null; }
-  return { conv: owner.id, branch: owner.branch, pr: owner.prNumber || null };
+  return { conv: rec.conv, branch: rec.branch, pr: rec.pr || null };
 }
 // After a push. Returns a note for the conversation when its branch adds a
 // second proposal.
 async function recordDeskProposal(conv, dir) {
-  const adds = !!tryGit(dir, 'diff', '--name-only', '--diff-filter=A', `refs/remotes/origin/${conv.base}...HEAD`, '--', '.ragent/desk.json');
+  const diff = tryGit(dir, 'diff', '--name-only', '--diff-filter=A', `refs/remotes/origin/${conv.base}...HEAD`, '--', '.ragent/desk.json');
+  if (diff === null) return null; // git failed: change nothing
+  const adds = !!diff;
   const live = await liveDeskProposal(conv.repo);
   if (live && live.conv === conv.id) {
     if (!adds) dropDeskProposal(conv.repo, conv.id); // it took the file out again
+    else if (conv.prNumber && !live.pr) updateDeskProposals((all) => { if (!all[conv.repo] || all[conv.repo].conv !== conv.id) return false; all[conv.repo].pr = conv.prNumber; });
     return null;
   }
   if (!adds) return null;
+  // Only a branch onto the default branch proposes the desk setup (the
+  // one the server reads); one for another base competes with nothing.
+  if (conv.base !== await repoDefaultBranch(conv.repo)) return null;
   if (live) return live;
-  if (conv.base !== await repoDefaultBranch(conv.repo)) return null; // proposes to another base, not the default branch
   let taken = null;
   updateDeskProposals((all) => {
     if (all[conv.repo] && all[conv.repo].conv !== conv.id) { taken = all[conv.repo]; return false; } // recorded meanwhile
-    all[conv.repo] = { conv: conv.id, at: new Date().toISOString() };
+    all[conv.repo] = { conv: conv.id, branch: conv.branch, pr: conv.prNumber || null, at: new Date().toISOString() };
   });
-  if (!taken) return null;
-  const owner = conversations.get(taken.conv);
-  return owner ? { conv: owner.id, branch: owner.branch, pr: owner.prNumber || null } : null;
+  return taken ? { conv: taken.conv, branch: taken.branch, pr: taken.pr || null } : null;
 }
 
 function deskSetupHint(cfg, elsewhere) {
@@ -1189,7 +1193,7 @@ async function buildTurnPrompt(conv, agent, { seqAtStart, interrupted, fresh, ta
   let deskElsewhere = null;
   if (!deskConfig && conv.repo) {
     const live = await liveDeskProposal(conv.repo).catch(() => null);
-    if (live && live.conv !== conv.id) deskElsewhere = live;
+    if (live && live.conv !== conv.id && conv.base === await repoDefaultBranch(conv.repo)) deskElsewhere = live;
   }
   // Inbound messages that arrived after the turn started belong to the next turn.
   const all = conversations.messages(conv.id).filter((m) => m.seq <= seqAtStart || (m.from && m.from.type === 'colleague'));
@@ -1658,6 +1662,12 @@ async function deliverDesk(conv, dir, cacheDir, remoteHead, agent) {
   if (ahead) git(cacheDir, 'update-ref', `refs/ragent/conv/${conv.id}`, head);
   else tryGit(cacheDir, 'update-ref', '-d', `refs/ragent/conv/${conv.id}`);
   conv = conversations.update(conv.id, { pushedHead });
+  let prOpened = null;
+  if (ahead && pushedHead === head && (pushedNow || !conv.prNumber)) {
+    const pr = await ensurePullRequest(conv, agent);
+    if (pr && pr.opened) prOpened = pr.number;
+    conv = conversations.get(conv.id);
+  }
   if (pushedNow) {
     // A second desk setup proposal: ask the conversation (once) to take it out.
     const other = await recordDeskProposal(conv, dir).catch((e) => { console.error(`[desk] ${conv.repo}: ${e.message}`); return null; });
@@ -1669,12 +1679,6 @@ async function deliverDesk(conv, dir, cacheDir, remoteHead, agent) {
       conv = conversations.update(conv.id, { deskDuplicateNoted: true });
       setImmediate(() => scheduleConversation(conv.id));
     }
-  }
-  let prOpened = null;
-  if (ahead && pushedHead === head && (pushedNow || !conv.prNumber)) {
-    const pr = await ensurePullRequest(conv, agent);
-    if (pr && pr.opened) prOpened = pr.number;
-    conv = conversations.get(conv.id);
   }
   return { conv, footer, prOpened };
 }
