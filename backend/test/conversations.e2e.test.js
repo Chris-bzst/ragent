@@ -1949,7 +1949,7 @@ test('the orchestrator directs workers', async (t) => {
     await webhook(srv.port, 'issue_comment', ragentComment(901, 'MAKE_DESK MAKE_COMMIT:stacked.txt', { pr: true }));
     await waitFor(() => remoteFile(world, 'stack-1', 'stacked.txt'), 'stacked commit pushed');
     await quiet();
-    assert.doesNotMatch(lastPrompt(/stacked\.txt/), /already proposed/);
+    assert.match(lastPrompt(/stacked\.txt/), /already proposed on `[^`]+` \(PR #\d+\): do NOT add one to your branch \(leave any that is already there as it is\)/);
     assert.ok(remoteFile(world, 'stack-1', '.ragent/desk.json'), 'kept: it is not a duplicate');
     assert.strictEqual(proposals()[REPO].conv, c.id);
     // A person's PR that adds one keeps it: only Ragent's own branches are asked to remove a duplicate.
@@ -1964,9 +1964,22 @@ test('the orchestrator directs workers', async (t) => {
     await waitFor(() => remoteFile(world, 'human-desk', 'human.txt'), 'pushed to the human branch');
     await quiet();
     const hid = index(world)[`pr:${REPO}#902`];
-    assert.doesNotMatch(lastPrompt(/human\.txt/), /already proposed/, 'not told to remove it either');
+    assert.match(lastPrompt(/human\.txt/), /leave any that is already there as it is/, 'not told to remove it either');
+    assert.doesNotMatch(lastPrompt(/human\.txt/), /remove it\)/);
     assert.strictEqual((await local(srv.port, 'GET', `/api/conversations/${hid}`)).body.messages.filter((m) => m.channel === 'ragent').length, 0);
     assert.strictEqual(remoteFile(world, 'human-desk', '.ragent/desk.json'), '{"test": "make test"}\n');
+    // A person who takes a worker over and commits one keeps it on hand-back.
+    const d = await byTitle('Desk D');
+    const took = await local(srv.port, 'POST', `/api/local/conversations/${d.id}/take`);
+    assert.strictEqual(took.status, 200);
+    fs.mkdirSync(path.join(took.body.path, '.ragent'), { recursive: true });
+    fs.writeFileSync(path.join(took.body.path, '.ragent', 'desk.json'), '{"test": "by hand"}\n');
+    execFileSync('git', ['-C', took.body.path, '-c', 'user.name=op', '-c', 'user.email=op@x', 'add', '.ragent/desk.json']);
+    execFileSync('git', ['-C', took.body.path, '-c', 'user.name=op', '-c', 'user.email=op@x', 'commit', '-q', '-m', 'desk by hand']);
+    assert.strictEqual((await local(srv.port, 'POST', `/api/local/conversations/${d.id}/release`, {})).status, 200);
+    await quiet();
+    assert.strictEqual(remoteFile(world, d.branch, '.ragent/desk.json'), '{"test": "by hand"}\n');
+    assert.strictEqual((await local(srv.port, 'GET', `/api/conversations/${d.id}`)).body.messages.filter((m) => m.channel === 'ragent').length, 0);
     // The owner's PR closed unmerged: the proposal ends, even though its conversation lives on.
     gh.state.pulls[c.pr].state = 'closed';
     n = (await answers()).length;
