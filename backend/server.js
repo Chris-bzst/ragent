@@ -225,7 +225,24 @@ function workerSummary(c) {
   };
 }
 
-async function startWorker({ repo, task }) {
+// A title for a list or a PR: the given one, or the task's first line, cut
+// at a word boundary.
+// The task an orchestrated worker was given, for its PR description.
+function taskOf(conv) {
+  const first = conversations.messages(conv.id).find((m) => m.channel === 'orchestrator');
+  const text = first ? String(first.text).trim() : conv.title;
+  return `**Task**\n\n${text.length > 3000 ? `${text.slice(0, 3000)}…` : text}`;
+}
+
+function shortTitle(given, task) {
+  const t = String(given || '').replace(/\s+/g, ' ').trim() || String(task || '').split('\n')[0].trim();
+  if (t.length <= 72) return t;
+  const cut = t.slice(0, 72);
+  const sp = cut.lastIndexOf(' ');
+  return `${(sp > 40 ? cut.slice(0, sp) : cut).replace(/[\s,.;:(\-–—]+$/, '')}…`;
+}
+
+async function startWorker({ repo, task, title }) {
   repo = String(repo || '').trim();
   task = String(task || '').trim();
   if (!task) throw Object.assign(new Error('a task is required'), { status: 400 });
@@ -242,7 +259,7 @@ async function startWorker({ repo, task }) {
     if (!r.ok) throw Object.assign(new Error(`cannot reach ${repo} on GitHub (HTTP ${r.status})`), { status: 400 });
     try { base = JSON.parse(r.body).default_branch || 'main'; } catch (_) { base = 'main'; }
   }
-  let conv = conversations.create({ repo, title: task.split('\n')[0].slice(0, 80), web: true, orchestrated: true, base, depth: 0, origin: null });
+  let conv = conversations.create({ repo, title: shortTitle(title, task), web: true, orchestrated: true, base, depth: 0, origin: null });
   if (repo) conv = conversations.update(conv.id, { branch: `ragent/w-${shortId(conv)}` });
   conversations.addKey(conv.id, `worker:${conv.id}`);
   conversations.appendMessage(conv.id, { from: { type: 'agent', login: 'orchestrator' }, channel: 'orchestrator', text: task });
@@ -1083,9 +1100,28 @@ function tryGit(dir, ...args) {
   try { return git(dir, ...args); } catch (_) { return null; }
 }
 
-function deskSetupHint(cfg) {
+// Another open conversation of this repo whose branch already adds a
+// .ragent/desk.json: one proposal per repository, not one per PR.
+function deskProposedElsewhere(conv) {
+  if (!conv || !conv.repo) return null;
+  const cacheDir = repoCacheDir(conv.repo);
+  for (const c of conversations.list()) {
+    if (c.id === conv.id || c.repo !== conv.repo || c.status === 'closed' || !c.branch) continue;
+    for (const ref of [`refs/remotes/origin/${c.branch}`, `refs/ragent/conv/${c.id}`]) {
+      const body = tryGit(cacheDir, 'show', `${ref}:.ragent/desk.json`);
+      if (body !== null) return { branch: c.branch, pr: c.prNumber || null, body: body.slice(0, 1000) };
+    }
+  }
+  return null;
+}
+
+function deskSetupHint(cfg, conv) {
   if (!cfg) {
-    return '- Dependencies are not set up for you: reinstall them yourself when the lockfile differs from what is installed. This repository has no `.ragent/desk.json` yet; once you know how to install its dependencies and run its tests, add one to your branch, e.g. `{"setup": "npm ci", "inputs": ["package-lock.json"], "test": "npm test"}` — the server then sets up every working copy before work starts (it takes effect when merged into the default branch).';
+    const elsewhere = deskProposedElsewhere(conv);
+    if (elsewhere) {
+      return `- Dependencies are not set up for you: reinstall them yourself when the lockfile differs from what is installed. This repository has no \`.ragent/desk.json\` on its default branch yet; one is already proposed on \`${elsewhere.branch}\`${elsewhere.pr ? ` (PR #${elsewhere.pr})` : ''}: do NOT add one to your branch. It says: ${elsewhere.body.replace(/\s+/g, ' ').trim()}`;
+    }
+    return '- Dependencies are not set up for you: reinstall them yourself when the lockfile differs from what is installed. This repository has no `.ragent/desk.json` yet; once you know how to install its dependencies and run its tests, add one to your branch, e.g. `{"setup": "npm ci", "inputs": ["package-lock.json"], "test": "npm test"}` — the server then sets up every working copy before work starts (it takes effect when merged into the default branch). Mention it in your reply: it is not part of the task.';
   }
   if (cfg.error) {
     return `- \`.ragent/desk.json\` exists on \`${cfg.branch}\` but is invalid (see the note above): fix it in your branch. Until then, reinstall dependencies yourself when the lockfile differs from what is installed.`;
@@ -1148,12 +1184,13 @@ ${conv.repo ? `- Your working directory is a checkout of ${conv.repo} on branch 
 - This turn your working directory is \`${dir}\`. Work only under it: paths you remember from earlier turns may belong to another working copy now.` : `- This work is not about a repository. Your working directory \`${dir}\` is this conversation's scratch directory, kept between its turns; nothing in it is pushed or published. This conversation continues across turns: you will be woken again when new messages arrive.`}
 - You are a worker on this conversation. Instance notes about orchestrating or delegating work are for the orchestrator and the operator, not for you.
 ${conv.repo ? `- The working copy is reused between turns and conversations: files git ignores (installed dependencies, build caches) may be left from earlier work. Reuse them.
-${deskSetupHint(deskConfig)}
+${deskSetupHint(deskConfig, conv)}
 ` : ''}- Decide what the new messages need:
   • a question or a discussion → answer it.${conv.repo ? ' Read the actual code to ground the answer. Do not commit.' : ''}
 ${conv.repo ? `  • a code change → make focused changes (nothing unrelated) and COMMIT them on the current branch. Do NOT push and do NOT open a pull request: the server pushes \`${conv.branch}\` and opens or updates the PR for you.` : '  • a task → do it here; if it turns out to need a change in a repository, say which and what, instead of changing it yourself.'}
   • an ambiguous request → ask the questions you need answered instead of guessing.
 - Your FINAL message is posted verbatim as ${where}. Write it straight to the reader: the answer, or what you changed and how you verified it. No preamble or meta-commentary ("here is my answer", "this is a question").
+- Write it in the language of the messages you are answering (a Chinese issue gets a Chinese reply). Code, comments and commit messages follow the repository's own conventions.
 ${conv.repo ? `- THIS repository is your only scope — never use your git credentials against any other repository.${peers.length ? ' If a change is needed in a peer repository, file a ragent-request (see above).' : ' If the task needs changes elsewhere, say so.'}` : '- Never use git credentials to push anywhere from here.'}
 - Keep your work notes current: when the plan, progress or a decision changes, end your final message with the COMPLETE updated notes (they replace the old ones; stay under ${WORKNOTES_MAX} bytes):
 \`\`\`ragent-worknotes
@@ -1915,7 +1952,10 @@ HOW YOU WORK
 - Decide what each message needs. Answer questions and take quick looks yourself. A repository Ragent has worked on has a clone at /workspace/.ragent/repos/<owner>-<repo>, without checked-out files: read it with git, e.g. \`git -C <clone> ls-tree -r --name-only origin/main\`, \`git -C <clone> show origin/main:<path>\`, \`git -C <clone> grep <pattern> origin/main\` (use the repository's default branch; the clone is as fresh as the last worker turn on it). Workers' working copies share these clones: never fetch, check out, commit or change anything there. Without a clone, or when answering needs real exploration, start a worker.
 - Anything that changes a repository, or takes more than a few minutes, goes to a worker. You never edit repositories yourself, and you keep your turns short so the operator can always reach you.
 - Your tools, run with Bash:
-    ragent worker start [owner/repo] "<task>"   start a worker (without a repo it works in a scratch directory); prints its id
+    ragent worker start [owner/repo] --title "<title>" "<task>"
+                                                 start a worker (without a repo it works in a scratch directory); prints its id.
+                                                 The title (under 60 characters) names it in the list and becomes its PR's title:
+                                                 write it like a good PR title in the repository's language.
     ragent worker send <id> "<message>"          more instructions for a worker (it reads them after its current turn)
     ragent worker ls                             every worker: id, where, state, task
     ragent worker log <id>                       a worker's recent messages and what it is doing
@@ -2176,7 +2216,7 @@ async function ensurePullRequest(conv, agent) {
     head: conv.branch, base: conv.base,
     body: conv.issueNumber
       ? `Implements #${conv.issueNumber}.\n\nCloses #${conv.issueNumber}\n\n— generated by ${who} from the issue; Probe will verify the preview.`
-      : `${conv.orchestrated ? `Task: "${conv.title}"\n\n` : conv.web ? `From a conversation in the Ragent web view: "${conv.title}"\n\n` : ''}— generated by ${who}.`,
+      : `${conv.orchestrated ? `${taskOf(conv)}\n\n` : conv.web ? `From a conversation in the Ragent web view: "${conv.title}"\n\n` : ''}— generated by ${who}.`,
   });
   const r = await githubPost(`/repos/${conv.repo}/pulls`, payload);
   let number = null;

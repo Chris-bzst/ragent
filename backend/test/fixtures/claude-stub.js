@@ -15,6 +15,7 @@
 //   ($HOME/keep-waking: always ask to be woken in 1s)
 //   REMEMBER:<w>         ask to remember "prefers <w>" about the operator
 //   CALL_MEMORY          try to accept a memory proposal through the web and local APIs
+//   MAKE_DESK            commit a .ragent/desk.json
 //   INSTALL              "install a dependency": write node_modules/dep.txt (git-ignored)
 //   CHECK_DEPS           report whether node_modules/dep.txt exists
 //   SLOW                 sleep 4s before answering (to kill the server mid-turn)
@@ -24,6 +25,7 @@
 // As the orchestrator (RAGENT_ORCHESTRATOR_TOKEN is set), through the real
 // `ragent` on its PATH; <worker> is the newest one:
 //   ORCH_START:<repo|->|<task to end of line>   ragent worker start
+//   ORCH_START_T:<repo|->|<title>|<task>        the same, with --title
 //   ORCH_SEND:<message to end of line>          ragent worker send <worker>
 //   ORCH_LS  ORCH_LOG  ORCH_STOP                ragent worker ls | log | stop <worker>
 //   ORCH_SILENT          reply with [silent]
@@ -70,7 +72,7 @@ process.stdin.on('end', async () => {
   if (sid) fs.writeFileSync(path.join(sessions, sid), 'x');
   const orchPart = prompt.split('--- NEW MESSAGES')[1] || '';
   // The orchestrator does not act on the markers in tasks it passes on.
-  const newPart = process.env.RAGENT_ORCHESTRATOR_TOKEN ? orchPart.replace(/ORCH_(START|SEND):.*$/gm, '').replace(/^\[worker .*$/gm, '') : orchPart;
+  const newPart = process.env.RAGENT_ORCHESTRATOR_TOKEN ? orchPart.replace(/ORCH_(START|START_T|SEND):.*$/gm, '').replace(/^\[worker .*$/gm, '') : orchPart;
   const stream = args.includes('stream-json') && !/\bPLAIN_OUTPUT\b/.test(newPart);
   const emit = (m) => { if (stream) process.stdout.write(JSON.stringify(m) + '\n'); };
   emit({ type: 'system', subtype: 'init', session_id: sid });
@@ -89,6 +91,14 @@ process.stdin.on('end', async () => {
     execFileSync('git', ['add', m[1]]);
     execFileSync('git', ['commit', '-q', '-m', `Add ${m[1]}`]);
     said.push(`committed ${m[1]}`);
+  }
+  if (/\bMAKE_DESK\b/.test(newPart) && !fs.existsSync('.ragent/desk.json')) {
+    // Propose a desk setup, as the prompt asks when a repo has none.
+    fs.mkdirSync('.ragent', { recursive: true });
+    fs.writeFileSync('.ragent/desk.json', '{"setup": "", "test": "npm test"}\n');
+    execFileSync('git', ['add', '.ragent/desk.json']);
+    execFileSync('git', ['commit', '-q', '-m', 'Add .ragent/desk.json']);
+    said.push('proposed a desk setup');
   }
   for (const m of newPart.matchAll(/BRANCH_COMMIT:([\w.-]+)/g)) {
     // Commit on a side branch, off the conversation's branch.
@@ -163,6 +173,7 @@ process.stdin.on('end', async () => {
     for (const line of orchPart.split('\n')) {
       let m;
       if ((m = line.match(/ORCH_START:(\S+)\|(.+)$/))) said.push(ragent('worker', 'start', ...(m[1] === '-' ? [] : [m[1]]), m[2].trim()));
+      if ((m = line.match(/ORCH_START_T:(\S+)\|([^|]+)\|(.+)$/))) said.push(ragent('worker', 'start', ...(m[1] === '-' ? [] : [m[1]]), '--title', m[2].trim(), m[3].trim()));
       if ((m = line.match(/ORCH_SEND:(.+)$/))) said.push(ragent('worker', 'send', newest(), m[1].trim()));
     }
     if (/\bORCH_LS\b/.test(newPart)) said.push(`ls=[${ragent('worker', 'ls')}]`);

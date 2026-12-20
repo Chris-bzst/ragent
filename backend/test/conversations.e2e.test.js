@@ -58,7 +58,7 @@ function mockGithub() {
       if (p === `/repos/${REPO}/pulls` && req.method === 'POST') {
         if (Object.values(state.pulls).some((x) => x.head.ref === j.head && x.state === 'open')) return send(422, { message: 'exists' });
         const n = state.nextPr++;
-        state.pulls[n] = { number: n, title: j.title, state: 'open', head: { ref: j.head, repo: { full_name: REPO } }, base: { ref: j.base } };
+        state.pulls[n] = { number: n, title: j.title, body: j.body, state: 'open', head: { ref: j.head, repo: { full_name: REPO } }, base: { ref: j.base } };
         return send(201, state.pulls[n]);
       }
       if (p === `/repos/${REPO}/pulls` && req.method === 'GET') {
@@ -1853,5 +1853,39 @@ test('the orchestrator directs workers', async (t) => {
     assert.ok(calls[1].args.includes('--session-id'), 'a new session');
     assert.match(calls[1].prompt, /EARLIER IN THIS CONVERSATION[\s\S]*still there\?[\s\S]*--- NEW MESSAGES ---\n[\s\S]*long time no see/);
     assert.match(calls[1].prompt, /git -C <clone> show origin\/main:<path>/);
+  });
+
+  await t.test('titles: the orchestrator names a worker and its PR; long tasks are cut at a word', async () => {
+    await quiet();
+    const n = (await answers()).length;
+    await say(`ORCH_START_T:${REPO}|Add a greeting file|Please add a greeting file MAKE_COMMIT:greet.txt so that visitors are welcomed warmly and politely`);
+    await waitAnswers(n + 2, 'started, then relayed');
+    const w = (await workersNow()).find((x) => x.title === 'Add a greeting file');
+    assert.ok(w, 'the worker carries the title');
+    const pr = Object.values(gh.state.pulls).find((p) => p.head.ref === w.branch);
+    assert.strictEqual(pr.title, 'Add a greeting file');
+    assert.match(pr.body, /\*\*Task\*\*\n\nPlease add a greeting file MAKE_COMMIT:greet\.txt so that visitors/);
+    await quiet();
+    const m = (await answers()).length;
+    await say('ORCH_START:-|Look into the flaky integration tests of the payment service and write down what you find, with the exact failing assertions');
+    await waitAnswers(m + 1, 'started');
+    const long = (await workersNow()).find((x) => /^Look into/.test(x.title));
+    assert.strictEqual(long.title, 'Look into the flaky integration tests of the payment service and write…');
+  });
+
+  await t.test('desk setup is proposed once per repository, not in every PR', async () => {
+    await quiet();
+    const n = (await answers()).length;
+    await say(`ORCH_START_T:${REPO}|Set up the desk|MAKE_DESK MAKE_COMMIT:desk-a.txt`);
+    await waitAnswers(n + 2, 'first worker done');
+    const first = (await workersNow()).find((x) => x.title === 'Set up the desk');
+    await quiet();
+    const m = (await answers()).length;
+    await say(`ORCH_START_T:${REPO}|Another change|MAKE_COMMIT:desk-b.txt`);
+    await waitAnswers(m + 2, 'second worker done');
+    const call = stubCalls(world).filter((c) => /desk-b\.txt/.test(c.prompt)).pop();
+    assert.match(call.prompt, new RegExp(`one is already proposed on \`${first.branch}\` \\(PR #\\d+\\): do NOT add one to your branch\\. It says: \\{"setup": "", "test": "npm test"\\}`));
+    assert.doesNotMatch(call.prompt, /add one to your branch, e\.g\./);
+    assert.match(call.prompt, /Write it in the language of the messages you are answering/);
   });
 });
