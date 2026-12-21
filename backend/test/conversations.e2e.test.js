@@ -1080,6 +1080,13 @@ test('PR #11 review regressions', async (t) => {
     assert.ok(callsFor(world, 151).pop().args.includes('stream-json'), 'live activity still on');
   });
 
+  await t.test('a character split across two chunks of the CLI\'s output stays whole', async () => {
+    const r = await local(srv.port, 'POST', '/api/chat', { text: 'SPLIT_UTF8' });
+    assert.strictEqual(r.status, 202);
+    await waitFor(async () => (await local(srv.port, 'GET', '/api/chat')).body.messages.some((m) => !m.mine && /中文回复完毕/.test(m.text)), 'reply', 15000);
+    assert.ok((await local(srv.port, 'GET', '/api/chat')).body.messages.every((m) => !/\uFFFD/.test(m.text)));
+  });
+
   await t.test('tokens are scrubbed from the activity log', async () => {
     await webhook(srv.port, 'issues', labeled(152, 'TOKEN_IN_COMMAND'));
     await waitFor(() => repliesOn(gh, 152).length === 1, 'reply on #152');
@@ -2091,5 +2098,11 @@ test('the PRs workers open are followed until merged', async (t) => {
     await webhook(srv.port, 'pull_request', { action: 'reopened', repository, pull_request: { number: w.pr } });
     await sleep(12000); // past the webhook's look and ten polling rounds
     assert.strictEqual(meta(world, w.id).status, 'closed');
+  });
+
+  await t.test('found with real Claude: passing checks on a conflicting PR are not reported as ready', async () => {
+    const w = await start('Green but conflicting', 'MAKE_COMMIT:gc.txt');
+    Object.assign(gh.state.pulls[w.pr], { mergeable: false, baseSha: 'gc1' });
+    await waitFor(() => relayed(new RegExp(`All checks passed on PR #${w.pr} \\(commit [0-9a-f]{8}\\), but it conflicts with \`main\``)), 'passed, with the conflict', 20000);
   });
 });

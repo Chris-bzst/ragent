@@ -35,6 +35,7 @@ function call(method, path, body) {
       },
     }, (res) => {
       let b = '';
+      res.setEncoding('utf8');
       res.on('data', (c) => (b += c));
       res.on('end', () => {
         let j = {};

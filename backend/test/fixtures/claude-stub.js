@@ -22,6 +22,7 @@
 //   FAIL_ONCE            exit 1 the first time it is seen (per $HOME)
 //   FAIL                 exit 1 (after SLOW, if both)
 //   PLAIN_OUTPUT         answer in plain text even when asked for stream-json
+//   SPLIT_UTF8           end with Chinese text, written in two chunks that split a character
 // As the orchestrator (RAGENT_ORCHESTRATOR_TOKEN is set), through the real
 // `ragent` on its PATH; <worker> is the newest one:
 //   ORCH_START:<repo|->|<task to end of line>   ragent worker start
@@ -246,6 +247,14 @@ process.stdin.on('end', async () => {
   for (const m of newPart.matchAll(/REQUEST_TO:([\w.-]+\/[\w.-]+)/g)) {
     reply += `\n\n\`\`\`ragent-request\n${JSON.stringify({ repo: m[1], title: 'Need a hand', body: 'Please do the thing.' })}\n\`\`\``;
   }
-  if (stream) emit({ type: 'result', subtype: 'success', is_error: false, result: reply });
+  if (/\bSPLIT_UTF8\b/.test(newPart)) {
+    // The reply in two writes that split a character: two chunks for the reader.
+    reply += ' 中文回复完毕';
+    const bytes = Buffer.from(stream ? JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: reply }) + '\n' : `${reply}\n`);
+    const cut = bytes.indexOf(Buffer.from('回')) + 1; // inside a three-byte character
+    process.stdout.write(bytes.subarray(0, cut));
+    await new Promise((r) => setTimeout(r, 200));
+    process.stdout.write(bytes.subarray(cut));
+  } else if (stream) emit({ type: 'result', subtype: 'success', is_error: false, result: reply });
   else process.stdout.write(`${reply}\n`);
 });
