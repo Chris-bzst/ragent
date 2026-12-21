@@ -71,7 +71,8 @@ function mockGithub() {
         // What the PR watcher reads: the head commit, the base, mergeability.
         const sha = state.shaOf ? state.shaOf(pr.head.ref) : undefined;
         return send(200, { ...pr, head: { ...pr.head, sha }, base: { ...pr.base, sha: pr.baseSha || 'base0' },
-          mergeable: pr.mergeable === undefined ? true : pr.mergeable, merged: !!pr.merged, created_at: pr.created_at || new Date().toISOString() });
+          mergeable: pr.mergeable === undefined ? true : pr.mergeable, merged: !!pr.merged, created_at: pr.created_at || new Date().toISOString(),
+          updated_at: `${pr.updated_at || 't0'}+${((state.reviews || {})[m[1]] || []).length}` }); // a review changes the PR
       }
       if ((m = p.match(/^\/repos\/o\/r\/pulls\/(\d+)\/merge$/)) && req.method === 'PUT') {
         const pr = state.pulls[Number(m[1])];
@@ -1798,8 +1799,8 @@ test('the PRs workers open are followed until merged', async (t) => {
 
   await t.test('4. an insider\'s review reaches the worker; a stranger\'s does not; an approval reaches the orchestrator', async () => {
     gh.state.reviews[c.pr] = [
-      { id: 11, user: { login: 'stranger' }, author_association: 'NONE', state: 'CHANGES_REQUESTED', body: 'MAKE_COMMIT:evil.txt' },
-      { id: 12, user: { login: 'chris' }, author_association: 'OWNER', state: 'CHANGES_REQUESTED', body: 'Please also MAKE_COMMIT:review.txt' },
+      { id: 11, user: { login: 'stranger' }, author_association: 'NONE', state: 'CHANGES_REQUESTED', body: 'MAKE_COMMIT:evil.txt', submitted_at: '2026-01-01T00:00:01Z' },
+      { id: 12, user: { login: 'chris' }, author_association: 'OWNER', state: 'CHANGES_REQUESTED', body: 'Please also MAKE_COMMIT:review.txt', submitted_at: '2026-01-01T00:00:02Z' },
     ];
     gh.state.reviewComments[12] = [{ path: 'README.md', line: 1, body: 'typo here' }];
     await waitFor(() => remoteFile(world, c.branch, 'review.txt'), 'review addressed');
@@ -1807,7 +1808,7 @@ test('the PRs workers open are followed until merged', async (t) => {
     assert.match(m.text, /^Review of PR #\d+ \(changes requested\):\nPlease also MAKE_COMMIT:review\.txt\n\n- `README\.md:1`: typo here$/);
     assert.strictEqual(remoteFile(world, c.branch, 'evil.txt'), null);
     await waitFor(() => repliesOn(gh, c.pr).length === 1, 'the answer to a review goes on the PR');
-    gh.state.reviews[c.pr].push({ id: 13, user: { login: 'chris' }, author_association: 'OWNER', state: 'APPROVED', body: '' });
+    gh.state.reviews[c.pr].push({ id: 13, user: { login: 'chris' }, author_association: 'OWNER', state: 'APPROVED', body: '', submitted_at: '2026-01-01T00:00:03Z' });
     await waitFor(() => relayed(new RegExp(`PR #${c.pr} was approved by @chris`)), 'approval relayed');
   });
 
@@ -1919,12 +1920,11 @@ test('the PRs workers open are followed until merged', async (t) => {
     await waitFor(() => relayed(/ERR ragent: PR #951 is not one Ragent opened/), 'refused');
   });
 
-  await t.test('review (3): other bots\' commands and Ragent\'s own account do not reach the worker', async () => {
+  await t.test('review (3): other bots\' commands do not reach the worker', async () => {
     const dup = await byTitle('Dup CI');
     const before = (await msgsOf(dup.id)).length;
     const comment = (body, login) => ({ action: 'created', repository, issue: { number: dup.pr, title: 'x', body: '', user: { login: 'chris' }, pull_request: {} }, comment: { id: commentSeq++, body, author_association: 'OWNER', user: { login } } });
     await webhook(srv.port, 'issue_comment', comment('/probe rerun MAKE_COMMIT:probe.txt', 'chris'));
-    await webhook(srv.port, 'issue_comment', comment('note MAKE_COMMIT:self.txt', 'ragent-bot'));
     await sleep(2000);
     assert.strictEqual((await msgsOf(dup.id)).length, before);
   });
@@ -1948,7 +1948,7 @@ test('the PRs workers open are followed until merged', async (t) => {
     const count = async () => (await msgsOf(flaky.id)).filter((m) => /CI failed/.test(m.text)).length;
     const before = await count();
     flakyPassed[sha] = false; flakyRuns[sha] = 1; // re-run, and it failed this time
-    await waitFor(async () => (await count()) === before + 1, 'failure after passing');
+    await waitFor(async () => (await count()) === before + 1, 'failure after passing', 30000);
   });
 
   await t.test('review (3): a PR closed and reopened is followed again, without webhooks', async () => {
@@ -1957,5 +1957,32 @@ test('the PRs workers open are followed until merged', async (t) => {
     await waitFor(() => relayed(new RegExp(`PR #${dup.pr} was closed without merging`)), 'closed noticed');
     Object.assign(gh.state.pulls[dup.pr], { state: 'open' });
     await waitFor(() => meta(world, dup.id).status !== 'closed', 'reopened', 25000);
+  });
+
+  await t.test('review (4): a PR from before the watcher: its past is taken note of, not acted on', async () => {
+    // An issue whose PR was already open (linked, not opened, by Ragent), red CI and an old review.
+    execFileSync('git', ['-C', world.bare, 'branch', 'ragent/issue-77', 'main']);
+    gh.state.pulls[960] = { number: 960, title: 'Old', state: 'open', head: { ref: 'ragent/issue-77', repo: { full_name: REPO } }, base: { ref: 'main' } };
+    gh.state.reviews[960] = [{ id: 90, user: { login: 'chris' }, author_association: 'OWNER', state: 'CHANGES_REQUESTED', body: 'old MAKE_COMMIT:old-review.txt', submitted_at: '2025-01-01T00:00:00Z' }];
+    await webhook(srv.port, 'issues', labeled(77, 'MAKE_COMMIT:ci-fail'));
+    await waitFor(() => index(world)[`issue:${REPO}#77`] && meta(world, index(world)[`issue:${REPO}#77`]).prNumber === 960, 'linked to PR #960');
+    const id = index(world)[`issue:${REPO}#77`];
+    assert.strictEqual(meta(world, id).prAt, undefined, 'linked, not opened');
+    await waitFor(() => meta(world, id).prWatch, 'looked at');
+    await sleep(3000);
+    const msgs = await msgsOf(id);
+    assert.strictEqual(msgs.filter((m) => m.channel === 'ragent').length, 0, 'no CI fix for how things stood');
+    assert.ok(!msgs.some((m) => m.ref && m.ref.reviewId === 90), 'old review is history');
+    // Named by its issue, the worker can be asked to merge (refused here for its red CI, not for the name).
+    await say(`ORCH_MERGE:${REPO}#77`);
+    await waitFor(() => relayed(/ERR ragent: checks fail on PR #960: test/), 'refused for CI');
+  });
+
+  await t.test('review (4): a merge that closes the issue first is still reported', async () => {
+    const id = index(world)[`issue:${REPO}#77`];
+    await webhook(srv.port, 'issues', { action: 'closed', repository, issue: { number: 77, title: 'Issue 77', body: '', user: { login: 'chris' } } });
+    await waitFor(() => meta(world, id).status === 'closed', 'closed by the issue');
+    Object.assign(gh.state.pulls[960], { state: 'closed', merged: true });
+    await waitFor(() => relayed(/PR #960 was merged\./), 'merge reported', 20000);
   });
 });

@@ -313,8 +313,10 @@ app.post('/api/orch/workers/:ref/messages', orchJson, orchHandle(async (req) => 
 app.post('/api/orch/workers/:ref/merge', orchHandle(async (req) => {
   const c = workerOr404(req.params.ref);
   countOrchestratorAction();
-  const named = String(req.params.ref).match(/#(\d+)$/);
-  const r = await mergeWorkerPr(c, { prNumber: named ? Number(named[1]) : null });
+  // owner/repo#N names a PR only when it is one (an issue's worker is named by its issue too).
+  const named = String(req.params.ref).match(/^([\w.-]+\/[\w.-]+)#(\d+)$/);
+  const byPr = named && conversations.findByKey(prKey(named[1], Number(named[2])));
+  const r = await mergeWorkerPr(c, { prNumber: byPr && byPr.id === c.id ? Number(named[2]) : null });
   notifyOrchestrator(r.conv, `PR #${r.number} was merged (by you).`);
   return { body: { worker: workerSummary(r.conv), merged: r.number } };
 }));
@@ -475,9 +477,8 @@ async function handleGithubEvent(event, pl) {
     let unprefixed = false;
     if (!m && issue.pull_request) {
       const ours = conversations.findByKey(prKey(repo, issue.number));
-      const author = (pl.comment && pl.comment.user && pl.comment.user.login) || '';
-      if (isOurPr(ours) && ours.status !== 'closed' && ours.prNumber === issue.number &&
-          !/^\s*\//.test(body) && author !== await tokenLogin()) { m = [body, body]; unprefixed = true; } // another bot's command, or Ragent's own account
+      // Not another bot's /command. (Ragent's own comments carry its marker, above.)
+      if (isOurPr(ours) && ours.status !== 'closed' && ours.prNumber === issue.number && !/^\s*\//.test(body)) { m = [body, body]; unprefixed = true; }
     }
     if (!m) return;
     // Only repo insiders may drive the agent. On private repos this is
@@ -1960,28 +1961,36 @@ const CI_SETTLE_MS = Number(process.env.RAGENT_CI_SETTLE_SEC || 30) * 1000;
 const NO_CI_WAIT_MS = Number(process.env.RAGENT_NO_CI_WAIT_SEC || 120) * 1000;
 
 const pollingIds = new Set(); // one look at a PR at a time
-async function pollPr(id) {
+async function pollPr(id, opts = {}) {
   if (pollingIds.has(id)) return;
   pollingIds.add(id);
-  try { await pollPrOnce(id); } finally { pollingIds.delete(id); }
+  try { await pollPrOnce(id, opts); } finally { pollingIds.delete(id); }
 }
-async function pollPrOnce(id) {
+async function pollPrOnce(id, { full = false } = {}) {
   let conv = conversations.get(id);
-  if (!isOurPr(conv) || conv.status === 'closed') return;
+  if (!isOurPr(conv)) return;
   const n = conv.prNumber;
+  if (conv.status === 'closed' && (conv.prWatch || {}).ended === n) return;
   const pr = await githubJson(`/repos/${conv.repo}/pulls/${n}`);
   if (!pr || !pr.head) return;
   const watch = { ...(conv.prWatch || {}) };
+  // The first look at a PR Ragent was following before it watched PRs (no
+  // prAt: not one it just opened) only takes note of how things stand.
+  const quiet = !conv.prWatch && !conv.prAt;
   if (pr.state === 'closed') {
     // Once per PR: a conversation that carries on after its PR ended (new
-    // work goes to a fresh branch and PR) is not closed again.
+    // work goes to a fresh branch and PR) is not closed again. One closed
+    // by another path first (its issue closed by the merge) is still told.
     if (watch.ended === n) return;
     conversations.update(id, { prWatch: { ...watch, ended: n, endedMerged: !!pr.merged, endedAt: Date.now() } });
-    conv = conversations.update(id, { status: 'closed', stage: pr.merged ? 'done' : (conv.stage || 'active'), wakeAt: null, wakeReason: null, wakeTarget: null });
-    notifyOrchestrator(conv, pr.merged ? `PR #${n} was merged.` : `PR #${n} was closed without merging.`);
+    if (conv.status !== 'closed') conv = conversations.update(id, { status: 'closed', stage: pr.merged ? 'done' : (conv.stage || 'active'), wakeAt: null, wakeReason: null, wakeTarget: null });
+    if (!quiet) notifyOrchestrator(conv, pr.merged ? `PR #${n} was merged.` : `PR #${n} was closed without merging.`);
     return;
   }
+  if (conv.status === 'closed') return; // stopped, its PR still open: nothing to do for it
   const sha = pr.head.sha;
+  const changed = watch.updatedAt !== pr.updated_at || watch.seenSha !== sha;
+  if (changed) { watch.updatedAt = pr.updated_at; watch.lastChange = Date.now(); }
   const notes = [];
   // Saving keeps what was written meanwhile that ends the watch (a merge
   // through `ragent worker merge`): this look may have started before it.
@@ -1995,13 +2004,18 @@ async function pollPrOnce(id) {
   // CI, per commit: each failure once (a re-run that fails differently is
   // new), and passed once it has settled — also after an earlier failure
   // (a flaky check re-run).
-  if (sha) {
+  // Once a commit's CI has settled, it is looked at again only now and then
+  // (or when a webhook says something happened): API quota.
+  const ciSettled = watch.ciPassed === sha || String(watch.ciFailed || '').startsWith(`${sha}:`);
+  if (sha && (!ciSettled || full)) {
     const ci = await commitChecks(conv.repo, sha);
     if (ci.known && ci.total && !ci.pending && ci.failed.length) {
       delete watch.green;
       if (watch.ciPassed === sha) delete watch.ciPassed; // a re-run failed after it passed
       const sig = `${sha}:${ci.failed.map((f) => f.id || f.name).sort().join(',')}`;
-      if (watch.ciFailed !== sig) {
+      if (watch.ciFailed !== sig && quiet) {
+        watch.ciFailed = sig; // how things stood before Ragent watched: nothing to tell
+      } else if (watch.ciFailed !== sig) {
         watch.ciFailed = sig; save();
         const fixes = (conversations.get(id) || conv).ciFixes || 0; // fresh: someone may just have reset it
         if (fixes < CI_FIX_MAX) {
@@ -2017,7 +2031,7 @@ async function pollPrOnce(id) {
         }
       }
     } else if (ci.known && ci.total && !ci.pending) {
-      if (watch.ciPassed === sha) { /* already reported */ } else if (watch.green && watch.green.sha === sha && watch.green.total === ci.total && Date.now() - watch.green.at >= CI_SETTLE_MS) {
+      if (watch.ciPassed === sha) { /* already reported */ } else if (quiet) { watch.ciPassed = sha; } else if (watch.green && watch.green.sha === sha && watch.green.total === ci.total && Date.now() - watch.green.at >= CI_SETTLE_MS) {
         watch.ciPassed = sha; delete watch.green;
         notes.push(`All checks passed on PR #${n} (commit ${sha.slice(0, 8)}).`);
       } else if (!watch.green || watch.green.sha !== sha || watch.green.total !== ci.total) {
@@ -2031,35 +2045,46 @@ async function pollPrOnce(id) {
   // Conflicts: once per (head, base) pair. null means GitHub is still computing.
   const baseSha = pr.base && pr.base.sha;
   if (pr.mergeable === false && watch.conflict !== `${sha}:${baseSha}`) {
-    watch.conflict = `${sha}:${baseSha}`; save();
+    watch.conflict = `${sha}:${baseSha}`;
+    if (quiet) watch.conflictTold = watch.conflict; // how things stood before Ragent watched
+    save();
+  }
+  if (pr.mergeable === false && watch.conflict === `${sha}:${baseSha}` && !quiet && watch.conflictTold !== watch.conflict) {
+    watch.conflictTold = watch.conflict; save();
     tellWorker(conv, `PR #${n} conflicts with \`${conv.base}\` (it moved on). Bring \`${conv.base}\` into the branch (merge it, do not rewrite pushed history), resolve the conflicts keeping both sides' intent, run the tests, and commit.`);
   }
 
-  // Reviews by insiders, each once. A PR Ragent was already following
-  // before it watched reviews (no prAt): its earlier reviews are history.
-  const reviews = await githubPaged(`/repos/${conv.repo}/pulls/${n}/reviews`);
-  if (reviews) {
-    // Reviews from before Ragent read them: a PR it did not just open, the
-    // first time its reviews are read.
-    const baseline = !watch.reviews && !conv.prAt;
-    const handled = new Set(watch.reviews || []);
-    watch.reviews = [...handled];
-    for (const r of reviews.filter((x) => !handled.has(x.id) && x.state !== 'PENDING').sort((a, b) => String(a.submitted_at).localeCompare(String(b.submitted_at)))) {
-      handled.add(r.id);
-      watch.reviews = [...handled].slice(-500); save();
-      if (baseline || !INSIDERS.includes(r.author_association) || !r.user) continue;
-      const who = r.user.login;
-      if (r.state === 'APPROVED') { notes.push(`PR #${n} was approved by @${who}${r.body ? `: ${r.body.slice(0, 500)}` : '.'}`); continue; }
-      if (r.state !== 'CHANGES_REQUESTED' && r.state !== 'COMMENTED') continue;
-      const inline = await githubPaged(`/repos/${conv.repo}/pulls/${n}/reviews/${r.id}/comments`, { max: 5 });
-      if (!inline) { handled.delete(r.id); watch.reviews = [...handled].slice(-500); save(); break; } // next time, in order
-      if (!String(r.body || '').trim() && !inline.length) continue;
-      const lines = inline.map((c) => `- \`${c.path}${c.line || c.original_line ? `:${c.line || c.original_line}` : ''}\`: ${c.body}`);
-      conversations.appendMessage(id, {
-        from: { type: 'human', login: who }, channel: 'github', replyTo: n, ref: { reviewId: r.id },
-        text: `Review of PR #${n} (${r.state === 'CHANGES_REQUESTED' ? 'changes requested' : 'comments'}):${r.body ? `\n${r.body}` : ''}${lines.length ? `\n\n${lines.join('\n')}` : ''}`,
-      });
-      scheduleConversation(id);
+  // Reviews by insiders, each once, by when they were submitted (a review's
+  // id is from when it was started). Read when the PR changed (a review
+  // changes it), or now and then. Reviews from before Ragent read them
+  // (a PR it did not just open, the first time) are history.
+  if (changed || full || !watch.reviewsAt) {
+    const reviews = await githubPaged(`/repos/${conv.repo}/pulls/${n}/reviews`);
+    if (reviews) {
+      const baseline = !watch.reviewsAt && !conv.prAt;
+      if (!watch.reviewsAt) { watch.reviewsAt = ''; watch.reviewsAtIds = []; }
+      const isNew = (r) => r.submitted_at && (r.submitted_at > watch.reviewsAt || (r.submitted_at === watch.reviewsAt && !watch.reviewsAtIds.includes(r.id)));
+      for (const r of reviews.filter((x) => x.state !== 'PENDING' && isNew(x)).sort((x, y) => x.submitted_at.localeCompare(y.submitted_at) || x.id - y.id)) {
+        const mark = () => {
+          if (r.submitted_at > watch.reviewsAt) { watch.reviewsAt = r.submitted_at; watch.reviewsAtIds = []; }
+          watch.reviewsAtIds.push(r.id);
+          save();
+        };
+        if (baseline || !INSIDERS.includes(r.author_association) || !r.user) { mark(); continue; }
+        const who = r.user.login;
+        if (r.state === 'APPROVED') { mark(); notes.push(`PR #${n} was approved by @${who}${r.body ? `: ${r.body.slice(0, 500)}` : '.'}`); continue; }
+        if (r.state !== 'CHANGES_REQUESTED' && r.state !== 'COMMENTED') { mark(); continue; }
+        const inline = await githubPaged(`/repos/${conv.repo}/pulls/${n}/reviews/${r.id}/comments`, { max: 5 });
+        if (!inline) break; // next time, in order
+        mark();
+        if (!String(r.body || '').trim() && !inline.length) continue;
+        const lines = inline.map((c) => `- \`${c.path}${c.line || c.original_line ? `:${c.line || c.original_line}` : ''}\`: ${c.body}`);
+        conversations.appendMessage(id, {
+          from: { type: 'human', login: who }, channel: 'github', replyTo: n, ref: { reviewId: r.id },
+          text: `Review of PR #${n} (${r.state === 'CHANGES_REQUESTED' ? 'changes requested' : 'comments'}):${r.body ? `\n${r.body}` : ''}${lines.length ? `\n\n${lines.join('\n')}` : ''}`,
+        });
+        scheduleConversation(id);
+      }
     }
   }
 
@@ -2072,11 +2097,20 @@ let pollingPrs = false;
 let pollRound = 0;
 async function pollPrs() {
   if (pollingPrs || !ghToken()) return;
+  // Leave the rest of the hour's quota to replies, PRs and merges.
+  if (githubQuota.remaining !== null && githubQuota.remaining < 300 && Date.now() < githubQuota.reset) return;
   pollingPrs = true;
   pollRound++;
+  const full = pollRound % 10 === 0;
   try {
     for (const c of conversations.list()) {
       if (!isOurPr(c)) continue;
+      const w0 = c.prWatch || {};
+      if (c.status === 'closed' && w0.ended !== c.prNumber && Date.now() - Date.parse(c.updatedAt || 0) < 86400000) {
+        // Closed another way (its issue closed by the PR's merge) before its PR's end was seen.
+        try { await pollPr(c.id); } catch (e) { console.error(`[prs] ${c.repo}#${c.prNumber}: ${scrubToken(e.message)}`); }
+        continue;
+      }
       if (c.status === 'closed') {
         // A PR closed without merging can be reopened: look now and then
         // (every 10th round, for two weeks), webhooks or not.
@@ -2087,7 +2121,9 @@ async function pollPrs() {
         pollPrSoon(c.repo, c.prNumber, { reopened: true });
         continue;
       }
-      try { await pollPr(c.id); } catch (e) { console.error(`[prs] ${c.repo}#${c.prNumber}: ${scrubToken(e.message)}`); }
+      // A PR quiet for a day is looked at every 10th round.
+      if (!full && w0.lastChange && Date.now() - w0.lastChange > 86400000) continue;
+      try { await pollPr(c.id, { full }); } catch (e) { console.error(`[prs] ${c.repo}#${c.prNumber}: ${scrubToken(e.message)}`); }
     }
   } finally { pollingPrs = false; }
 }
@@ -2102,7 +2138,7 @@ function pollPrSoon(repo, n, { reopened = false } = {}) {
     conversations.update(c.id, { status: 'idle', prWatch: w });
   }
   if (prPollSoon.has(c.id)) return;
-  prPollSoon.set(c.id, setTimeout(() => { prPollSoon.delete(c.id); pollPr(c.id).catch((e) => console.error(`[prs] ${scrubToken(e.message)}`)); }, 3000));
+  prPollSoon.set(c.id, setTimeout(() => { prPollSoon.delete(c.id); pollPr(c.id, { full: true }).catch((e) => console.error(`[prs] ${scrubToken(e.message)}`)); }, 3000));
 }
 
 // Merge a worker's PR (the orchestrator's `ragent worker merge`), after
@@ -2118,6 +2154,7 @@ async function mergeWorkerPr(conv, { prNumber = null } = {}) {
   if (pr.state !== 'open') fail(`PR #${conv.prNumber} is ${pr.merged ? 'already merged' : 'closed'}`);
   if (pr.mergeable === false) fail(`PR #${conv.prNumber} has conflicts with ${conv.base}`);
   if (pr.mergeable == null) fail(`GitHub is still working out whether PR #${conv.prNumber} can be merged: try again in a minute`);
+  const assertIdle = () => {
   const live = conversations.get(conv.id) || conv;
   if (live.pinned) fail(`a person has taken PR #${conv.prNumber}'s work over in the terminal: merge once they hand it back`);
   if (runningIds.has(conv.id) || queuedIds.has(conv.id)) fail(`the worker is still working on PR #${conv.prNumber}: merge once it is done`);
@@ -2126,6 +2163,9 @@ async function mergeWorkerPr(conv, { prNumber = null } = {}) {
       ? `the worker's last turn on PR #${conv.prNumber} failed with messages still unhandled (${String(live.lastError || '').slice(0, 200)}): send it a message to try again, or ask the operator to merge on GitHub`
       : `the worker has unread messages on PR #${conv.prNumber}: merge once it has handled them`);
   }
+  return live;
+  };
+  const live = assertIdle();
   const ci = await commitChecks(conv.repo, pr.head.sha);
   if (!ci.known) fail(`cannot read the checks of PR #${conv.prNumber} (the token needs read access to Checks and Commit statuses)`, 502);
   if (ci.failed.length) fail(`checks fail on PR #${conv.prNumber}: ${ci.failed.map((f) => f.name).join(', ')}`);
@@ -2141,6 +2181,10 @@ async function mergeWorkerPr(conv, { prNumber = null } = {}) {
     if (!again.known || again.pending || again.failed.length || again.total !== ci.total) {
       fail(`the checks of PR #${conv.prNumber} are still changing: try again in a minute`);
     }
+    // Meanwhile the worker may have been given something, or pushed.
+    assertIdle();
+    const now = await githubJson(`/repos/${conv.repo}/pulls/${conv.prNumber}`);
+    if (!now || !now.head || now.head.sha !== pr.head.sha) fail(`PR #${conv.prNumber} changed while its checks were looked at: try again`);
   }
   if (!ci.total) {
     // No checks: give CI time to start since the commit was pushed (as the
@@ -2288,7 +2332,11 @@ function githubRequest(method, apiPath, payload, attempt = 1) {
           : { ok: false, status: 0, body: '', error: 'the response broke off' });
       };
       res.on('data', (c) => (b += c));
-      res.on('end', () => finish(true));
+      res.on('end', () => {
+        const left = Number(res.headers['x-ratelimit-remaining']);
+        if (Number.isFinite(left)) { githubQuota.remaining = left; githubQuota.reset = Number(res.headers['x-ratelimit-reset']) * 1000 || 0; }
+        finish(true);
+      });
       res.on('error', () => finish(false));
       res.on('aborted', () => finish(false));
       res.on('close', () => finish(res.complete));
@@ -2310,15 +2358,8 @@ function githubRequest(method, apiPath, payload, attempt = 1) {
 }
 function githubPost(apiPath, payload) { return githubRequest('POST', apiPath, payload); }
 function githubGet(apiPath) { return githubRequest('GET', apiPath, null); }
-// The account the token acts as (cached once known).
-let tokenLoginCache = null;
-async function tokenLogin() {
-  if (tokenLoginCache === null && ghToken()) {
-    const u = await githubJson('/user');
-    if (u && u.login) tokenLoginCache = u.login;
-  }
-  return tokenLoginCache || '';
-}
+// What GitHub says is left of the token's hourly quota (from any response).
+const githubQuota = { remaining: null, reset: 0 };
 async function githubJson(apiPath) {
   const r = await githubGet(apiPath);
   if (!r.ok) return null;

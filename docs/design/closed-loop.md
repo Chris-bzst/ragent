@@ -103,3 +103,20 @@ worker 修 CI、解冲突、改 review 的结果，也照常回到编排 agent�
 - 有人说话时，`ciFixes` 计数清零。
 - `ragent worker merge <id>`：先检查 PR 状态、冲突和检查结果，再 squash 合并，并带 sha 校验。
 - 令牌需要额外的只读权限：Actions、Checks、Commit statuses。
+
+## 11. 审查后的补充
+
+- **上线前就存在的 PR**：第一次检查时只记录当时的状态（已合并、CI 结果、冲突、旧 review），不通知编排 agent，也不让 worker 动手。判断依据是 PR 不是 Ragent 新开的（没有 `prAt`）。
+- **API 额度**：
+  - CI 结果确定后，每 10 轮才再看一次（收到 webhook 时立刻看）；
+  - review 只在 PR 有变化时读；
+  - 一天没变化的 PR 每 10 轮看一次；
+  - 剩余额度低于 300 时暂停轮询。
+- **合并的前提**：
+  - 看门程序确认过的"全部通过"，或者合并时自己等一个稳定期再确认；
+  - 没有 CI 的仓库，提交出现至少 `RAGENT_NO_CI_WAIT_SEC`（默认 120 秒）后才能合并；
+  - worker 空闲、没有人接手、没有未读消息；
+  - 指定的 PR 号仍是这个 worker 当前的 PR。
+- **只认 Ragent 自己的 PR**：`ragent/` 分支，并且是 Ragent 自己发起的会话（worker、网页、issue）。
+- **哪些算失败**：被取消的重复运行不算失败；`action_required` 视为还在等待。
+- **重新打开**：没合并就被关闭的 PR，两周内会低频检查是否被重新打开。
