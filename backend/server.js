@@ -1471,7 +1471,7 @@ async function deliverDesk(conv, dir, cacheDir, remoteHead, agent) {
   // otherwise the next turn starts from a freshly fetched base.
   if (ahead) git(cacheDir, 'update-ref', `refs/ragent/conv/${conv.id}`, head);
   else tryGit(cacheDir, 'update-ref', '-d', `refs/ragent/conv/${conv.id}`);
-  conv = conversations.update(conv.id, { pushedHead });
+  conv = conversations.update(conv.id, { pushedHead, ...(pushedNow ? { pushedAt: new Date().toISOString() } : {}) });
   let prOpened = null;
   if (ahead && pushedHead === head && (pushedNow || !conv.prNumber)) {
     const pr = await ensurePullRequest(conv, agent);
@@ -1960,6 +1960,10 @@ function tellWorker(conv, text) {
 const CI_SETTLE_MS = Number(process.env.RAGENT_CI_SETTLE_SEC || 30) * 1000;
 const NO_CI_WAIT_MS = Number(process.env.RAGENT_NO_CI_WAIT_SEC || 120) * 1000;
 
+// A PR Ragent was following before it watched PRs: linked without a prAt
+// (a PR it opened, or linked anew, has one).
+const quietPr = (conv) => !conv.prAt;
+
 const pollingIds = new Set(); // one look at a PR at a time
 async function pollPr(id, opts = {}) {
   if (pollingIds.has(id)) return;
@@ -1976,14 +1980,20 @@ async function pollPrOnce(id, { full = false } = {}) {
   const watch = { ...(conv.prWatch || {}) };
   // The first look at a PR Ragent was following before it watched PRs (no
   // prAt: not one it just opened) only takes note of how things stand.
-  const quiet = !conv.prWatch && !conv.prAt;
+  const quiet = !conv.prWatch && quietPr(conv);
   if (pr.state === 'closed') {
     // Once per PR: a conversation that carries on after its PR ended (new
     // work goes to a fresh branch and PR) is not closed again. One closed
     // by another path first (its issue closed by the merge) is still told.
-    if (watch.ended === n) return;
+    // While the worker works (or has something to work on), it stays open:
+    // what it pushes goes to a fresh branch and PR, which is followed then.
+    const busy = runningIds.has(id) || queuedIds.has(id) || (conv.lastInboundSeq || 0) > conv.processedSeq;
+    if (watch.ended === n) {
+      if (!busy && conv.status !== 'closed') conversations.update(id, { status: 'closed', wakeAt: null, wakeReason: null, wakeTarget: null });
+      return;
+    }
     conversations.update(id, { prWatch: { ...watch, ended: n, endedMerged: !!pr.merged, endedAt: Date.now() } });
-    if (conv.status !== 'closed') conv = conversations.update(id, { status: 'closed', stage: pr.merged ? 'done' : (conv.stage || 'active'), wakeAt: null, wakeReason: null, wakeTarget: null });
+    if (conv.status !== 'closed' && !busy) conv = conversations.update(id, { status: 'closed', stage: pr.merged ? 'done' : (conv.stage || 'active'), wakeAt: null, wakeReason: null, wakeTarget: null });
     if (!quiet) notifyOrchestrator(conv, pr.merged ? `PR #${n} was merged.` : `PR #${n} was closed without merging.`);
     return;
   }
@@ -2058,11 +2068,11 @@ async function pollPrOnce(id, { full = false } = {}) {
   // id is from when it was started). Read when the PR changed (a review
   // changes it), or now and then. Reviews from before Ragent read them
   // (a PR it did not just open, the first time) are history.
-  if (changed || full || !watch.reviewsAt) {
+  if (changed || full || !watch.reviewsRead) {
     const reviews = await githubPaged(`/repos/${conv.repo}/pulls/${n}/reviews`);
     if (reviews) {
-      const baseline = !watch.reviewsAt && !conv.prAt;
-      if (!watch.reviewsAt) { watch.reviewsAt = ''; watch.reviewsAtIds = []; }
+      const baseline = !watch.reviewsRead && quietPr(conv);
+      if (!watch.reviewsRead) { watch.reviewsRead = true; watch.reviewsAt = ''; watch.reviewsAtIds = []; }
       const isNew = (r) => r.submitted_at && (r.submitted_at > watch.reviewsAt || (r.submitted_at === watch.reviewsAt && !watch.reviewsAtIds.includes(r.id)));
       for (const r of reviews.filter((x) => x.state !== 'PENDING' && isNew(x)).sort((x, y) => x.submitted_at.localeCompare(y.submitted_at) || x.id - y.id)) {
         const mark = () => {
@@ -2189,19 +2199,20 @@ async function mergeWorkerPr(conv, { prNumber = null } = {}) {
   if (!ci.total) {
     // No checks: give CI time to start since the commit was pushed (as the
     // watcher saw it), or else since it was made.
-    let since = w.seenSha === pr.head.sha ? w.seenAt : null;
-    if (!since) {
-      const commit = await githubJson(`/repos/${conv.repo}/commits/${pr.head.sha}`);
-      since = Date.parse(commit && commit.commit && commit.commit.committer && commit.commit.committer.date) || Date.now();
-    }
-    if (Date.now() - since < NO_CI_WAIT_MS) {
+    // Since it was pushed: as the watcher saw it, or as Ragent pushed it.
+    const since = w.seenSha === pr.head.sha ? w.seenAt : (live.pushedHead === pr.head.sha ? Date.parse(live.pushedAt || 0) : 0);
+    if (!since || Date.now() - since < NO_CI_WAIT_MS) {
       fail(`no checks have reported on PR #${conv.prNumber} yet: try again in a few minutes (a repository without CI can be merged ${Math.round(NO_CI_WAIT_MS / 60000)} min after the last push)`);
     }
   }
   const r = await githubRequest('PUT', `/repos/${conv.repo}/pulls/${conv.prNumber}/merge`, JSON.stringify({ merge_method: 'squash', sha: pr.head.sha }));
   if (!r.ok) {
-    let msg = ''; try { msg = JSON.parse(r.body).message; } catch (_) {}
-    fail(`GitHub refused to merge PR #${conv.prNumber}: ${msg || `HTTP ${r.status}`}`, 502);
+    // The answer may be lost while the merge went through: ask again.
+    const after = await githubJson(`/repos/${conv.repo}/pulls/${conv.prNumber}`);
+    if (!(after && after.merged)) {
+      let msg = ''; try { msg = JSON.parse(r.body).message; } catch (_) {}
+      fail(`GitHub refused to merge PR #${conv.prNumber}: ${msg || r.error || `HTTP ${r.status}`}`, 502);
+    }
   }
   const watch = { ...(conv.prWatch || {}), ended: conv.prNumber };
   const done = conversations.update(conv.id, { status: 'closed', stage: 'done', prWatch: watch, wakeAt: null, wakeReason: null, wakeTarget: null });
@@ -2344,7 +2355,8 @@ function githubRequest(method, apiPath, payload, attempt = 1) {
     req.on('error', (e) => {
       // A write that timed out may have happened: sending it again could
       // post a comment twice or fail a merge that went through.
-      if (attempt < MAX && !(e.code === 'ETIMEDOUT' && method !== 'GET')) {
+      // A write is retried only if it cannot have reached GitHub.
+      if (attempt < MAX && (method === 'GET' || ['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN'].includes(e.code))) {
         console.error(`[github] ${method} ${apiPath} ${e.code || e.message} — retry ${attempt + 1}/${MAX}`);
         setTimeout(() => resolve(githubRequest(method, apiPath, payload, attempt + 1)), attempt * 800);
       } else {
@@ -2438,7 +2450,10 @@ async function ensurePullRequest(conv, agent) {
     if (!number) console.error(`[conv] ${conv.repo}: open PR for ${conv.branch} → ${r.status || r.error}: ${(r.body || '').slice(0, 200)}`);
   }
   if (!number) return null;
-  conversations.update(conv.id, { prNumber: number, ...(opened ? { prAt: new Date().toISOString() } : {}) });
+  // prAt: when this conversation took this PR on (opened it, or linked one
+  // it had not had before, e.g. after a POST that timed out). Re-linking the
+  // same PR keeps it, so a PR from before the watcher stays one.
+  conversations.update(conv.id, { prNumber: number, ...(conv.prNumber !== number ? { prAt: new Date().toISOString() } : {}) });
   conversations.addKey(conv.id, prKey(conv.repo, number));
   if (opened) console.error(`[conv] ${conv.repo}: opened PR #${number} (${conv.branch} → ${conv.base})`);
   return { number, opened };
