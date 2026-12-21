@@ -27,6 +27,7 @@
 //   ORCH_START_T:<repo|->|<title>|<task>        the same, with --title
 //   ORCH_SEND_T:<title>|<message>               ragent worker send, to the worker with that title
 //   ORCH_MERGE_T:<title>                        ragent worker merge, the worker with that title
+//   ORCH_MERGE:<ref>                            ragent worker merge <ref> (e.g. owner/repo#N)
 //   ORCH_SEND:<message to end of line>          ragent worker send <worker>
 //   ORCH_LS  ORCH_LOG  ORCH_STOP                ragent worker ls | log | stop <worker>
 //   ORCH_SILENT          reply with [silent]
@@ -73,7 +74,7 @@ process.stdin.on('end', async () => {
   if (sid) fs.writeFileSync(path.join(sessions, sid), 'x');
   const orchPart = prompt.split('--- NEW MESSAGES')[1] || '';
   // The orchestrator does not act on the markers in tasks it passes on.
-  const newPart = process.env.RAGENT_ORCHESTRATOR_TOKEN ? orchPart.replace(/ORCH_(START|START_T|SEND|SEND_T|MERGE_T):.*$/gm, '').replace(/^\[worker .*$/gm, '') : orchPart;
+  const newPart = process.env.RAGENT_ORCHESTRATOR_TOKEN ? orchPart.replace(/ORCH_(START|START_T|SEND|SEND_T|MERGE|MERGE_T):.*$/gm, '').replace(/^\[worker .*$/gm, '') : orchPart;
   const stream = args.includes('stream-json') && !/\bPLAIN_OUTPUT\b/.test(newPart);
   const emit = (m) => { if (stream) process.stdout.write(JSON.stringify(m) + '\n'); };
   emit({ type: 'system', subtype: 'init', session_id: sid });
@@ -170,6 +171,7 @@ process.stdin.on('end', async () => {
       if ((m = line.match(/ORCH_START:(\S+)\|(.+)$/))) said.push(ragent('worker', 'start', ...(m[1] === '-' ? [] : [m[1]]), m[2].trim()));
       if ((m = line.match(/ORCH_START_T:(\S+)\|([^|]+)\|(.+)$/))) said.push(ragent('worker', 'start', ...(m[1] === '-' ? [] : [m[1]]), '--title', m[2].trim(), m[3].trim()));
       if ((m = line.match(/ORCH_SEND:(.+)$/))) said.push(ragent('worker', 'send', newest(), m[1].trim()));
+      if ((m = line.match(/ORCH_MERGE:(\S+)/))) said.push(ragent('worker', 'merge', m[1]));
       if ((m = line.match(/ORCH_MERGE_T:(.+)$/))) {
         const row = ragent('worker', 'ls', '--all').split('\n').find((l) => l.endsWith(` ${m[1].trim()}`));
         said.push(ragent('worker', 'merge', (row || '').split(/\s+/)[0]));

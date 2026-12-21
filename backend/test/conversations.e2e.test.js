@@ -80,6 +80,8 @@ function mockGithub() {
         Object.assign(pr, { state: 'closed', merged: true, mergeMethod: j.merge_method });
         return send(200, { merged: true, sha: 'merged0' });
       }
+      if (p === '/user') return send(200, { login: 'ragent-bot' });
+      if ((m = p.match(/^\/repos\/o\/r\/commits\/([0-9a-f]{40})$/))) return send(200, { sha: m[1], commit: { committer: { date: new Date().toISOString() } } });
       if ((m = p.match(/^\/repos\/o\/r\/commits\/([^/]+)\/check-runs$/))) {
         const runs = state.checksFor ? state.checksFor(m[1]) : [];
         return runs ? send(200, { check_runs: runs }) : send(403, { message: 'Resource not accessible by integration' });
@@ -1725,7 +1727,7 @@ test('the PRs workers open are followed until merged', async (t) => {
     if (files.includes('ci-flaky')) {
       // Fails until someone re-runs it (the same commit).
       if (flakyPassed[sha]) return [{ id: 6, name: 'test', status: 'completed', conclusion: 'success', app: { slug: 'other' } }];
-      return [{ id: 7, name: 'test', status: 'completed', conclusion: 'failure', app: { slug: 'other' }, output: { title: 'flaky timeout' } }];
+      return [{ id: 70 + (flakyRuns[sha] || 0), name: 'test', status: 'completed', conclusion: 'failure', app: { slug: 'other' }, output: { title: 'flaky timeout' } }];
     }
     if (files.includes('ci-late')) {
       // A fast check passes first; the real one shows up later and fails.
@@ -1741,6 +1743,7 @@ test('the PRs workers open are followed until merged', async (t) => {
   };
   const lateSeen = {};
   const flakyPassed = {};
+  const flakyRuns = {};
   gh.state.reviews = {};
   gh.state.reviewComments = {};
   const srv = await bootServer(world, gh, { RAGENT_PR_POLL_SEC: '1', RAGENT_CI_SETTLE_SEC: '2', RAGENT_NO_CI_WAIT_SEC: '4', RAGENT_CI_FIX_MAX: '2', RAGENT_CONCURRENCY: '2', RAGENT_ORCH_MAX_ACTIONS: '10' });
@@ -1914,5 +1917,45 @@ test('the PRs workers open are followed until merged', async (t) => {
     await waitFor(() => index(world)[`pr:${REPO}#951`], 'conversation on the human PR');
     await say('ORCH_MERGE_T:Thing 951');
     await waitFor(() => relayed(/ERR ragent: PR #951 is not one Ragent opened/), 'refused');
+  });
+
+  await t.test('review (3): other bots\' commands and Ragent\'s own account do not reach the worker', async () => {
+    const dup = await byTitle('Dup CI');
+    const before = (await msgsOf(dup.id)).length;
+    const comment = (body, login) => ({ action: 'created', repository, issue: { number: dup.pr, title: 'x', body: '', user: { login: 'chris' }, pull_request: {} }, comment: { id: commentSeq++, body, author_association: 'OWNER', user: { login } } });
+    await webhook(srv.port, 'issue_comment', comment('/probe rerun MAKE_COMMIT:probe.txt', 'chris'));
+    await webhook(srv.port, 'issue_comment', comment('note MAKE_COMMIT:self.txt', 'ragent-bot'));
+    await sleep(2000);
+    assert.strictEqual((await msgsOf(dup.id)).length, before);
+  });
+
+  await t.test('review (3): no merge while a person holds the work, nor of a PR the worker moved on from', async () => {
+    const dup = await byTitle('Dup CI');
+    assert.strictEqual((await local(srv.port, 'POST', `/api/local/conversations/${dup.id}/take`)).status, 200);
+    await say('ORCH_MERGE_T:Dup CI');
+    await waitFor(() => relayed(new RegExp(`ERR ragent: a person has taken PR #${dup.pr}'s work over`)), 'refused while taken');
+    assert.strictEqual((await local(srv.port, 'POST', `/api/local/conversations/${dup.id}/release`, {})).status, 200);
+    const cNow = meta(world, c.id);
+    assert.notStrictEqual(cNow.prNumber, c.pr);
+    await say(`ORCH_MERGE:${REPO}#${c.pr}`);
+    await waitFor(() => relayed(new RegExp(`ERR ragent: PR #${c.pr} is no longer this worker's PR \\(it is on PR #${cNow.prNumber} now\\)`)), 'refused: moved on');
+    assert.strictEqual(gh.state.pulls[cNow.prNumber].merged, undefined);
+  });
+
+  await t.test('review (3): a re-run that fails after passing reaches the worker', async () => {
+    const flaky = await byTitle('Flaky CI');
+    const sha = gh.state.shaOf(flaky.branch);
+    const count = async () => (await msgsOf(flaky.id)).filter((m) => /CI failed/.test(m.text)).length;
+    const before = await count();
+    flakyPassed[sha] = false; flakyRuns[sha] = 1; // re-run, and it failed this time
+    await waitFor(async () => (await count()) === before + 1, 'failure after passing');
+  });
+
+  await t.test('review (3): a PR closed and reopened is followed again, without webhooks', async () => {
+    const dup = await byTitle('Dup CI');
+    Object.assign(gh.state.pulls[dup.pr], { state: 'closed' });
+    await waitFor(() => relayed(new RegExp(`PR #${dup.pr} was closed without merging`)), 'closed noticed');
+    Object.assign(gh.state.pulls[dup.pr], { state: 'open' });
+    await waitFor(() => meta(world, dup.id).status !== 'closed', 'reopened', 25000);
   });
 });
