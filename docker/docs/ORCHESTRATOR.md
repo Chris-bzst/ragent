@@ -119,7 +119,8 @@ To use `gh` yourself, export the token from the config file first:
 When the user asks to bring a repo under management, do all of this for them:
 
 1. Verify a GitHub token is configured (see above); it needs Contents,
-   Issues, and Pull requests read/write on the target repo.
+   Issues, and Pull requests read/write on the target repo, and read access
+   to Actions, Checks and Commit statuses (to follow its PRs' CI).
 2. Ask for the instance's public URL if you don't know it.
 3. Create the trigger label (an already-exists error is fine):
 
@@ -129,10 +130,14 @@ When the user asks to bring a repo under management, do all of this for them:
 
        gh api repos/OWNER/REPO/hooks -f name=web -F active=true \
          -f "events[]=issues" -f "events[]=issue_comment" \
+         -f "events[]=pull_request" -f "events[]=pull_request_review" \
+         -f "events[]=check_suite" -f "events[]=workflow_run" \
          -f "config[url]=https://<instance>/webhooks/github" \
          -f "config[content_type]=json" \
          -f "config[secret]=<webhook_secret from config.json>"
 
+   (The PR events only make Ragent notice CI results, reviews and merges
+   sooner; it polls its PRs anyway.)
 5. Register the project in `/workspace/agents/agents.json` (optional
    `persona`: instructions for that project). Registration doubles as the
    whitelist for cross-repo requests, so only add repos the user actually

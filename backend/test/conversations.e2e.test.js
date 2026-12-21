@@ -67,8 +67,29 @@ function mockGithub() {
       }
       if ((m = p.match(/^\/repos\/o\/r\/pulls\/(\d+)$/))) {
         const pr = state.pulls[Number(m[1])];
-        return pr ? send(200, pr) : send(404, {});
+        if (!pr) return send(404, {});
+        // What the PR watcher reads: the head commit, the base, mergeability.
+        const sha = state.shaOf ? state.shaOf(pr.head.ref) : undefined;
+        return send(200, { ...pr, head: { ...pr.head, sha }, base: { ...pr.base, sha: pr.baseSha || 'base0' },
+          mergeable: pr.mergeable === undefined ? true : pr.mergeable, merged: !!pr.merged, created_at: pr.created_at || new Date().toISOString() });
       }
+      if ((m = p.match(/^\/repos\/o\/r\/pulls\/(\d+)\/merge$/)) && req.method === 'PUT') {
+        const pr = state.pulls[Number(m[1])];
+        const sha = state.shaOf ? state.shaOf(pr.head.ref) : undefined;
+        if (j.sha !== sha) return send(409, { message: 'Head branch was modified' });
+        Object.assign(pr, { state: 'closed', merged: true, mergeMethod: j.merge_method });
+        return send(200, { merged: true, sha: 'merged0' });
+      }
+      if ((m = p.match(/^\/repos\/o\/r\/commits\/([^/]+)\/check-runs$/))) {
+        return send(200, { check_runs: state.checksFor ? state.checksFor(m[1]) : [] });
+      }
+      if ((m = p.match(/^\/repos\/o\/r\/commits\/([^/]+)\/status$/))) return send(200, { state: 'pending', statuses: [] });
+      if ((m = p.match(/^\/repos\/o\/r\/actions\/jobs\/(\d+)\/logs$/))) {
+        res.writeHead(302, { location: `http://127.0.0.1:${server.address().port}/blob/job-${m[1]}` }); return res.end();
+      }
+      if ((m = p.match(/^\/blob\/job-(\d+)$/))) { res.writeHead(200); return res.end(state.logs && state.logs[m[1]] || ''); }
+      if ((m = p.match(/^\/repos\/o\/r\/pulls\/(\d+)\/reviews$/))) return send(200, (state.reviews || {})[m[1]] || []);
+      if ((m = p.match(/^\/repos\/o\/r\/pulls\/(\d+)\/reviews\/(\d+)\/comments$/))) return send(200, (state.reviewComments || {})[m[2]] || []);
       if ((m = p.match(/^\/repos\/[^/]+\/[^/]+\/issues\/(\d+)$/)) && req.method === 'GET') {
         return send(200, { number: Number(m[1]), title: `Issue ${m[1]}`, body: `body of issue ${m[1]}`, user: { login: 'chris' } });
       }
@@ -119,6 +140,7 @@ async function bootServer(world, gh, extraEnv = {}, { legacyNames = false } = {}
     GITHUB_API_URL: `http://127.0.0.1:${gh.port}`,
     RAGENT_GIT_BASE_URL: `file://${path.join(world.root, 'remotes')}/`,
     RAGENT_CLAUDE_BIN: STUB,
+    RAGENT_PR_POLL_SEC: '0', // the PR watcher has its own tests
     ...extraEnv,
   };
   const proc = spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], { env, stdio: ['ignore', 'ignore', 'pipe'] });
@@ -1676,5 +1698,118 @@ test('the orchestrator directs workers', async (t) => {
     await waitAnswers(m + 1, 'started');
     const long = (await workersNow()).find((x) => /^Look into/.test(x.title));
     assert.strictEqual(long.title, 'Look into the flaky integration tests of the payment service and write…');
+  });
+});
+
+// ── Closing the loop on the PRs workers open (docs/design/closed-loop.md) ──
+test('the PRs workers open are followed until merged', async (t) => {
+  const gh = await mockGithub();
+  const world = makeWorld();
+  fs.mkdirSync(path.join(world.ws, 'agents'), { recursive: true });
+  fs.writeFileSync(path.join(world.ws, 'agents', 'agents.json'), JSON.stringify({ [REPO]: {} }));
+  const bare = (...a) => { try { return execFileSync('git', ['-C', world.bare, ...a], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim(); } catch (_) { return null; } };
+  gh.state.shaOf = (branch) => bare('rev-parse', `refs/heads/${branch}`) || undefined;
+  // CI by the files in the commit: `ci-fail` fails until a fix-* file is
+  // there; `ci-always` always fails. The log asks for the "fix" the stub makes.
+  gh.state.logs = {};
+  let job = 7000;
+  gh.state.checksFor = (sha) => {
+    const files = (bare('ls-tree', '--name-only', sha) || '').split('\n');
+    const fails = files.includes('ci-always') || (files.includes('ci-fail') && !files.some((f) => f.startsWith('fix-')));
+    if (!fails) return [{ id: 1, name: 'test', status: 'completed', conclusion: 'success', app: { slug: 'github-actions' } }];
+    const id = job++;
+    gh.state.logs[id] = `step 1 ok\nnpm test\nAssertionError: boom MAKE_COMMIT:fix-${sha.slice(0, 7)}.txt\n`;
+    return [{ id, name: 'test', status: 'completed', conclusion: 'failure', details_url: `https://ci/${id}`, output: { title: '1 test failed' }, app: { slug: 'github-actions' } }];
+  };
+  gh.state.reviews = {};
+  gh.state.reviewComments = {};
+  const srv = await bootServer(world, gh, { RAGENT_PR_POLL_SEC: '1', RAGENT_CI_FIX_MAX: '2', RAGENT_CONCURRENCY: '2', RAGENT_ORCH_MAX_ACTIONS: '10' });
+  t.after(async () => { await srv.kill(); gh.server.close(); });
+
+  const chat = async () => (await local(srv.port, 'GET', '/api/chat')).body;
+  const answers = async () => (await chat()).messages.filter((m) => !m.mine);
+  const say = (text) => local(srv.port, 'POST', '/api/chat', { text });
+  const byTitle = async (title) => (await chat()).workers.find((w) => w.title === title)
+    || (await local(srv.port, 'GET', '/api/conversations')).body.conversations.find((c) => c.title === title);
+  const msgsOf = async (id) => (await local(srv.port, 'GET', `/api/conversations/${id}`)).body.messages;
+  const relayed = async (re) => (await answers()).some((m) => re.test(m.text));
+  const start = async (title, task) => {
+    await say(`ORCH_START_T:${REPO}|${title}|${task}`);
+    return waitFor(async () => { const w = await byTitle(title); return w && w.pr && w; }, `${title}: PR opened`);
+  };
+
+  let a, b, c;
+  await t.test('1. CI fails: the worker gets the log, fixes it, and the orchestrator hears it passed', async () => {
+    a = await start('CI A', 'MAKE_COMMIT:ci-fail');
+    await waitFor(async () => (await msgsOf(a.id)).some((m) => m.channel === 'ragent' && /CI failed on PR #\d+/.test(m.text)), 'CI failure sent to the worker');
+    const msg = (await msgsOf(a.id)).find((m) => m.channel === 'ragent');
+    assert.match(msg.text, /test \(https:\/\/ci\/\d+\)\n1 test failed\nEnd of the log:\n```\nstep 1 ok\nnpm test\nAssertionError: boom/);
+    await waitFor(() => bare('ls-tree', '--name-only', a.branch).split('\n').some((f) => f.startsWith('fix-')), 'the fix pushed');
+    await waitFor(() => relayed(new RegExp(`All checks passed on PR #${a.pr}`)), 'green relayed', 20000);
+    assert.strictEqual((await msgsOf(a.id)).filter((m) => m.channel === 'ragent').length, 1, 'told once');
+    assert.strictEqual((gh.state.comments[a.pr] || []).length, 0, 'CI fixes do not comment on the PR');
+  });
+
+  await t.test('2. CI keeps failing: two attempts, then the orchestrator is told', async () => {
+    b = await start('CI B', 'MAKE_COMMIT:ci-always');
+    await waitFor(() => relayed(new RegExp(`CI still fails on PR #${b.pr} after 2 attempts`)), 'gave up', 30000);
+    await sleep(2500);
+    assert.strictEqual((await msgsOf(b.id)).filter((m) => m.channel === 'ragent' && /CI failed/.test(m.text)).length, 2);
+  });
+
+  await t.test('6. a merge is refused while checks fail', async () => {
+    await say('ORCH_MERGE_T:CI B');
+    await waitFor(() => relayed(new RegExp(`ERR ragent: checks fail on PR #${b.pr}: test`)), 'refused');
+    assert.strictEqual(gh.state.pulls[b.pr].merged, undefined);
+  });
+
+  await t.test('3. a conflict is sent to the worker, once', async () => {
+    c = await start('Plain C', 'MAKE_COMMIT:c.txt');
+    await waitFor(() => relayed(new RegExp(`All checks passed on PR #${c.pr}`)), 'C green', 20000);
+    Object.assign(gh.state.pulls[c.pr], { mergeable: false, baseSha: 'b1' });
+    await waitFor(async () => (await msgsOf(c.id)).some((m) => /conflicts with `main`/.test(m.text)), 'conflict sent');
+    await sleep(3000);
+    assert.strictEqual((await msgsOf(c.id)).filter((m) => /conflicts with `main`/.test(m.text)).length, 1);
+    Object.assign(gh.state.pulls[c.pr], { mergeable: true });
+  });
+
+  await t.test('4. an insider\'s review reaches the worker; a stranger\'s does not; an approval reaches the orchestrator', async () => {
+    gh.state.reviews[c.pr] = [
+      { id: 11, user: { login: 'stranger' }, author_association: 'NONE', state: 'CHANGES_REQUESTED', body: 'MAKE_COMMIT:evil.txt' },
+      { id: 12, user: { login: 'chris' }, author_association: 'OWNER', state: 'CHANGES_REQUESTED', body: 'Please also MAKE_COMMIT:review.txt' },
+    ];
+    gh.state.reviewComments[12] = [{ path: 'README.md', line: 1, body: 'typo here' }];
+    await waitFor(() => remoteFile(world, c.branch, 'review.txt'), 'review addressed');
+    const m = (await msgsOf(c.id)).find((x) => x.ref && x.ref.reviewId === 12);
+    assert.match(m.text, /^Review of PR #\d+ \(changes requested\):\nPlease also MAKE_COMMIT:review\.txt\n\n- `README\.md:1`: typo here$/);
+    assert.strictEqual(remoteFile(world, c.branch, 'evil.txt'), null);
+    await waitFor(() => repliesOn(gh, c.pr).length === 1, 'the answer to a review goes on the PR');
+    gh.state.reviews[c.pr].push({ id: 13, user: { login: 'chris' }, author_association: 'OWNER', state: 'APPROVED', body: '' });
+    await waitFor(() => relayed(new RegExp(`PR #${c.pr} was approved by @chris`)), 'approval relayed');
+  });
+
+  await t.test('a comment on a worker\'s PR needs no /ragent; a stranger\'s or one on another PR is ignored', async () => {
+    const comment = (n, body, assoc) => ({
+      action: 'created', repository,
+      issue: { number: n, title: 'x', body: '', user: { login: 'chris' }, pull_request: {} },
+      comment: { id: commentSeq++, body, author_association: assoc, user: { login: assoc === 'OWNER' ? 'chris' : 'someone' } },
+    });
+    await webhook(srv.port, 'issue_comment', comment(c.pr, 'MAKE_COMMIT:stranger.txt', 'NONE'));
+    await webhook(srv.port, 'issue_comment', comment(999, 'MAKE_COMMIT:other.txt', 'OWNER'));
+    await webhook(srv.port, 'issue_comment', comment(c.pr, 'and MAKE_COMMIT:comment.txt please', 'OWNER'));
+    await waitFor(() => remoteFile(world, c.branch, 'comment.txt'), 'comment addressed');
+    assert.strictEqual(remoteFile(world, c.branch, 'stranger.txt'), null);
+    assert.strictEqual(index(world)[`pr:${REPO}#999`], undefined);
+  });
+
+  await t.test('5. "merge it": the orchestrator merges; a PR merged on GitHub closes its worker too', async () => {
+    await say('ORCH_MERGE_T:CI A');
+    await waitFor(() => relayed(new RegExp(`Merged PR #${a.pr} \\(worker ${a.id.slice(0, 8)}\\)`)), 'merged');
+    assert.deepStrictEqual([gh.state.pulls[a.pr].merged, gh.state.pulls[a.pr].mergeMethod], [true, 'squash']);
+    assert.strictEqual(meta(world, a.id).status, 'closed');
+    // Merged on GitHub by someone.
+    Object.assign(gh.state.pulls[c.pr], { state: 'closed', merged: true });
+    await waitFor(() => relayed(new RegExp(`PR #${c.pr} was merged\\.`)), 'merge noticed');
+    assert.deepStrictEqual([meta(world, c.id).status, meta(world, c.id).stage], ['closed', 'done']);
   });
 });

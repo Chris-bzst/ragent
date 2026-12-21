@@ -17,6 +17,7 @@
 //   ragent worker send <id> "message"         more instructions for a worker
 //   ragent worker ls [--all]                  workers and what they are doing
 //   ragent worker log <id>                    a worker's recent messages and activity
+//   ragent worker merge <id>                  squash-merge the worker's PR
 //   ragent worker stop <id>                   stop a worker after its current turn
 const http = require('http');
 
@@ -84,11 +85,14 @@ async function worker(sub, args) {
       console.log('\n--- doing now ---');
       for (const a of r.activity.slice(-10)) console.log(`${a.kind === 'tool' ? '▸' : '·'} ${a.text}`);
     }
+  } else if (sub === 'merge' && args[0]) {
+    const r = await call('POST', `/api/orch/workers/${enc(args[0])}/merge`);
+    console.log(`Merged PR #${r.merged} (worker ${r.worker.short}).`);
   } else if (sub === 'stop' && args[0]) {
     const r = await call('POST', `/api/orch/workers/${enc(args[0])}/stop`);
     console.log(`Stopped ${r.worker.short}${r.running ? ' (its current turn finishes first)' : ''}.`);
   } else {
-    throw new Error('usage: ragent worker start [owner/repo] [--title "title"] "task" | send <id> "message" | ls [--all] | log <id> | stop <id>');
+    throw new Error('usage: ragent worker start [owner/repo] [--title "title"] "task" | send <id> "message" | ls [--all] | log <id> | merge <id> | stop <id>');
   }
 }
 

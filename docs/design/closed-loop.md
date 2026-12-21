@@ -92,3 +92,14 @@ worker 修 CI、解冲突、改 review 的结果，也照常回到编排 agent�
 4. 有人在 PR 上提了"要求修改"的 review：worker 按意见修改，在 Ragent 里回复。
 5. 你说"合并 #1"：编排 agent 合并它；PR 合并后会话关闭，编排 agent 告诉你。
 6. PR 有失败的检查时，合并请求被拒绝，并说明原因。
+
+## 10. 实现情况（第一版）
+
+六个验收场景都有端到端测试（`backend/test/conversations.e2e.test.js` 的 "the PRs workers open are followed until merged"）。
+
+- `pollPr()` 看一个 PR，`pollPrs()` 按 `RAGENT_PR_POLL_SEC` 定时看所有被盯的 PR。收到 PR 相关的 webhook 后 3 秒内会再看一次那个 PR。
+- CI 结果用 check runs 加 commit statuses 判断。GitHub Actions 的失败任务，通过 `actions/jobs/<id>/logs`（会跳转到日志文件）取日志的最后 150 行。
+- 发给 worker 的 CI 失败和冲突消息走 `ragent` 频道，worker 的回复留在 Ragent 里，不评论到 PR 上。review 以 review 作者的身份进入会话，回复贴在 PR 上。
+- 有人说话时，`ciFixes` 计数清零。
+- `ragent worker merge <id>`：先检查 PR 状态、冲突和检查结果，再 squash 合并，并带 sha 校验。
+- 令牌需要额外的只读权限：Actions、Checks、Commit statuses。
