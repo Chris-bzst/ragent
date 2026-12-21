@@ -120,8 +120,9 @@ class ConversationStore extends EventEmitter {
       patch.failures = 0; // new input earns fresh retries
     }
     if (msg.from && (msg.from.type === 'human' || msg.from.type === 'agent')) patch.autoWakes = 0; // someone else spoke
-    // A person spoke (on GitHub, or through the orchestrator): CI fixes may start over.
-    if (msg.from && (msg.from.type === 'human' || msg.channel === 'orchestrator')) patch.ciFixes = 0;
+    // A person spoke: automatic CI fixes and conflict resolutions may start over.
+    // (The operator's words through the orchestrator reset them in the server.)
+    if (msg.from && msg.from.type === 'human') { patch.ciFixes = 0; patch.conflictTells = 0; }
     this.update(id, patch);
     return record;
   }

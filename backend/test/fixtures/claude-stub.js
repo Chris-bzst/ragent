@@ -7,6 +7,7 @@
 //   LEAVE_DIRTY:<file>   write <file> and leave it uncommitted
 //   CHECK_WIP:<file>     report whether <file> exists in the working tree
 //   CAT:<file>           print <file>
+//   SAY:<text>           say <text> ("~" becomes ":", so it can carry a marker unseen by whoever passes the task on)
 //   CALL_LOCAL           call the local API from a child process; report the status
 //   CALL_WEB             POST to the web API from a child process; report the status
 //   REQUEST_TO:<repo>    end the reply with a ragent-request block to <repo>
@@ -200,6 +201,7 @@ process.stdin.on('end', async () => {
     said.push('installed deps');
   }
   if (/\bCHECK_DEPS\b/.test(newPart)) said.push(fs.existsSync('node_modules/dep.txt') ? 'deps present' : 'deps absent');
+  for (const m of newPart.matchAll(/SAY:(\S+)/g)) said.push(m[1].replace(/~/g, ':'));
   for (const m of newPart.matchAll(/CAT:([\w./-]+)/g)) {
     said.push(`${m[1]}=[${fs.existsSync(m[1]) ? fs.readFileSync(m[1], 'utf8').trim() : ''}]`);
   }

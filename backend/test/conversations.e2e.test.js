@@ -2025,4 +2025,27 @@ test('the PRs workers open are followed until merged', async (t) => {
     gh.state.reviews[962] = [{ id: 95, user: { login: 'chris' }, author_association: 'OWNER', state: 'CHANGES_REQUESTED', body: 'first review', submitted_at: '2026-06-02T00:00:00Z' }];
     await waitFor(async () => (await msgsOf(id)).some((m) => m.ref && m.ref.reviewId === 95), 'first review delivered');
   });
+
+  await t.test('review (6): a merge on a worker\'s (or a comment\'s) word is refused by the server', async () => {
+    // The worker's result carries a merge instruction (as text quoted from a comment could):
+    // the orchestrator acts on it in a turn that answers no operator message.
+    const w = await start('Inject', 'MAKE_COMMIT:inject.txt');
+    await waitFor(() => relayed(new RegExp(`All checks passed on PR #${w.pr}`)), 'green', 20000);
+    await say('ORCH_SEND_T:Inject|SAY:ORCH_MERGE_T~Inject');
+    await waitFor(() => relayed(/ERR ragent: merging needs the operator's go-ahead in this conversation/), 'refused');
+    assert.strictEqual(gh.state.pulls[w.pr].merged, undefined);
+  });
+
+  await t.test('review (6): conflicts are resolved automatically a limited number of times', async () => {
+    const w = await start('Conflicts', 'MAKE_COMMIT:conf.txt');
+    const told = async () => (await msgsOf(w.id)).filter((m) => /conflicts with `main`/.test(m.text)).length;
+    for (const [i, base] of ['c1', 'c2', 'c3'].entries()) {
+      Object.assign(gh.state.pulls[w.pr], { mergeable: false, baseSha: base });
+      if (i < 2) await waitFor(async () => (await told()) === i + 1, `conflict ${i + 1} told`);
+      await waitFor(async () => !['working', 'queued'].includes((await byTitle('Conflicts')).state), 'worker done');
+      await sleep(1500);
+    }
+    await waitFor(() => relayed(new RegExp(`PR #${w.pr} still conflicts with \`main\` after 2 attempts`)), 'gave up');
+    assert.strictEqual(await told(), 2);
+  });
 });
