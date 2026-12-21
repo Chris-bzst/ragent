@@ -517,7 +517,7 @@ async function handleGithubEvent(event, pl) {
     }
     conversations.appendMessage(conv.id, {
       from: { type: 'human', login: who }, channel: 'github', replyTo: issue.number,
-      ref: { commentId },
+      ref: { commentId, ...(unprefixed ? { unprefixed: true } : {}) },
       text: request || (issue.pull_request ? 'Please fix the problems reported on this PR.' : '(see the thread)'),
     });
     if (commentId) react(repo, `/issues/comments/${commentId}/reactions`);
@@ -2017,12 +2017,13 @@ async function pollPrOnce(id, { full = false } = {}) {
     // While the worker works (or has something to work on), it stays open:
     // what it pushes goes to a fresh branch and PR, which is followed then.
     const busy = runningIds.has(id) || queuedIds.has(id) || (conv.lastInboundSeq || 0) > conv.processedSeq;
-    if (watch.ended === n) {
-      if (!busy && conv.status !== 'closed') conversations.update(id, { status: 'closed', wakeAt: null, wakeReason: null, wakeTarget: null });
+    const fresh = conversations.get(id) || conv; // a merge through Ragent may have recorded the end meanwhile
+    if (watch.ended === n || (fresh.prWatch && fresh.prWatch.ended === n)) {
+      if (!busy && fresh.status !== 'closed') conversations.update(id, { status: 'closed', closedByPr: n, wakeAt: null, wakeReason: null, wakeTarget: null });
       return;
     }
-    conversations.update(id, { prWatch: { ...watch, ended: n, endedMerged: !!pr.merged, endedAt: Date.now() } });
-    if (conv.status !== 'closed' && !busy) conv = conversations.update(id, { status: 'closed', stage: pr.merged ? 'done' : (conv.stage || 'active'), wakeAt: null, wakeReason: null, wakeTarget: null });
+    conversations.update(id, { prWatch: { ...(fresh.prWatch || watch), ended: n, endedMerged: !!pr.merged, endedAt: Date.now() } });
+    if (conv.status !== 'closed' && !busy) conv = conversations.update(id, { status: 'closed', closedByPr: n, stage: pr.merged ? 'done' : (conv.stage || 'active'), wakeAt: null, wakeReason: null, wakeTarget: null });
     if (!quiet) notifyOrchestrator(conv, pr.merged ? `PR #${n} was merged.` : `PR #${n} was closed without merging.`);
     return;
   }
@@ -2033,10 +2034,14 @@ async function pollPrOnce(id, { full = false } = {}) {
   const notes = [];
   // Saving keeps what was written meanwhile that ends the watch (a merge
   // through `ragent worker merge`): this look may have started before it.
+  let saved = JSON.stringify(conv.prWatch || null);
   const save = () => {
     const now = conversations.get(id) || {};
     const ended = now.prWatch && now.prWatch.ended;
-    conversations.update(id, { prWatch: { ...watch, ...(ended ? { ended } : {}) } });
+    const next = { ...watch, ...(ended ? { ended } : {}) };
+    if (JSON.stringify(next) === saved) return; // unchanged: no write, no "updated"
+    saved = JSON.stringify(next);
+    conversations.update(id, { prWatch: next });
   };
   if (sha && watch.seenSha !== sha) { watch.seenSha = sha; watch.seenAt = Date.now(); }
 
@@ -2045,7 +2050,7 @@ async function pollPrOnce(id, { full = false } = {}) {
   // (a flaky check re-run).
   // Once a commit's CI has settled, it is looked at again only now and then
   // (or when a webhook says something happened): API quota.
-  const ciSettled = watch.ciPassed === sha || String(watch.ciFailed || '').startsWith(`${sha}:`);
+  const ciSettled = watch.ciPassed === sha || watch.noCi === sha || String(watch.ciFailed || '').startsWith(`${sha}:`);
   if (sha && (!ciSettled || full)) {
     const ci = await commitChecks(conv.repo, sha);
     if (ci.known && ci.total && !ci.pending && ci.failed.length) {
@@ -2055,15 +2060,17 @@ async function pollPrOnce(id, { full = false } = {}) {
       if (watch.ciFailed !== sig && quiet) {
         watch.ciFailed = sig; // how things stood before Ragent watched: nothing to tell
       } else if (watch.ciFailed !== sig) {
+        // The message first (a log that cannot be fetched is left out), then
+        // count it and tell: a failure is never recorded without being told.
+        const parts = [];
+        for (const f of ci.failed.slice(0, 5)) {
+          const log = f.jobId ? await jobLogTail(conv.repo, f.jobId).catch(() => null) : null;
+          parts.push(`### ${f.name}${f.url ? ` (${f.url})` : ''}\n${f.summary || ''}${log ? `\nEnd of the log:\n\`\`\`\n${log}\n\`\`\`` : ''}`.trim());
+        }
         watch.ciFailed = sig; save();
         const fixes = (conversations.get(id) || conv).ciFixes || 0; // fresh: someone may just have reset it
         if (fixes < CI_FIX_MAX) {
           conv = conversations.update(id, { ciFixes: fixes + 1 });
-          const parts = [];
-          for (const f of ci.failed.slice(0, 5)) {
-            const log = f.jobId ? await jobLogTail(conv.repo, f.jobId) : null;
-            parts.push(`### ${f.name}${f.url ? ` (${f.url})` : ''}\n${f.summary || ''}${log ? `\nEnd of the log:\n\`\`\`\n${log}\n\`\`\`` : ''}`.trim());
-          }
           tellWorker(conv, `CI failed on PR #${n} (commit ${sha.slice(0, 8)}): ${ci.failed.map((f) => f.name).join(', ')}. Find the cause, fix it, and commit; the server pushes and CI runs again. If the failure is not caused by this change (flaky, or broken on the base too), say so instead of changing unrelated code.\n\n${parts.join('\n\n')}`);
         } else {
           notes.push(`CI still fails on PR #${n} after ${CI_FIX_MAX} attempts to fix it (${ci.failed.map((f) => f.name).join(', ')}); not trying again until someone says something.`);
@@ -2076,6 +2083,10 @@ async function pollPrOnce(id, { full = false } = {}) {
       } else if (!watch.green || watch.green.sha !== sha || watch.green.total !== ci.total) {
         watch.green = { sha, total: ci.total, at: Date.now() };
       }
+    } else if (ci.known && !ci.total && watch.seenSha === sha && Date.now() - watch.seenAt >= NO_CI_WAIT_MS) {
+      // No checks at all, long enough after the push: as ready as CI can say.
+      watch.noCi = sha;
+      if (!quiet) notes.push(`PR #${n} has no checks (commit ${sha.slice(0, 8)}); as far as CI goes it is ready.`);
     } else if (watch.green) {
       delete watch.green; // something new is running
     }
@@ -2160,7 +2171,7 @@ async function pollPrs() {
         // A PR closed without merging can be reopened: look now and then
         // (every 10th round, for two weeks), webhooks or not.
         const w = c.prWatch || {};
-        if (pollRound % 10 || w.ended !== c.prNumber || w.endedMerged || Date.now() - (w.endedAt || 0) > 14 * 86400000) continue;
+        if (pollRound % 10 || w.ended !== c.prNumber || w.endedMerged || c.closedByPr !== c.prNumber || Date.now() - (w.endedAt || 0) > 14 * 86400000) continue;
         const pr = await githubJson(`/repos/${c.repo}/pulls/${c.prNumber}`);
         if (!pr || pr.state !== 'open') continue;
         pollPrSoon(c.repo, c.prNumber, { reopened: true });
@@ -2178,7 +2189,8 @@ const prPollSoon = new Map();
 function pollPrSoon(repo, n, { reopened = false } = {}) {
   const c = conversations.findByKey(prKey(repo, n));
   if (!isOurPr(c)) return;
-  if (reopened && c.status === 'closed' && c.prNumber === n) {
+  // Only one its PR's closing closed: a stopped worker stays stopped.
+  if (reopened && c.status === 'closed' && c.prNumber === n && c.closedByPr === n) {
     const w = { ...(c.prWatch || {}) }; delete w.ended;
     conversations.update(c.id, { status: 'idle', prWatch: w });
   }
@@ -2495,7 +2507,8 @@ async function ensurePullRequest(conv, agent) {
   // prAt: when this conversation took this PR on (opened it, or linked one
   // it had not had before, e.g. after a POST that timed out). Re-linking the
   // same PR keeps it, so a PR from before the watcher stays one.
-  conversations.update(conv.id, { prNumber: number, ...(conv.prNumber !== number ? { prAt: new Date().toISOString() } : {}) });
+  // A new PR starts with a clean slate: its own watch and fix counts.
+  conversations.update(conv.id, { prNumber: number, ...(conv.prNumber !== number ? { prAt: new Date().toISOString(), prWatch: null, ciFixes: 0, conflictTells: 0 } : {}) });
   conversations.addKey(conv.id, prKey(conv.repo, number));
   if (opened) console.error(`[conv] ${conv.repo}: opened PR #${number} (${conv.branch} → ${conv.base})`);
   return { number, opened };

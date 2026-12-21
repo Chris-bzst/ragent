@@ -122,7 +122,8 @@ class ConversationStore extends EventEmitter {
     if (msg.from && (msg.from.type === 'human' || msg.from.type === 'agent')) patch.autoWakes = 0; // someone else spoke
     // A person spoke: automatic CI fixes and conflict resolutions may start over.
     // (The operator's words through the orchestrator reset them in the server.)
-    if (msg.from && msg.from.type === 'human') { patch.ciFixes = 0; patch.conflictTells = 0; }
+    // Not an unprefixed comment on a worker's PR: those can come from bots running as a member.
+    if (msg.from && msg.from.type === 'human' && !(msg.ref && msg.ref.unprefixed)) { patch.ciFixes = 0; patch.conflictTells = 0; }
     this.update(id, patch);
     return record;
   }

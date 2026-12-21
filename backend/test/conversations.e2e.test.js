@@ -2072,4 +2072,24 @@ test('the PRs workers open are followed until merged', async (t) => {
     await waitFor(async () => (await refusals()) > before || gh.state.pulls[w.pr].merged, 'refused (or merged)', 20000);
     assert.strictEqual(gh.state.pulls[w.pr].merged, undefined);
   });
+
+  await t.test('review (8): no checks at all: the PR is reported ready; an idle PR is not rewritten every poll', async () => {
+    const w = await start('No CI 2', 'MAKE_COMMIT:ci-none');
+    await waitFor(() => relayed(new RegExp(`PR #${w.pr} has no checks .*; as far as CI goes it is ready`)), 'ready without CI', 20000);
+    const at = meta(world, w.id).updatedAt;
+    await sleep(3500);
+    assert.strictEqual(meta(world, w.id).updatedAt, at, 'nothing changed, nothing written');
+  });
+
+  await t.test('review (8): a stopped worker stays stopped when its PR is closed and reopened', async () => {
+    const w = await byTitle('No CI 2');
+    const metaPath = path.join(world.ws, '.ragent', 'conversations', w.id, 'meta.json');
+    fs.writeFileSync(metaPath, JSON.stringify({ ...JSON.parse(fs.readFileSync(metaPath, 'utf8')), status: 'closed' })); // stopped
+    Object.assign(gh.state.pulls[w.pr], { state: 'closed' });
+    await waitFor(() => (meta(world, w.id).prWatch || {}).ended === w.pr, 'end seen');
+    Object.assign(gh.state.pulls[w.pr], { state: 'open' });
+    await webhook(srv.port, 'pull_request', { action: 'reopened', repository, pull_request: { number: w.pr } });
+    await sleep(12000); // past the webhook's look and ten polling rounds
+    assert.strictEqual(meta(world, w.id).status, 'closed');
+  });
 });
