@@ -1717,6 +1717,16 @@ test('the PRs workers open are followed until merged', async (t) => {
   gh.state.checksFor = (sha) => {
     const files = (bare('ls-tree', '--name-only', sha) || '').split('\n');
     if (files.includes('ci-hidden')) return null; // the token may not read checks
+    if (files.includes('ci-none')) return []; // a repository without CI
+    if (files.includes('ci-dup')) {
+      return [{ id: 4, name: 'test', status: 'completed', conclusion: 'cancelled', app: { slug: 'github-actions' } },
+        { id: 5, name: 'test', status: 'completed', conclusion: 'success', app: { slug: 'github-actions' } }];
+    }
+    if (files.includes('ci-flaky')) {
+      // Fails until someone re-runs it (the same commit).
+      if (flakyPassed[sha]) return [{ id: 6, name: 'test', status: 'completed', conclusion: 'success', app: { slug: 'other' } }];
+      return [{ id: 7, name: 'test', status: 'completed', conclusion: 'failure', app: { slug: 'other' }, output: { title: 'flaky timeout' } }];
+    }
     if (files.includes('ci-late')) {
       // A fast check passes first; the real one shows up later and fails.
       lateSeen[sha] = lateSeen[sha] || Date.now();
@@ -1730,9 +1740,10 @@ test('the PRs workers open are followed until merged', async (t) => {
     return [{ id, name: 'test', status: 'completed', conclusion: 'failure', details_url: `https://ci/${id}`, output: { title: '1 test failed' }, app: { slug: 'github-actions' } }];
   };
   const lateSeen = {};
+  const flakyPassed = {};
   gh.state.reviews = {};
   gh.state.reviewComments = {};
-  const srv = await bootServer(world, gh, { RAGENT_PR_POLL_SEC: '1', RAGENT_CI_SETTLE_SEC: '2', RAGENT_CI_FIX_MAX: '2', RAGENT_CONCURRENCY: '2', RAGENT_ORCH_MAX_ACTIONS: '10' });
+  const srv = await bootServer(world, gh, { RAGENT_PR_POLL_SEC: '1', RAGENT_CI_SETTLE_SEC: '2', RAGENT_NO_CI_WAIT_SEC: '4', RAGENT_CI_FIX_MAX: '2', RAGENT_CONCURRENCY: '2', RAGENT_ORCH_MAX_ACTIONS: '10' });
   t.after(async () => { await srv.kill(); gh.server.close(); });
 
   const chat = async () => (await local(srv.port, 'GET', '/api/chat')).body;
@@ -1869,5 +1880,39 @@ test('the PRs workers open are followed until merged', async (t) => {
     await say('ORCH_MERGE_T:Thing 950');
     await waitFor(() => relayed(/ERR ragent: PR #950 is not one Ragent opened/), 'refused');
     assert.strictEqual(gh.state.pulls[950].merged, undefined);
+  });
+
+  await t.test('review (2): no merge before CI has spoken or while the worker works', async () => {
+    const w = await start('No CI', 'MAKE_COMMIT:ci-none');
+    await say('ORCH_MERGE_T:No CI');
+    await waitFor(() => relayed(new RegExp(`ERR ragent: no checks have reported on PR #${w.pr} yet`)), 'too early');
+    await say('ORCH_SEND_T:No CI|SLOW MAKE_COMMIT:more.txt');
+    await waitFor(async () => (await byTitle('No CI')).state === 'working', 'working');
+    await say('ORCH_MERGE_T:No CI');
+    await waitFor(() => relayed(new RegExp(`ERR ragent: the worker is still working on PR #${w.pr}`)), 'busy');
+    await waitFor(async () => !['working', 'queued'].includes((await byTitle('No CI')).state), 'done', 20000);
+    await sleep(5000);
+    await say('ORCH_MERGE_T:No CI');
+    await waitFor(() => relayed(new RegExp(`Merged PR #${w.pr}`)), 'merged');
+    assert.strictEqual(remoteFile(world, w.branch, 'more.txt'), 'content of more.txt\n');
+  });
+
+  await t.test('review (2): a cancelled duplicate is no failure; a re-run that passes is reported', async () => {
+    const dup = await start('Dup CI', 'MAKE_COMMIT:ci-dup');
+    await waitFor(() => relayed(new RegExp(`All checks passed on PR #${dup.pr}`)), 'dup green', 20000);
+    assert.strictEqual((await msgsOf(dup.id)).filter((m) => m.channel === 'ragent').length, 0);
+    const flaky = await start('Flaky CI', 'MAKE_COMMIT:ci-flaky');
+    await waitFor(async () => (await msgsOf(flaky.id)).some((m) => /CI failed on PR #\d+ .*: test/.test(m.text)), 'failure sent');
+    flakyPassed[gh.state.shaOf(flaky.branch)] = true; // someone re-ran it
+    await waitFor(() => relayed(new RegExp(`All checks passed on PR #${flaky.pr}`)), 'green after the re-run', 20000);
+  });
+
+  await t.test('review (2): a person\'s PR from a ragent/ branch is not Ragent\'s', async () => {
+    execFileSync('git', ['-C', world.bare, 'branch', 'ragent/try-x', 'main']);
+    gh.state.pulls[951] = { number: 951, title: 'Human try', state: 'open', head: { ref: 'ragent/try-x', repo: { full_name: REPO } }, base: { ref: 'main' } };
+    await webhook(srv.port, 'issue_comment', ragentComment(951, 'hello', { pr: true }));
+    await waitFor(() => index(world)[`pr:${REPO}#951`], 'conversation on the human PR');
+    await say('ORCH_MERGE_T:Thing 951');
+    await waitFor(() => relayed(/ERR ragent: PR #951 is not one Ragent opened/), 'refused');
   });
 });

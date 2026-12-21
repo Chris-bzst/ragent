@@ -1881,7 +1881,9 @@ async function runOrchestratorTurn(id) {
 const PR_POLL_MS = Number(process.env.RAGENT_PR_POLL_SEC || 60) * 1000;
 const CI_FIX_MAX = Number(process.env.RAGENT_CI_FIX_MAX || 3);
 const INSIDERS = ['OWNER', 'MEMBER', 'COLLABORATOR'];
-const isOurPr = (c) => !!(c && c.repo && c.prNumber && /^ragent\//.test(c.branch || ''));
+// A PR on a branch Ragent made for work it was given (a worker, a web
+// conversation, an issue), not a person's PR that someone wrote /ragent on.
+const isOurPr = (c) => !!(c && c.repo && c.prNumber && /^ragent\//.test(c.branch || '') && (c.orchestrated || c.web || c.issueNumber));
 
 // Every item of a paged list (up to `max` pages of 100): an array, or null
 // when a page could not be read. `key` picks the list out of an object page.
@@ -1905,16 +1907,20 @@ async function commitChecks(repo, sha) {
   const combined = await githubJson(`/repos/${repo}/commits/${sha}/status`);
   if (!runs || !combined) return { known: false, total: 0, pending: false, failed: [] };
   const statuses = combined.statuses || [];
-  const bad = ['failure', 'timed_out', 'cancelled', 'action_required', 'startup_failure', 'stale'];
+  // Cancelled counts only when no run of that check passed (a duplicate run
+  // cancelled by a concurrency group is no failure); action_required waits
+  // for a person, like a run still going.
+  const passedNames = new Set(runs.filter((r) => r.conclusion === 'success').map((r) => r.name));
+  const isBad = (r) => r.status === 'completed' && (['failure', 'timed_out', 'startup_failure'].includes(r.conclusion) || (r.conclusion === 'cancelled' && !passedNames.has(r.name)));
   const failed = [
-    ...runs.filter((r) => r.status === 'completed' && bad.includes(r.conclusion)).map((r) => ({
+    ...runs.filter(isBad).map((r) => ({ id: r.id,
       name: r.name, url: r.details_url || r.html_url || '',
       summary: [r.output && r.output.title, r.output && r.output.summary, r.output && r.output.text].filter(Boolean).join('\n').slice(0, 1500),
       jobId: r.app && r.app.slug === 'github-actions' ? r.id : null,
     })),
     ...statuses.filter((x) => x.state === 'failure' || x.state === 'error').map((x) => ({ name: x.context, url: x.target_url || '', summary: x.description || '' })),
   ];
-  const pending = runs.some((r) => r.status !== 'completed') || statuses.some((x) => x.state === 'pending');
+  const pending = runs.some((r) => r.status !== 'completed' || r.conclusion === 'action_required') || statuses.some((x) => x.state === 'pending');
   return { known: true, total: runs.length + statuses.length, pending, failed };
 }
 
@@ -1948,6 +1954,7 @@ function tellWorker(conv, text) {
 // CI counts as passed only when seen so twice, this long apart: checks
 // that have not been created yet (a workflow still queuing) get their say.
 const CI_SETTLE_MS = Number(process.env.RAGENT_CI_SETTLE_SEC || 30) * 1000;
+const NO_CI_WAIT_MS = Number(process.env.RAGENT_NO_CI_WAIT_SEC || 120) * 1000;
 
 const pollingIds = new Set(); // one look at a PR at a time
 async function pollPr(id) {
@@ -1971,17 +1978,27 @@ async function pollPrOnce(id) {
     notifyOrchestrator(conv, pr.merged ? `PR #${n} was merged.` : `PR #${n} was closed without merging.`);
     return;
   }
-  const first = !conv.prWatch;
   const sha = pr.head.sha;
   const notes = [];
-  const save = () => conversations.update(id, { prWatch: { ...watch } });
+  // Saving keeps what was written meanwhile that ends the watch (a merge
+  // through `ragent worker merge`): this look may have started before it.
+  const save = () => {
+    const now = conversations.get(id) || {};
+    const ended = now.prWatch && now.prWatch.ended;
+    conversations.update(id, { prWatch: { ...watch, ...(ended ? { ended } : {}) } });
+  };
+  if (sha && watch.seenSha !== sha) { watch.seenSha = sha; watch.seenAt = Date.now(); }
 
-  // CI: once per commit, when every check has finished.
-  if (sha && watch.ciSha !== sha) {
+  // CI, per commit: each failure once (a re-run that fails differently is
+  // new), and passed once it has settled — also after an earlier failure
+  // (a flaky check re-run).
+  if (sha && watch.ciPassed !== sha) {
     const ci = await commitChecks(conv.repo, sha);
-    if (ci.known && ci.total && !ci.pending) {
-      if (ci.failed.length) {
-        watch.ciSha = sha; save();
+    if (ci.known && ci.total && !ci.pending && ci.failed.length) {
+      delete watch.green;
+      const sig = `${sha}:${ci.failed.map((f) => f.id || f.name).sort().join(',')}`;
+      if (watch.ciFailed !== sig) {
+        watch.ciFailed = sig; save();
         if ((conv.ciFixes || 0) < CI_FIX_MAX) {
           conv = conversations.update(id, { ciFixes: (conv.ciFixes || 0) + 1 });
           const parts = [];
@@ -1993,8 +2010,10 @@ async function pollPrOnce(id) {
         } else {
           notes.push(`CI still fails on PR #${n} after ${CI_FIX_MAX} attempts to fix it (${ci.failed.map((f) => f.name).join(', ')}); not trying again until someone says something.`);
         }
-      } else if (watch.green && watch.green.sha === sha && watch.green.total === ci.total && Date.now() - watch.green.at >= CI_SETTLE_MS) {
-        watch.ciSha = sha; delete watch.green;
+      }
+    } else if (ci.known && ci.total && !ci.pending) {
+      if (watch.green && watch.green.sha === sha && watch.green.total === ci.total && Date.now() - watch.green.at >= CI_SETTLE_MS) {
+        watch.ciPassed = sha; delete watch.green;
         notes.push(`All checks passed on PR #${n} (commit ${sha.slice(0, 8)}).`);
       } else if (!watch.green || watch.green.sha !== sha || watch.green.total !== ci.total) {
         watch.green = { sha, total: ci.total, at: Date.now() };
@@ -2015,8 +2034,11 @@ async function pollPrOnce(id) {
   // before it watched reviews (no prAt): its earlier reviews are history.
   const reviews = await githubPaged(`/repos/${conv.repo}/pulls/${n}/reviews`);
   if (reviews) {
+    // Reviews from before Ragent read them: a PR it did not just open, the
+    // first time its reviews are read.
+    const baseline = !watch.reviews && !conv.prAt;
     const handled = new Set(watch.reviews || []);
-    const baseline = first && !conv.prAt;
+    watch.reviews = [...handled];
     for (const r of reviews.filter((x) => !handled.has(x.id) && x.state !== 'PENDING').sort((a, b) => String(a.submitted_at).localeCompare(String(b.submitted_at)))) {
       handled.add(r.id);
       watch.reviews = [...handled].slice(-500); save();
@@ -2036,7 +2058,8 @@ async function pollPrOnce(id) {
   }
 
   save();
-  for (const t of notes) notifyOrchestrator(conversations.get(id), t);
+  const now = conversations.get(id);
+  if (now && now.status !== 'closed') for (const t of notes) notifyOrchestrator(now, t);
 }
 
 let pollingPrs = false;
@@ -2076,10 +2099,22 @@ async function mergeWorkerPr(conv) {
   if (pr.state !== 'open') fail(`PR #${conv.prNumber} is ${pr.merged ? 'already merged' : 'closed'}`);
   if (pr.mergeable === false) fail(`PR #${conv.prNumber} has conflicts with ${conv.base}`);
   if (pr.mergeable == null) fail(`GitHub is still working out whether PR #${conv.prNumber} can be merged: try again in a minute`);
+  const live = conversations.get(conv.id) || conv;
+  if (runningIds.has(conv.id) || queuedIds.has(conv.id) || (live.lastInboundSeq || 0) > live.processedSeq) {
+    fail(`the worker is still working on PR #${conv.prNumber}: merge once it is done`);
+  }
   const ci = await commitChecks(conv.repo, pr.head.sha);
   if (!ci.known) fail(`cannot read the checks of PR #${conv.prNumber} (the token needs read access to Checks and Commit statuses)`, 502);
   if (ci.failed.length) fail(`checks fail on PR #${conv.prNumber}: ${ci.failed.map((f) => f.name).join(', ')}`);
   if (ci.pending) fail(`checks are still running on PR #${conv.prNumber}`);
+  // Checks that have not been created yet must get their say: the commit
+  // must have been seen passing (settled), or, with no checks at all, have
+  // been around long enough for CI to have started.
+  const w = live.prWatch || {};
+  if (ci.total && w.ciPassed !== pr.head.sha) fail(`the checks of PR #${conv.prNumber} have not settled yet: try again in a minute`);
+  if (!ci.total && !(w.seenSha === pr.head.sha && Date.now() - w.seenAt >= NO_CI_WAIT_MS)) {
+    fail(`no checks have reported on PR #${conv.prNumber} yet: try again in a few minutes (a repository without CI can be merged ${Math.round(NO_CI_WAIT_MS / 60000)} min after the last push)`);
+  }
   const r = await githubRequest('PUT', `/repos/${conv.repo}/pulls/${conv.prNumber}/merge`, JSON.stringify({ merge_method: 'squash', sha: pr.head.sha }));
   if (!r.ok) {
     let msg = ''; try { msg = JSON.parse(r.body).message; } catch (_) {}
@@ -2209,7 +2244,9 @@ function githubRequest(method, apiPath, payload, attempt = 1) {
         resolve({ ok: res.statusCode >= 200 && res.statusCode < 300, status: res.statusCode, body: b, headers: res.headers }));
     });
     req.on('error', (e) => {
-      if (attempt < MAX) {
+      // A write that timed out may have happened: sending it again could
+      // post a comment twice or fail a merge that went through.
+      if (attempt < MAX && !(e.code === 'ETIMEDOUT' && method !== 'GET')) {
         console.error(`[github] ${method} ${apiPath} ${e.code || e.message} — retry ${attempt + 1}/${MAX}`);
         setTimeout(() => resolve(githubRequest(method, apiPath, payload, attempt + 1)), attempt * 800);
       } else {
@@ -2301,7 +2338,7 @@ async function ensurePullRequest(conv, agent) {
     if (!number) console.error(`[conv] ${conv.repo}: open PR for ${conv.branch} → ${r.status || r.error}: ${(r.body || '').slice(0, 200)}`);
   }
   if (!number) return null;
-  conversations.update(conv.id, { prNumber: number, prAt: new Date().toISOString() });
+  conversations.update(conv.id, { prNumber: number, ...(opened ? { prAt: new Date().toISOString() } : {}) });
   conversations.addKey(conv.id, prKey(conv.repo, number));
   if (opened) console.error(`[conv] ${conv.repo}: opened PR #${number} (${conv.branch} → ${conv.base})`);
   return { number, opened };
