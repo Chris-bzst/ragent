@@ -81,7 +81,8 @@ function mockGithub() {
         return send(200, { merged: true, sha: 'merged0' });
       }
       if ((m = p.match(/^\/repos\/o\/r\/commits\/([^/]+)\/check-runs$/))) {
-        return send(200, { check_runs: state.checksFor ? state.checksFor(m[1]) : [] });
+        const runs = state.checksFor ? state.checksFor(m[1]) : [];
+        return runs ? send(200, { check_runs: runs }) : send(403, { message: 'Resource not accessible by integration' });
       }
       if ((m = p.match(/^\/repos\/o\/r\/commits\/([^/]+)\/status$/))) return send(200, { state: 'pending', statuses: [] });
       if ((m = p.match(/^\/repos\/o\/r\/actions\/jobs\/(\d+)\/logs$/))) {
@@ -1715,15 +1716,23 @@ test('the PRs workers open are followed until merged', async (t) => {
   let job = 7000;
   gh.state.checksFor = (sha) => {
     const files = (bare('ls-tree', '--name-only', sha) || '').split('\n');
+    if (files.includes('ci-hidden')) return null; // the token may not read checks
+    if (files.includes('ci-late')) {
+      // A fast check passes first; the real one shows up later and fails.
+      lateSeen[sha] = lateSeen[sha] || Date.now();
+      const lint = { id: 2, name: 'lint', status: 'completed', conclusion: 'success', app: { slug: 'other' } };
+      return Date.now() - lateSeen[sha] < 1500 ? [lint] : [lint, { id: 3, name: 'test', status: 'completed', conclusion: 'failure', app: { slug: 'other' }, output: { title: 'late failure' } }];
+    }
     const fails = files.includes('ci-always') || (files.includes('ci-fail') && !files.some((f) => f.startsWith('fix-')));
     if (!fails) return [{ id: 1, name: 'test', status: 'completed', conclusion: 'success', app: { slug: 'github-actions' } }];
     const id = job++;
     gh.state.logs[id] = `step 1 ok\nnpm test\nAssertionError: boom MAKE_COMMIT:fix-${sha.slice(0, 7)}.txt\n`;
     return [{ id, name: 'test', status: 'completed', conclusion: 'failure', details_url: `https://ci/${id}`, output: { title: '1 test failed' }, app: { slug: 'github-actions' } }];
   };
+  const lateSeen = {};
   gh.state.reviews = {};
   gh.state.reviewComments = {};
-  const srv = await bootServer(world, gh, { RAGENT_PR_POLL_SEC: '1', RAGENT_CI_FIX_MAX: '2', RAGENT_CONCURRENCY: '2', RAGENT_ORCH_MAX_ACTIONS: '10' });
+  const srv = await bootServer(world, gh, { RAGENT_PR_POLL_SEC: '1', RAGENT_CI_SETTLE_SEC: '2', RAGENT_CI_FIX_MAX: '2', RAGENT_CONCURRENCY: '2', RAGENT_ORCH_MAX_ACTIONS: '10' });
   t.after(async () => { await srv.kill(); gh.server.close(); });
 
   const chat = async () => (await local(srv.port, 'GET', '/api/chat')).body;
@@ -1811,5 +1820,54 @@ test('the PRs workers open are followed until merged', async (t) => {
     Object.assign(gh.state.pulls[c.pr], { state: 'closed', merged: true });
     await waitFor(() => relayed(new RegExp(`PR #${c.pr} was merged\\.`)), 'merge noticed');
     assert.deepStrictEqual([meta(world, c.id).status, meta(world, c.id).stage], ['closed', 'done']);
+  });
+
+  await t.test('review: a PR that carries on after its merge is not closed again', async () => {
+    // The repo is busy, so C's follow-up waits in the queue, idle, while its old PR is merged.
+    await say(`ORCH_START_T:${REPO}|Busy|SLOW MAKE_COMMIT:busy.txt\nORCH_SEND_T:Plain C|MAKE_COMMIT:after.txt`);
+    await waitFor(async () => { const m = meta(world, c.id); return m.branch !== c.branch && remoteFile(world, m.branch, 'after.txt'); }, 'new work on a fresh branch', 20000);
+    await sleep(2500);
+    assert.notStrictEqual(meta(world, c.id).status, 'closed');
+    assert.strictEqual((await answers()).filter((m) => new RegExp(`PR #${c.pr} was merged\\.`).test(m.text)).length, 1, 'told once');
+  });
+
+  await t.test('review: CI counts as passed only once it settles; unreadable checks conclude nothing', async () => {
+    const late = await start('Late CI', 'MAKE_COMMIT:ci-late');
+    await waitFor(async () => (await msgsOf(late.id)).some((m) => /CI failed on PR #\d+ .*: test/.test(m.text)), 'the late failure reaches the worker', 20000);
+    assert.ok(!(await relayed(new RegExp(`All checks passed on PR #${late.pr}`))));
+    const hidden = await start('Hidden CI', 'MAKE_COMMIT:ci-hidden');
+    await sleep(3000);
+    assert.ok(!(await relayed(new RegExp(`All checks passed on PR #${hidden.pr}`))));
+    await say('ORCH_MERGE_T:Hidden CI');
+    await waitFor(() => relayed(new RegExp(`ERR ragent: cannot read the checks of PR #${hidden.pr}`)), 'merge refused');
+    assert.strictEqual(gh.state.pulls[hidden.pr].merged, undefined);
+  });
+
+  await t.test('review: the operator speaking through the orchestrator lets CI fixes start over', async () => {
+    await say('ORCH_SEND_T:CI B|please try once more MAKE_COMMIT:retry.txt');
+    await waitFor(async () => (await msgsOf(b.id)).filter((m) => m.channel === 'ragent' && /CI failed/.test(m.text)).length === 3, 'a third CI message', 20000);
+  });
+
+  await t.test('review: a review submitted after a later-numbered one still arrives; no comment revives a closed worker', async () => {
+    const late = await byTitle('Late CI');
+    gh.state.reviews[late.pr] = [{ id: 40, user: { login: 'chris' }, author_association: 'OWNER', state: 'COMMENTED', body: 'first', submitted_at: '2026-01-01T00:00:01Z' }];
+    await waitFor(async () => (await msgsOf(late.id)).some((m) => m.ref && m.ref.reviewId === 40), 'review 40');
+    gh.state.reviews[late.pr].push({ id: 35, user: { login: 'chris' }, author_association: 'OWNER', state: 'CHANGES_REQUESTED', body: 'MAKE_COMMIT:late-review.txt', submitted_at: '2026-01-01T00:00:09Z' });
+    await waitFor(() => remoteFile(world, late.branch, 'late-review.txt'), 'review 35 addressed');
+    // A's PR is merged and its worker closed: a thank-you comment wakes nothing.
+    const before = (await msgsOf(a.id)).length;
+    await webhook(srv.port, 'issue_comment', { action: 'created', repository, issue: { number: a.pr, title: 'x', body: '', user: { login: 'chris' }, pull_request: {} }, comment: { id: commentSeq++, body: 'thanks!', author_association: 'OWNER', user: { login: 'chris' } } });
+    await sleep(1500);
+    assert.strictEqual((await msgsOf(a.id)).length, before);
+    assert.strictEqual(meta(world, a.id).status, 'closed');
+  });
+
+  await t.test('review: only Ragent\'s own PRs can be merged', async () => {
+    gh.state.pulls[950] = { number: 950, title: 'Human PR', state: 'open', head: { ref: 'feature-x', repo: { full_name: REPO } }, base: { ref: 'main' } };
+    await webhook(srv.port, 'issue_comment', ragentComment(950, 'hello', { pr: true }));
+    await waitFor(() => index(world)[`pr:${REPO}#950`], 'conversation on the human PR');
+    await say('ORCH_MERGE_T:Thing 950');
+    await waitFor(() => relayed(/ERR ragent: PR #950 is not one Ragent opened/), 'refused');
+    assert.strictEqual(gh.state.pulls[950].merged, undefined);
   });
 });

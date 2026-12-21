@@ -458,7 +458,7 @@ async function handleGithubEvent(event, pl) {
     react(repo, `/issues/${issue.number}/reactions`);
     scheduleConversation(conv.id);
   } else if (['pull_request', 'pull_request_review', 'pull_request_review_comment'].includes(event)) {
-    if (pl.pull_request) pollPrSoon(repo, pl.pull_request.number);
+    if (pl.pull_request) pollPrSoon(repo, pl.pull_request.number, { reopened: event === 'pull_request' && pl.action === 'reopened' });
   } else if (event === 'check_suite' || event === 'check_run' || event === 'workflow_run') {
     const obj = pl[event] || {};
     for (const p of obj.pull_requests || []) pollPrSoon(repo, p.number);
@@ -471,7 +471,11 @@ async function handleGithubEvent(event, pl) {
     let m = body.match(/^\s*\/ragent\b[ \t]*([\s\S]*)$/i);
     // On a PR Ragent opened, every comment is for its worker (as a
     // colleague reads everything on their own PR); elsewhere, only /ragent.
-    if (!m && issue.pull_request && isOurPr(conversations.findByKey(prKey(repo, issue.number)))) m = [body, body];
+    let unprefixed = false;
+    if (!m && issue.pull_request) {
+      const ours = conversations.findByKey(prKey(repo, issue.number));
+      if (isOurPr(ours) && ours.status !== 'closed' && ours.prNumber === issue.number) { m = [body, body]; unprefixed = true; }
+    }
     if (!m) return;
     // Only repo insiders may drive the agent. On private repos this is
     // inert (every commenter is a collaborator); on public repos it is the
@@ -491,7 +495,10 @@ async function handleGithubEvent(event, pl) {
     } else {
       ({ conv } = issueConversation(repo, issue, defaultBranch));
     }
-    if (conv.status === 'closed') conversations.update(conv.id, { status: 'idle' }); // an explicit /ragent reopens it
+    if (conv.status === 'closed') {
+      if (unprefixed) return; // closed meanwhile: only an explicit /ragent reopens it
+      conversations.update(conv.id, { status: 'idle' }); // an explicit /ragent reopens it
+    }
     conversations.appendMessage(conv.id, {
       from: { type: 'human', login: who }, channel: 'github', replyTo: issue.number,
       ref: { commentId },
@@ -1876,10 +1883,27 @@ const CI_FIX_MAX = Number(process.env.RAGENT_CI_FIX_MAX || 3);
 const INSIDERS = ['OWNER', 'MEMBER', 'COLLABORATOR'];
 const isOurPr = (c) => !!(c && c.repo && c.prNumber && /^ragent\//.test(c.branch || ''));
 
-// The checks of a commit: { total, pending, failed: [{ name, summary, url, jobId }] }.
+// Every item of a paged list (up to `max` pages of 100): an array, or null
+// when a page could not be read. `key` picks the list out of an object page.
+async function githubPaged(apiPath, { key = null, max = 10 } = {}) {
+  const out = [];
+  for (let page = 1; page <= max; page++) {
+    const j = await githubJson(`${apiPath}${apiPath.includes('?') ? '&' : '?'}per_page=100&page=${page}`);
+    const items = j && (key ? j[key] : j);
+    if (!Array.isArray(items)) return null;
+    out.push(...items);
+    if (items.length < 100) break;
+  }
+  return out;
+}
+
+// The checks of a commit: { known, total, pending, failed: [{ name, summary,
+// url, jobId }] }. `known` is false when GitHub would not tell (e.g. the
+// token cannot read checks): then nothing about CI may be concluded.
 async function commitChecks(repo, sha) {
-  const runs = ((await githubJson(`/repos/${repo}/commits/${sha}/check-runs?per_page=100`)) || {}).check_runs || [];
-  const combined = (await githubJson(`/repos/${repo}/commits/${sha}/status`)) || {};
+  const runs = await githubPaged(`/repos/${repo}/commits/${sha}/check-runs`, { key: 'check_runs', max: 5 });
+  const combined = await githubJson(`/repos/${repo}/commits/${sha}/status`);
+  if (!runs || !combined) return { known: false, total: 0, pending: false, failed: [] };
   const statuses = combined.statuses || [];
   const bad = ['failure', 'timed_out', 'cancelled', 'action_required', 'startup_failure', 'stale'];
   const failed = [
@@ -1891,7 +1915,7 @@ async function commitChecks(repo, sha) {
     ...statuses.filter((x) => x.state === 'failure' || x.state === 'error').map((x) => ({ name: x.context, url: x.target_url || '', summary: x.description || '' })),
   ];
   const pending = runs.some((r) => r.status !== 'completed') || statuses.some((x) => x.state === 'pending');
-  return { total: runs.length + statuses.length, pending, failed };
+  return { known: true, total: runs.length + statuses.length, pending, failed };
 }
 
 // The end of a GitHub Actions job's log (the API redirects to the file).
@@ -1899,13 +1923,17 @@ async function jobLogTail(repo, jobId, lines = 150) {
   const r = await githubGet(`/repos/${repo}/actions/jobs/${jobId}/logs`);
   let text = r.ok ? r.body : null;
   const loc = r.headers && r.headers.location;
-  if (!text && loc && /^(3\d\d)$/.test(String(r.status))) {
+  if (!text && loc && /^3\d\d$/.test(String(r.status))) {
     text = await new Promise((resolve) => {
       const u = new URL(loc);
-      (u.protocol === 'http:' ? require('http') : require('https')).get(u, (res) => {
+      const req = (u.protocol === 'http:' ? require('http') : require('https')).get(u, (res) => {
         if (res.statusCode !== 200) { res.resume(); return resolve(null); }
+        res.setEncoding('utf8');
         let b = ''; res.on('data', (c) => { b += c; if (b.length > 4e6) b = b.slice(-2e6); }); res.on('end', () => resolve(b));
-      }).on('error', () => resolve(null));
+        res.on('error', () => resolve(null));
+      });
+      req.setTimeout(30000, () => req.destroy());
+      req.on('error', () => resolve(null));
     });
   }
   if (!text) return null;
@@ -1917,74 +1945,97 @@ function tellWorker(conv, text) {
   scheduleConversation(conv.id);
 }
 
+// CI counts as passed only when seen so twice, this long apart: checks
+// that have not been created yet (a workflow still queuing) get their say.
+const CI_SETTLE_MS = Number(process.env.RAGENT_CI_SETTLE_SEC || 30) * 1000;
+
+const pollingIds = new Set(); // one look at a PR at a time
 async function pollPr(id) {
+  if (pollingIds.has(id)) return;
+  pollingIds.add(id);
+  try { await pollPrOnce(id); } finally { pollingIds.delete(id); }
+}
+async function pollPrOnce(id) {
   let conv = conversations.get(id);
   if (!isOurPr(conv) || conv.status === 'closed') return;
-  const pr = await githubJson(`/repos/${conv.repo}/pulls/${conv.prNumber}`);
-  if (!pr || !pr.head) return;
   const n = conv.prNumber;
+  const pr = await githubJson(`/repos/${conv.repo}/pulls/${n}`);
+  if (!pr || !pr.head) return;
+  const watch = { ...(conv.prWatch || {}) };
   if (pr.state === 'closed') {
+    // Once per PR: a conversation that carries on after its PR ended (new
+    // work goes to a fresh branch and PR) is not closed again.
+    if (watch.ended === n) return;
+    conversations.update(id, { prWatch: { ...watch, ended: n } });
     conv = conversations.update(id, { status: 'closed', stage: pr.merged ? 'done' : (conv.stage || 'active'), wakeAt: null, wakeReason: null, wakeTarget: null });
     notifyOrchestrator(conv, pr.merged ? `PR #${n} was merged.` : `PR #${n} was closed without merging.`);
     return;
   }
-  const watch = { ...(conv.prWatch || {}) };
   const first = !conv.prWatch;
   const sha = pr.head.sha;
   const notes = [];
+  const save = () => conversations.update(id, { prWatch: { ...watch } });
 
   // CI: once per commit, when every check has finished.
   if (sha && watch.ciSha !== sha) {
     const ci = await commitChecks(conv.repo, sha);
-    if (ci.total && !ci.pending) {
-      watch.ciSha = sha;
+    if (ci.known && ci.total && !ci.pending) {
       if (ci.failed.length) {
+        watch.ciSha = sha; save();
         if ((conv.ciFixes || 0) < CI_FIX_MAX) {
+          conv = conversations.update(id, { ciFixes: (conv.ciFixes || 0) + 1 });
           const parts = [];
           for (const f of ci.failed.slice(0, 5)) {
             const log = f.jobId ? await jobLogTail(conv.repo, f.jobId) : null;
             parts.push(`### ${f.name}${f.url ? ` (${f.url})` : ''}\n${f.summary || ''}${log ? `\nEnd of the log:\n\`\`\`\n${log}\n\`\`\`` : ''}`.trim());
           }
           tellWorker(conv, `CI failed on PR #${n} (commit ${sha.slice(0, 8)}): ${ci.failed.map((f) => f.name).join(', ')}. Find the cause, fix it, and commit; the server pushes and CI runs again. If the failure is not caused by this change (flaky, or broken on the base too), say so instead of changing unrelated code.\n\n${parts.join('\n\n')}`);
-          conv = conversations.update(id, { ciFixes: (conv.ciFixes || 0) + 1 });
         } else {
           notes.push(`CI still fails on PR #${n} after ${CI_FIX_MAX} attempts to fix it (${ci.failed.map((f) => f.name).join(', ')}); not trying again until someone says something.`);
         }
-      } else {
+      } else if (watch.green && watch.green.sha === sha && watch.green.total === ci.total && Date.now() - watch.green.at >= CI_SETTLE_MS) {
+        watch.ciSha = sha; delete watch.green;
         notes.push(`All checks passed on PR #${n} (commit ${sha.slice(0, 8)}).`);
+      } else if (!watch.green || watch.green.sha !== sha || watch.green.total !== ci.total) {
+        watch.green = { sha, total: ci.total, at: Date.now() };
       }
+    } else if (watch.green) {
+      delete watch.green; // something new is running
     }
   }
 
   // Conflicts: once per (head, base) pair. null means GitHub is still computing.
   const baseSha = pr.base && pr.base.sha;
   if (pr.mergeable === false && watch.conflict !== `${sha}:${baseSha}`) {
-    watch.conflict = `${sha}:${baseSha}`;
+    watch.conflict = `${sha}:${baseSha}`; save();
     tellWorker(conv, `PR #${n} conflicts with \`${conv.base}\` (it moved on). Bring \`${conv.base}\` into the branch (merge it, do not rewrite pushed history), resolve the conflicts keeping both sides' intent, run the tests, and commit.`);
   }
 
-  // Reviews by insiders, oldest first. On a PR first seen long after it was
-  // opened (an existing one when this started), earlier reviews are history.
-  const reviews = (await githubJson(`/repos/${conv.repo}/pulls/${n}/reviews?per_page=100`)) || [];
-  const seen = watch.lastReviewId || 0;
-  const baseline = first && Date.now() - Date.parse(pr.created_at || 0) > 15 * 60 * 1000;
-  for (const r of reviews.filter((x) => x.id > seen).sort((a, b) => a.id - b.id)) {
-    watch.lastReviewId = r.id;
-    if (baseline || !INSIDERS.includes(r.author_association) || !r.user) continue;
-    const who = r.user.login;
-    if (r.state === 'APPROVED') { notes.push(`PR #${n} was approved by @${who}${r.body ? `: ${r.body.slice(0, 500)}` : '.'}`); continue; }
-    if (r.state !== 'CHANGES_REQUESTED' && r.state !== 'COMMENTED') continue;
-    const inline = (await githubJson(`/repos/${conv.repo}/pulls/${n}/reviews/${r.id}/comments?per_page=100`)) || [];
-    if (!String(r.body || '').trim() && !inline.length) continue;
-    const lines = inline.map((c) => `- \`${c.path}${c.line || c.original_line ? `:${c.line || c.original_line}` : ''}\`: ${c.body}`);
-    conversations.appendMessage(id, {
-      from: { type: 'human', login: who }, channel: 'github', replyTo: n, ref: { reviewId: r.id },
-      text: `Review of PR #${n} (${r.state === 'CHANGES_REQUESTED' ? 'changes requested' : 'comments'}):${r.body ? `\n${r.body}` : ''}${lines.length ? `\n\n${lines.join('\n')}` : ''}`,
-    });
-    scheduleConversation(id);
+  // Reviews by insiders, each once. A PR Ragent was already following
+  // before it watched reviews (no prAt): its earlier reviews are history.
+  const reviews = await githubPaged(`/repos/${conv.repo}/pulls/${n}/reviews`);
+  if (reviews) {
+    const handled = new Set(watch.reviews || []);
+    const baseline = first && !conv.prAt;
+    for (const r of reviews.filter((x) => !handled.has(x.id) && x.state !== 'PENDING').sort((a, b) => String(a.submitted_at).localeCompare(String(b.submitted_at)))) {
+      handled.add(r.id);
+      watch.reviews = [...handled].slice(-500); save();
+      if (baseline || !INSIDERS.includes(r.author_association) || !r.user) continue;
+      const who = r.user.login;
+      if (r.state === 'APPROVED') { notes.push(`PR #${n} was approved by @${who}${r.body ? `: ${r.body.slice(0, 500)}` : '.'}`); continue; }
+      if (r.state !== 'CHANGES_REQUESTED' && r.state !== 'COMMENTED') continue;
+      const inline = (await githubPaged(`/repos/${conv.repo}/pulls/${n}/reviews/${r.id}/comments`, { max: 5 })) || [];
+      if (!String(r.body || '').trim() && !inline.length) continue;
+      const lines = inline.map((c) => `- \`${c.path}${c.line || c.original_line ? `:${c.line || c.original_line}` : ''}\`: ${c.body}`);
+      conversations.appendMessage(id, {
+        from: { type: 'human', login: who }, channel: 'github', replyTo: n, ref: { reviewId: r.id },
+        text: `Review of PR #${n} (${r.state === 'CHANGES_REQUESTED' ? 'changes requested' : 'comments'}):${r.body ? `\n${r.body}` : ''}${lines.length ? `\n\n${lines.join('\n')}` : ''}`,
+      });
+      scheduleConversation(id);
+    }
   }
 
-  conversations.update(id, { prWatch: watch });
+  save();
   for (const t of notes) notifyOrchestrator(conversations.get(id), t);
 }
 
@@ -1999,25 +2050,34 @@ async function pollPrs() {
     }
   } finally { pollingPrs = false; }
 }
-// A webhook about a PR: look at it now rather than at the next poll.
+// A webhook about a PR: look at it now rather than at the next poll. A PR
+// reopened on GitHub brings its conversation back.
 const prPollSoon = new Map();
-function pollPrSoon(repo, n) {
+function pollPrSoon(repo, n, { reopened = false } = {}) {
   const c = conversations.findByKey(prKey(repo, n));
-  if (!isOurPr(c) || prPollSoon.has(c.id)) return;
+  if (!isOurPr(c)) return;
+  if (reopened && c.status === 'closed' && c.prNumber === n) {
+    const w = { ...(c.prWatch || {}) }; delete w.ended;
+    conversations.update(c.id, { status: 'idle', prWatch: w });
+  }
+  if (prPollSoon.has(c.id)) return;
   prPollSoon.set(c.id, setTimeout(() => { prPollSoon.delete(c.id); pollPr(c.id).catch((e) => console.error(`[prs] ${scrubToken(e.message)}`)); }, 3000));
 }
 
 // Merge a worker's PR (the orchestrator's `ragent worker merge`), after
-// checking it is open, conflict-free and not failing or still checking.
+// checking it is Ragent's own, open, conflict-free, and that its checks are
+// readable and neither failing nor still running.
 async function mergeWorkerPr(conv) {
   const fail = (msg, status = 409) => { throw Object.assign(new Error(msg), { status }); };
   if (!conv.prNumber) fail('this worker has no PR');
+  if (!isOurPr(conv)) fail(`PR #${conv.prNumber} is not one Ragent opened: merging it is for its author`);
   const pr = await githubJson(`/repos/${conv.repo}/pulls/${conv.prNumber}`);
   if (!pr) fail(`cannot read PR #${conv.prNumber}`, 502);
   if (pr.state !== 'open') fail(`PR #${conv.prNumber} is ${pr.merged ? 'already merged' : 'closed'}`);
   if (pr.mergeable === false) fail(`PR #${conv.prNumber} has conflicts with ${conv.base}`);
   if (pr.mergeable == null) fail(`GitHub is still working out whether PR #${conv.prNumber} can be merged: try again in a minute`);
   const ci = await commitChecks(conv.repo, pr.head.sha);
+  if (!ci.known) fail(`cannot read the checks of PR #${conv.prNumber} (the token needs read access to Checks and Commit statuses)`, 502);
   if (ci.failed.length) fail(`checks fail on PR #${conv.prNumber}: ${ci.failed.map((f) => f.name).join(', ')}`);
   if (ci.pending) fail(`checks are still running on PR #${conv.prNumber}`);
   const r = await githubRequest('PUT', `/repos/${conv.repo}/pulls/${conv.prNumber}/merge`, JSON.stringify({ merge_method: 'squash', sha: pr.head.sha }));
@@ -2025,7 +2085,8 @@ async function mergeWorkerPr(conv) {
     let msg = ''; try { msg = JSON.parse(r.body).message; } catch (_) {}
     fail(`GitHub refused to merge PR #${conv.prNumber}: ${msg || `HTTP ${r.status}`}`, 502);
   }
-  const done = conversations.update(conv.id, { status: 'closed', stage: 'done', wakeAt: null, wakeReason: null, wakeTarget: null });
+  const watch = { ...(conv.prWatch || {}), ended: conv.prNumber };
+  const done = conversations.update(conv.id, { status: 'closed', stage: 'done', prWatch: watch, wakeAt: null, wakeReason: null, wakeTarget: null });
   return { conv: done, number: conv.prNumber };
 }
 
@@ -2155,6 +2216,7 @@ function githubRequest(method, apiPath, payload, attempt = 1) {
         resolve({ ok: false, status: 0, body: '', error: e.message });
       }
     });
+    req.setTimeout(30000, () => req.destroy(Object.assign(new Error('timed out'), { code: 'ETIMEDOUT' })));
     if (payload != null) req.write(payload);
     req.end();
   });
@@ -2239,7 +2301,7 @@ async function ensurePullRequest(conv, agent) {
     if (!number) console.error(`[conv] ${conv.repo}: open PR for ${conv.branch} → ${r.status || r.error}: ${(r.body || '').slice(0, 200)}`);
   }
   if (!number) return null;
-  conversations.update(conv.id, { prNumber: number });
+  conversations.update(conv.id, { prNumber: number, prAt: new Date().toISOString() });
   conversations.addKey(conv.id, prKey(conv.repo, number));
   if (opened) console.error(`[conv] ${conv.repo}: opened PR #${number} (${conv.branch} → ${conv.base})`);
   return { number, opened };
