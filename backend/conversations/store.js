@@ -123,7 +123,10 @@ class ConversationStore extends EventEmitter {
     // A person spoke: automatic CI fixes and conflict resolutions may start over.
     // (The operator's words through the orchestrator reset them in the server.)
     // Not an unprefixed comment on a worker's PR: those can come from bots running as a member.
-    if (msg.from && msg.from.type === 'human' && !(msg.ref && msg.ref.unprefixed)) { patch.ciFixes = 0; patch.conflictTells = 0; }
+    // Nor a review (review bots run as members too).
+    if (msg.from && msg.from.type === 'human' && !(msg.ref && (msg.ref.unprefixed || msg.ref.noReset))) {
+      patch.ciFixes = 0; patch.conflictTells = 0; patch.prComments = 0; patch.prCommentsCapped = false;
+    }
     this.update(id, patch);
     return record;
   }

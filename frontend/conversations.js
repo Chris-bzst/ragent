@@ -268,9 +268,10 @@
         `Repositories it knows: ${state.repos.length ? state.repos.join(', ') : 'none yet (it can still work on any repository the token can reach)'}.`));
     }
     for (const m of ch.messages) {
-      t.append(el('div', { class: `msg${m.mine ? ' mine' : ''}${m.notice ? ' notice' : ''}` },
-        el('div', { class: 'who' }, `${m.mine ? 'you' : m.notice ? 'Ragent' : ch.name} · ${ago(m.ts)}`),
-        el('div', { class: 'body' }, linkified(m.text))));
+      t.append(el('div', { class: `msg${m.mine ? ' mine' : ''}${m.notice ? ' notice' : ''}${m.merge ? ' merge' : ''}` },
+        el('div', { class: 'who' }, `${m.mine ? 'you' : m.notice || m.merge ? 'Ragent' : ch.name} · ${ago(m.ts)}`),
+        el('div', { class: 'body' }, linkified(m.text)),
+        m.merge ? mergeCard(m.merge) : null));
     }
     if (ch.status === 'running') t.append(activityBox({ status: 'running' }, ch.activity));
 
@@ -288,6 +289,23 @@
     t.scrollTop = keepScroll !== null ? keepScroll : t.scrollHeight;
     // Focus when the chat opens on a wide screen, and keep it across live updates.
     if (draft ? draft.focused : !prev && matchMedia('(min-width: 761px)').matches) { input.focus(); if (draft) input.setSelectionRange(draft.start, draft.end); }
+  }
+
+  // A merge request: only the operator's click merges.
+  function mergeCard(mg) {
+    const answer = async (action, btn) => {
+      btn.disabled = true;
+      try { state.chat = await api('POST', `/api/chat/merges/${encodeURIComponent(mg.id)}`, { action }); }
+      catch (e) { alert(e.message); }
+      loadChat();
+    };
+    if (mg.state === 'pending') {
+      const merge = el('button', { class: 'primary', onclick: () => answer('merge', merge) }, `Merge PR #${mg.pr}`);
+      const cancel = el('button', { onclick: () => answer('cancel', cancel) }, 'Not now');
+      return el('div', { class: 'row' }, merge, cancel);
+    }
+    const label = { merging: 'Merging…', merged: `✅ Merged`, cancelled: 'Not merged (you declined)', replaced: 'Superseded by a newer request', failed: `⚠️ Not merged: ${mg.error || ''}` }[mg.state] || mg.state;
+    return el('div', { class: `hint${mg.state === 'failed' ? ' err' : ''}` }, label);
   }
 
   async function submitChat(input, button) {

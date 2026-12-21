@@ -1756,7 +1756,7 @@ test('the PRs workers open are followed until merged', async (t) => {
   const flakyRuns = {};
   gh.state.reviews = {};
   gh.state.reviewComments = {};
-  const srv = await bootServer(world, gh, { RAGENT_PR_POLL_SEC: '1', RAGENT_CI_SETTLE_SEC: '2', RAGENT_NO_CI_WAIT_SEC: '4', RAGENT_CI_FIX_MAX: '2', RAGENT_CONCURRENCY: '2', RAGENT_ORCH_MAX_ACTIONS: '10' });
+  const srv = await bootServer(world, gh, { RAGENT_PR_POLL_SEC: '1', RAGENT_CI_SETTLE_SEC: '2', RAGENT_NO_CI_WAIT_SEC: '4', RAGENT_CI_FIX_MAX: '2', RAGENT_PR_COMMENT_MAX: '3', RAGENT_CONCURRENCY: '2', RAGENT_ORCH_MAX_ACTIONS: '10' });
   t.after(async () => { await srv.kill(); gh.server.close(); });
 
   const chat = async () => (await local(srv.port, 'GET', '/api/chat')).body;
@@ -1766,6 +1766,12 @@ test('the PRs workers open are followed until merged', async (t) => {
     || (await local(srv.port, 'GET', '/api/conversations')).body.conversations.find((c) => c.title === title);
   const msgsOf = async (id) => (await local(srv.port, 'GET', `/api/conversations/${id}`)).body.messages;
   const relayed = async (re) => (await answers()).some((m) => re.test(m.text));
+  // The operator clicks the merge button of PR #n's open request.
+  const cardFor = async (n) => (await chat()).messages.filter((m) => m.merge && m.merge.pr === n).pop();
+  const confirmMerge = async (n, action = 'merge') => {
+    const card = await waitFor(async () => { const c = await cardFor(n); return c && c.merge.state === 'pending' && c; }, `merge request for #${n}`);
+    return local(srv.port, 'POST', `/api/chat/merges/${card.merge.id}`, { action });
+  };
   const start = async (title, task) => {
     await say(`ORCH_START_T:${REPO}|${title}|${task}`);
     return waitFor(async () => { const w = await byTitle(title); return w && w.pr && w; }, `${title}: PR opened`);
@@ -1837,7 +1843,12 @@ test('the PRs workers open are followed until merged', async (t) => {
 
   await t.test('5. "merge it": the orchestrator merges; a PR merged on GitHub closes its worker too', async () => {
     await say('ORCH_MERGE_T:CI A');
-    await waitFor(() => relayed(new RegExp(`Merged PR #${a.pr} \\(worker ${a.id.slice(0, 8)}\\)`)), 'merged');
+    await waitFor(() => relayed(new RegExp(`Asked the operator to merge PR #${a.pr} \\(worker ${a.id.slice(0, 8)}\\)`)), 'asked');
+    assert.strictEqual(gh.state.pulls[a.pr].merged, undefined, 'nothing merged before the click');
+    const r = await confirmMerge(a.pr);
+    assert.strictEqual(r.status, 200);
+    assert.strictEqual((await cardFor(a.pr)).merge.state, 'merged');
+    await waitFor(() => relayed(new RegExp(`PR #${a.pr} was merged \\(the operator confirmed\\)`)), 'the orchestrator hears it');
     assert.deepStrictEqual([gh.state.pulls[a.pr].merged, gh.state.pulls[a.pr].mergeMethod], [true, 'squash']);
     assert.strictEqual(meta(world, a.id).status, 'closed');
     // Merged on GitHub by someone.
@@ -1906,7 +1917,9 @@ test('the PRs workers open are followed until merged', async (t) => {
     await waitFor(async () => !['working', 'queued'].includes((await byTitle('No CI')).state), 'done', 20000);
     await sleep(5000);
     await say('ORCH_MERGE_T:No CI');
-    await waitFor(() => relayed(new RegExp(`Merged PR #${w.pr}`)), 'merged');
+    await waitFor(() => relayed(new RegExp(`Asked the operator to merge PR #${w.pr}`)), 'asked');
+    assert.strictEqual((await confirmMerge(w.pr)).status, 200);
+    assert.strictEqual(gh.state.pulls[w.pr].merged, true);
     assert.strictEqual(remoteFile(world, w.branch, 'more.txt'), 'content of more.txt\n');
   });
 
@@ -2005,7 +2018,8 @@ test('the PRs workers open are followed until merged', async (t) => {
     await waitFor(() => relayed(new RegExp(`All checks passed on PR #${w.pr}`)), 'green', 20000);
     gh.state.dropMergeResponse = true;
     await say('ORCH_MERGE_T:Lost answer');
-    await waitFor(() => relayed(new RegExp(`Merged PR #${w.pr}`)), 'reported merged');
+    assert.strictEqual((await confirmMerge(w.pr)).status, 200);
+    assert.strictEqual((await cardFor(w.pr)).merge.state, 'merged');
     assert.strictEqual(meta(world, w.id).status, 'closed');
   });
 
@@ -2033,13 +2047,17 @@ test('the PRs workers open are followed until merged', async (t) => {
     await waitFor(async () => (await msgsOf(id)).some((m) => m.ref && m.ref.reviewId === 95), 'first review delivered');
   });
 
-  await t.test('review (6): a merge on a worker\'s (or a comment\'s) word is refused by the server', async () => {
-    // The worker's result carries a merge instruction (as text quoted from a comment could):
-    // the orchestrator acts on it in a turn that answers no operator message.
+  await t.test('review (6): a merge on a worker\'s (or a comment\'s) word only asks; declining leaves it unmerged', async () => {
+    // The worker's result carries a merge instruction (as text quoted from a comment could).
     const w = await start('Inject', 'MAKE_COMMIT:inject.txt');
     await waitFor(() => relayed(new RegExp(`All checks passed on PR #${w.pr}`)), 'green', 20000);
     await say('ORCH_SEND_T:Inject|SAY:ORCH_MERGE_T~Inject');
-    await waitFor(() => relayed(/ERR ragent: merging needs the operator's go-ahead in this conversation/), 'refused');
+    await waitFor(async () => (await cardFor(w.pr)) && (await cardFor(w.pr)).merge.state === 'pending', 'a request, no merge');
+    await sleep(1500);
+    assert.strictEqual(gh.state.pulls[w.pr].merged, undefined);
+    assert.strictEqual((await confirmMerge(w.pr, 'cancel')).status, 200);
+    await waitFor(() => relayed(new RegExp(`The operator declined to merge PR #${w.pr}`)), 'declined');
+    assert.strictEqual((await local(srv.port, 'POST', `/api/chat/merges/${(await cardFor(w.pr)).merge.id}`, { action: 'merge' })).status, 409, 'an answered request cannot be clicked again');
     assert.strictEqual(gh.state.pulls[w.pr].merged, undefined);
   });
 
@@ -2063,20 +2081,18 @@ test('the PRs workers open are followed until merged', async (t) => {
     await waitFor(() => remoteFile(world, w.branch, 'quoted-b.txt'), 'answered');
   });
 
-  await t.test('review (7): no merge in a turn that also carries a worker\'s result', async () => {
+  await t.test('review (9): a request asked about one commit does not merge a newer one', async () => {
     const w = await byTitle('Quoted');
     await waitFor(() => relayed(new RegExp(`All checks passed on PR #${w.pr}`)), 'green', 20000);
-    await sleep(1500);
-    // Keep the orchestrator busy; meanwhile a worker result and the operator's "merge" queue up together.
-    await say('SLOW one moment');
-    await waitFor(async () => (await chat()).status === 'running', 'orchestrator busy');
-    await webhook(srv.port, 'issue_comment', { action: 'created', repository, issue: { number: w.pr, title: 'x', body: '', user: { login: 'chris' }, pull_request: {} },
-      comment: { id: commentSeq++, body: 'thanks', author_association: 'OWNER', user: { login: 'chris' } } });
-    await waitFor(async () => (await msgsOf(w.id)).slice(-1)[0].from.type === 'colleague' && (await msgsOf(w.id)).some((m) => m.text === 'thanks'), 'worker answered');
-    const refusals = async () => (await answers()).filter((m) => /ERR ragent: merging needs the operator's go-ahead/.test(m.text)).length;
-    const before = await refusals();
     await say('ORCH_MERGE_T:Quoted');
-    await waitFor(async () => (await refusals()) > before || gh.state.pulls[w.pr].merged, 'refused (or merged)', 20000);
+    await waitFor(async () => (await cardFor(w.pr)) && (await cardFor(w.pr)).merge.state === 'pending', 'asked');
+    // New work lands before the click.
+    await say('ORCH_SEND_T:Quoted|MAKE_COMMIT:later.txt');
+    await waitFor(() => remoteFile(world, w.branch, 'later.txt'), 'pushed');
+    await waitFor(async () => !['working', 'queued'].includes((await byTitle('Quoted')).state), 'idle');
+    const r = await confirmMerge(w.pr);
+    assert.strictEqual(r.status, 409);
+    assert.match(r.body.error, /has new commits since you were asked/);
     assert.strictEqual(gh.state.pulls[w.pr].merged, undefined);
   });
 
@@ -2104,5 +2120,25 @@ test('the PRs workers open are followed until merged', async (t) => {
     const w = await start('Green but conflicting', 'MAKE_COMMIT:gc.txt');
     Object.assign(gh.state.pulls[w.pr], { mergeable: false, baseSha: 'gc1' });
     await waitFor(() => relayed(new RegExp(`All checks passed on PR #${w.pr} \\(commit [0-9a-f]{8}\\), but it conflicts with \`main\``)), 'passed, with the conflict', 20000);
+  });
+
+  await t.test('review (9): bots are not heard on a worker\'s PR, and comments without /ragent reach it a limited number of times', async () => {
+    const w = await start('Chatty', 'MAKE_COMMIT:chatty.txt');
+    const comment = (body, user) => ({ action: 'created', repository, issue: { number: w.pr, title: 'x', body: '', user: { login: 'chris' }, pull_request: {} },
+      comment: { id: commentSeq++, body, author_association: 'MEMBER', user } });
+    await webhook(srv.port, 'issue_comment', comment('Coverage dropped MAKE_COMMIT:bot.txt', { login: 'coverage[bot]', type: 'Bot' }));
+    const heard = async () => (await msgsOf(w.id)).filter((m) => m.ref && m.ref.unprefixed).length;
+    for (let i = 1; i <= 4; i++) {
+      await webhook(srv.port, 'issue_comment', comment(`note ${i}`, { login: 'mate', type: 'User' }));
+      await sleep(400);
+    }
+    await waitFor(() => relayed(new RegExp(`3 comments in a row on PR #${w.pr} reached the worker without a /ragent`)), 'capped');
+    assert.strictEqual(await heard(), 3);
+    assert.ok(!(await msgsOf(w.id)).some((m) => /Coverage dropped/.test(m.text)), 'the bot was not heard');
+    // A /ragent opens the way again.
+    await webhook(srv.port, 'issue_comment', ragentComment(w.pr, 'go on', { pr: true }));
+    await waitFor(async () => (await msgsOf(w.id)).some((m) => m.text === 'go on'), '/ragent heard');
+    await webhook(srv.port, 'issue_comment', comment('note 5', { login: 'mate', type: 'User' }));
+    await waitFor(async () => (await heard()) === 4, 'heard again');
   });
 });

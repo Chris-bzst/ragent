@@ -17,7 +17,7 @@
 //   ragent worker send <id> "message"         more instructions for a worker
 //   ragent worker ls [--all]                  workers and what they are doing
 //   ragent worker log <id>                    a worker's recent messages and activity
-//   ragent worker merge <id>                  squash-merge the worker's PR
+//   ragent worker merge <id>                  ask the operator (a button in the chat) to merge the worker's PR
 //   ragent worker stop <id>                   stop a worker after its current turn
 const http = require('http');
 
@@ -88,7 +88,7 @@ async function worker(sub, args) {
     }
   } else if (sub === 'merge' && args[0]) {
     const r = await call('POST', `/api/orch/workers/${enc(args[0])}/merge`);
-    console.log(`Merged PR #${r.merged} (worker ${r.worker.short}).`);
+    console.log(`Asked the operator to merge PR #${r.pr} (worker ${r.worker.short}): a button is in the chat; you hear when they answer.`);
   } else if (sub === 'stop' && args[0]) {
     const r = await call('POST', `/api/orch/workers/${enc(args[0])}/stop`);
     console.log(`Stopped ${r.worker.short}${r.running ? ' (its current turn finishes first)' : ''}.`);
