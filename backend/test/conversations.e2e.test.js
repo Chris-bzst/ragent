@@ -2048,4 +2048,28 @@ test('the PRs workers open are followed until merged', async (t) => {
     await waitFor(() => relayed(new RegExp(`PR #${w.pr} still conflicts with \`main\` after 2 attempts`)), 'gave up');
     assert.strictEqual(await told(), 2);
   });
+
+  await t.test('review (7): a quote-reply to Ragent on its PR reaches the worker', async () => {
+    const w = await start('Quoted', 'MAKE_COMMIT:quoted-a.txt');
+    await webhook(srv.port, 'issue_comment', { action: 'created', repository, issue: { number: w.pr, title: 'x', body: '', user: { login: 'chris' }, pull_request: {} },
+      comment: { id: commentSeq++, body: '> Which name do you prefer?\n> — 🤖 Ragent\n\nThe short one. MAKE_COMMIT:quoted-b.txt', author_association: 'OWNER', user: { login: 'chris' } } });
+    await waitFor(() => remoteFile(world, w.branch, 'quoted-b.txt'), 'answered');
+  });
+
+  await t.test('review (7): no merge in a turn that also carries a worker\'s result', async () => {
+    const w = await byTitle('Quoted');
+    await waitFor(() => relayed(new RegExp(`All checks passed on PR #${w.pr}`)), 'green', 20000);
+    await sleep(1500);
+    // Keep the orchestrator busy; meanwhile a worker result and the operator's "merge" queue up together.
+    await say('SLOW one moment');
+    await waitFor(async () => (await chat()).status === 'running', 'orchestrator busy');
+    await webhook(srv.port, 'issue_comment', { action: 'created', repository, issue: { number: w.pr, title: 'x', body: '', user: { login: 'chris' }, pull_request: {} },
+      comment: { id: commentSeq++, body: 'thanks', author_association: 'OWNER', user: { login: 'chris' } } });
+    await waitFor(async () => (await msgsOf(w.id)).slice(-1)[0].from.type === 'colleague' && (await msgsOf(w.id)).some((m) => m.text === 'thanks'), 'worker answered');
+    const refusals = async () => (await answers()).filter((m) => /ERR ragent: merging needs the operator's go-ahead/.test(m.text)).length;
+    const before = await refusals();
+    await say('ORCH_MERGE_T:Quoted');
+    await waitFor(async () => (await refusals()) > before || gh.state.pulls[w.pr].merged, 'refused (or merged)', 20000);
+    assert.strictEqual(gh.state.pulls[w.pr].merged, undefined);
+  });
 });

@@ -428,6 +428,12 @@ app.post('/webhooks/github', express.raw({ type: '*/*', limit: '2mb' }), (req, r
   handleGithubEvent(event, pl).catch((e) => console.error('[webhook] handler error:', scrubToken(e.message)));
 });
 
+// Ragent's own comment: its marker outside quoted lines (a person's
+// quote-reply to Ragent carries the marker in a "> " line).
+function isRagentComment(body) {
+  return /🤖 Ragent/.test(String(body || '').split('\n').filter((l) => !/^\s*>/.test(l)).join('\n'));
+}
+
 async function handleGithubEvent(event, pl) {
   const repo = pl.repository && pl.repository.full_name;
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo || '')) return;
@@ -476,7 +482,7 @@ async function handleGithubEvent(event, pl) {
     const issue = pl.issue;
     if (!issue) return;
     const body = String((pl.comment && pl.comment.body) || '');
-    if (/🤖 Ragent/.test(body)) return;                   // never answer our own reply
+    if (isRagentComment(body)) return;                  // never answer our own reply
     let m = body.match(/^\s*\/ragent\b[ \t]*([\s\S]*)$/i);
     // On a PR Ragent opened, every comment is for its worker (as a
     // colleague reads everything on their own PR); elsewhere, only /ragent.
@@ -1162,7 +1168,7 @@ async function buildTurnPrompt(conv, agent, { seqAtStart, interrupted, fresh, ta
   const known = new Set(all.map((m) => m.ref && m.ref.commentId).filter(Boolean));
   const threadNumber = typeof target === 'number' ? target : (conv.issueNumber || conv.prNumber);
   const thread = (await getIssueThread(conv.repo, threadNumber)).filter((c) =>
-    !/🤖 Ragent/.test(c.body) && !known.has(c.id) && !/^\s*\/ragent\b/i.test(c.body) &&
+    !isRagentComment(c.body) && !known.has(c.id) && !/^\s*\/ragent\b/i.test(c.body) &&
     (fresh || !conv.lastTurnAt || c.created_at > conv.lastTurnAt));
 
   const peers = agent && agent.registered ? Object.keys(agentRegistry()).filter((r) => r !== conv.repo) : [];
@@ -1838,8 +1844,11 @@ async function runOrchestratorTurn(id) {
   const interrupted = conv.status === 'running';
   const seqAtStart = conv.lastInboundSeq;
   if (!interrupted && seqAtStart <= conv.processedSeq) return;
-  orchTurnFromOperator = conversations.messages(id, { afterSeq: conv.processedSeq })
-    .some((m) => m.seq <= seqAtStart && m.from && m.from.type === 'human');
+  // Only a turn given nothing but the operator's words: a worker's result in
+  // the same batch could carry text (quoted from anyone) asking for a merge.
+  const batch = conversations.messages(id, { afterSeq: conv.processedSeq })
+    .filter((m) => m.seq <= seqAtStart && !(m.from && m.from.type === 'colleague'));
+  orchTurnFromOperator = batch.length > 0 && batch.every((m) => m.from && m.from.type === 'human');
   const turnStartedAt = new Date().toISOString();
   conv = conversations.update(id, { status: 'running', turnSeq: seqAtStart, failures: (conv.failures || 0) + 1 });
   fs.mkdirSync(ORCH_DIR, { recursive: true });
@@ -2386,7 +2395,10 @@ function githubRequest(method, apiPath, payload, attempt = 1) {
     req.on('error', (e) => {
       // A write is retried only if it cannot have reached GitHub in full:
       // sending it again could post a comment twice, or fail a merge that went through.
-      if (attempt < MAX && (method === 'GET' || !sent || ['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN'].includes(e.code))) {
+      // A kept-alive socket the server had already closed fails at once
+      // (ECONNRESET on a reused socket): nothing reached GitHub, so retry.
+      const stale = req.reusedSocket && (e.code === 'ECONNRESET' || e.code === 'EPIPE');
+      if (attempt < MAX && (method === 'GET' || !sent || stale || ['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN'].includes(e.code))) {
         console.error(`[github] ${method} ${apiPath} ${e.code || e.message} — retry ${attempt + 1}/${MAX}`);
         setTimeout(() => resolve(githubRequest(method, apiPath, payload, attempt + 1)), attempt * 800);
       } else {
