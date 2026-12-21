@@ -493,7 +493,8 @@ async function handleGithubEvent(event, pl) {
       // Not another bot's /command. (Ragent's own comments carry its marker, above.)
       const u = (pl.comment && pl.comment.user) || {};
       const bot = u.type === 'Bot' || /\[bot\]$/.test(u.login || '');
-      if (isOurPr(ours) && ours.status !== 'closed' && ours.prNumber === issue.number && !/^\s*\//.test(body) && !bot) {
+      const insider = INSIDERS.includes((pl.comment && pl.comment.author_association) || 'NONE');
+      if (isOurPr(ours) && ours.status !== 'closed' && ours.prNumber === issue.number && !/^\s*\//.test(body) && !bot && insider) {
         // A limited number in a row: a bot running as a member must not drive the worker forever.
         if ((ours.prComments || 0) >= PR_COMMENT_MAX) {
           if (!ours.prCommentsCapped) { conversations.update(ours.id, { prCommentsCapped: true }); notifyOrchestrator(ours, `${PR_COMMENT_MAX} comments in a row on PR #${issue.number} reached the worker without a /ragent; further ones are ignored until someone writes /ragent there or the operator sends it something.`); }
@@ -2035,9 +2036,11 @@ async function pollPrOnce(id, { full = false } = {}) {
     const busy = runningIds.has(id) || queuedIds.has(id) || (conv.lastInboundSeq || 0) > conv.processedSeq;
     const fresh = conversations.get(id) || conv; // a merge through Ragent may have recorded the end meanwhile
     if (watch.ended === n || (fresh.prWatch && fresh.prWatch.ended === n)) {
-      if (!busy && fresh.status !== 'closed') conversations.update(id, { status: 'closed', closedByPr: n, wakeAt: null, wakeReason: null, wakeTarget: null });
+      if (!busy && fresh.status !== 'closed' && !(fresh.prWatch && fresh.prWatch.endedQuietly)) conversations.update(id, { status: 'closed', closedByPr: n, wakeAt: null, wakeReason: null, wakeTarget: null });
       return;
     }
+    // Ended before Ragent watched: noted, and the conversation left as it is.
+    if (quiet) { conversations.update(id, { prWatch: { ...watch, ended: n, endedMerged: !!pr.merged, endedAt: Date.now(), endedQuietly: true } }); return; }
     conversations.update(id, { prWatch: { ...(fresh.prWatch || watch), ended: n, endedMerged: !!pr.merged, endedAt: Date.now() } });
     if (conv.status !== 'closed' && !busy) conv = conversations.update(id, { status: 'closed', closedByPr: n, stage: pr.merged ? 'done' : (conv.stage || 'active'), wakeAt: null, wakeReason: null, wakeTarget: null });
     if (!quiet) notifyOrchestrator(conv, pr.merged ? `PR #${n} was merged.` : `PR #${n} was closed without merging.`);
@@ -2060,6 +2063,9 @@ async function pollPrOnce(id, { full = false } = {}) {
     conversations.update(id, { prWatch: next });
   };
   if (sha && watch.seenSha !== sha) { watch.seenSha = sha; watch.seenAt = Date.now(); }
+  if (quiet) watch.baselineSha = sha;
+  // CI results about the commit the quiet look found are how things stood, too.
+  const quietCi = quiet || (sha && watch.baselineSha === sha);
 
   // CI, per commit: each failure once (a re-run that fails differently is
   // new), and passed once it has settled — also after an earlier failure
@@ -2073,7 +2079,7 @@ async function pollPrOnce(id, { full = false } = {}) {
       delete watch.green;
       if (watch.ciPassed === sha) delete watch.ciPassed; // a re-run failed after it passed
       const sig = `${sha}:${ci.failed.map((f) => f.id || f.name).sort().join(',')}`;
-      if (watch.ciFailed !== sig && quiet) {
+      if (watch.ciFailed !== sig && quietCi) {
         watch.ciFailed = sig; // how things stood before Ragent watched: nothing to tell
       } else if (watch.ciFailed !== sig) {
         // The message first (a log that cannot be fetched is left out), then
@@ -2093,7 +2099,7 @@ async function pollPrOnce(id, { full = false } = {}) {
         }
       }
     } else if (ci.known && ci.total && !ci.pending) {
-      if (watch.ciPassed === sha) { /* already reported */ } else if (quiet) { watch.ciPassed = sha; } else if (watch.green && watch.green.sha === sha && watch.green.total === ci.total && Date.now() - watch.green.at >= CI_SETTLE_MS) {
+      if (watch.ciPassed === sha) { /* already reported */ } else if (quietCi) { watch.ciPassed = sha; } else if (watch.green && watch.green.sha === sha && watch.green.total === ci.total && Date.now() - watch.green.at >= CI_SETTLE_MS) {
         watch.ciPassed = sha; delete watch.green;
         // Passing is not ready: say whether it can merge, too.
         notes.push(`All checks passed on PR #${n} (commit ${sha.slice(0, 8)})${pr.mergeable === false ? `, but it conflicts with \`${conv.base}\` (the worker is told to resolve it): not ready to merge yet` : ''}.`);
@@ -2103,7 +2109,7 @@ async function pollPrOnce(id, { full = false } = {}) {
     } else if (ci.known && !ci.total && watch.seenSha === sha && Date.now() - watch.seenAt >= NO_CI_WAIT_MS) {
       // No checks at all, long enough after the push: as ready as CI can say.
       watch.noCi = sha;
-      if (!quiet) notes.push(`PR #${n} has no checks (commit ${sha.slice(0, 8)}); as far as CI goes it is ready${pr.mergeable === false ? `, but it conflicts with \`${conv.base}\` (the worker is told to resolve it)` : ''}.`);
+      if (!quietCi) notes.push(`PR #${n} has no checks (commit ${sha.slice(0, 8)}); as far as CI goes it is ready${pr.mergeable === false ? `, but it conflicts with \`${conv.base}\` (the worker is told to resolve it)` : ''}.`);
     } else if (watch.green) {
       delete watch.green; // something new is running
     }
@@ -2222,6 +2228,7 @@ function pollPrSoon(repo, n, { reopened = false } = {}) {
 // ask the operator). expectSha: the commit the operator was asked about.
 async function mergeWorkerPr(conv, { prNumber = null, dryRun = false, expectSha = null } = {}) {
   const fail = (msg, status = 409) => { throw Object.assign(new Error(msg), { status }); };
+  const wait = (msg) => { throw Object.assign(new Error(msg), { status: 409, retry: true }); }; // may pass in a moment
   if (!conv.prNumber) fail('this worker has no PR');
   if (prNumber && prNumber !== conv.prNumber) fail(`PR #${prNumber} is no longer this worker's PR (it is on PR #${conv.prNumber} now): name the PR to merge`);
   if (!isOurPr(conv)) fail(`PR #${conv.prNumber} is not one Ragent opened: merging it is for its author`);
@@ -2229,16 +2236,15 @@ async function mergeWorkerPr(conv, { prNumber = null, dryRun = false, expectSha 
   if (!pr) fail(`cannot read PR #${conv.prNumber}`, 502);
   if (pr.state !== 'open') fail(`PR #${conv.prNumber} is ${pr.merged ? 'already merged' : 'closed'}`);
   if (pr.mergeable === false) fail(`PR #${conv.prNumber} has conflicts with ${conv.base}`);
-  if (pr.mergeable == null) fail(`GitHub is still working out whether PR #${conv.prNumber} can be merged: try again in a minute`);
+  if (pr.mergeable == null) wait(`GitHub is still working out whether PR #${conv.prNumber} can be merged: try again in a minute`);
   if (expectSha && pr.head.sha !== expectSha) fail(`PR #${conv.prNumber} has new commits since you were asked: it needs asking again`);
   const assertIdle = () => {
   const live = conversations.get(conv.id) || conv;
   if (live.pinned) fail(`a person has taken PR #${conv.prNumber}'s work over in the terminal: merge once they hand it back`);
-  if (runningIds.has(conv.id) || queuedIds.has(conv.id)) fail(`the worker is still working on PR #${conv.prNumber}: merge once it is done`);
+  if (runningIds.has(conv.id) || queuedIds.has(conv.id)) wait(`the worker is still working on PR #${conv.prNumber}: merge once it is done`);
   if ((live.lastInboundSeq || 0) > live.processedSeq) {
-    fail(live.status === 'failed'
-      ? `the worker's last turn on PR #${conv.prNumber} failed with messages still unhandled (${String(live.lastError || '').slice(0, 200)}): send it a message to try again, or ask the operator to merge on GitHub`
-      : `the worker has unread messages on PR #${conv.prNumber}: merge once it has handled them`);
+    if (live.status === 'failed') fail(`the worker's last turn on PR #${conv.prNumber} failed with messages still unhandled (${String(live.lastError || '').slice(0, 200)}): send it a message to try again, or ask the operator to merge on GitHub`);
+    wait(`the worker has unread messages on PR #${conv.prNumber}: merge once it has handled them`);
   }
   return live;
   };
@@ -2246,7 +2252,7 @@ async function mergeWorkerPr(conv, { prNumber = null, dryRun = false, expectSha 
   const ci = await commitChecks(conv.repo, pr.head.sha);
   if (!ci.known) fail(`cannot read the checks of PR #${conv.prNumber} (the token needs read access to Checks and Commit statuses)`, 502);
   if (ci.failed.length) fail(`checks fail on PR #${conv.prNumber}: ${ci.failed.map((f) => f.name).join(', ')}`);
-  if (ci.pending) fail(`checks are still running on PR #${conv.prNumber}`);
+  if (ci.pending) wait(`checks are still running on PR #${conv.prNumber}`);
   // Checks that have not been created yet must get their say: the commit
   // must have been seen passing (settled), or, with no checks at all, have
   // been around long enough for CI to have started.
@@ -2256,7 +2262,7 @@ async function mergeWorkerPr(conv, { prNumber = null, dryRun = false, expectSha 
     await new Promise((r) => setTimeout(r, CI_SETTLE_MS));
     const again = await commitChecks(conv.repo, pr.head.sha);
     if (!again.known || again.pending || again.failed.length || again.total !== ci.total) {
-      fail(`the checks of PR #${conv.prNumber} are still changing: try again in a minute`);
+      wait(`the checks of PR #${conv.prNumber} are still changing: try again in a minute`);
     }
     // Meanwhile the worker may have been given something, or pushed.
     assertIdle();
@@ -2269,7 +2275,7 @@ async function mergeWorkerPr(conv, { prNumber = null, dryRun = false, expectSha 
     // Since it was pushed: as the watcher saw it, or as Ragent pushed it.
     const since = w.seenSha === pr.head.sha ? w.seenAt : (live.pushedHead === pr.head.sha ? Date.parse(live.pushedAt || 0) : 0);
     if (!since || Date.now() - since < NO_CI_WAIT_MS) {
-      fail(`no checks have reported on PR #${conv.prNumber} yet: try again in a few minutes (a repository without CI can be merged ${Math.round(NO_CI_WAIT_MS / 60000)} min after the last push)`);
+      wait(`no checks have reported on PR #${conv.prNumber} yet: try again in a few minutes (a repository without CI can be merged ${Math.round(NO_CI_WAIT_MS / 60000)} min after the last push)`);
     }
   }
   if (dryRun) return { conv: live, number: conv.prNumber, sha: pr.head.sha, title: pr.title || conv.title };
@@ -2530,7 +2536,7 @@ async function ensurePullRequest(conv, agent) {
   // it had not had before, e.g. after a POST that timed out). Re-linking the
   // same PR keeps it, so a PR from before the watcher stays one.
   // A new PR starts with a clean slate: its own watch and fix counts.
-  conversations.update(conv.id, { prNumber: number, ...(conv.prNumber !== number ? { prAt: new Date().toISOString(), prWatch: null, ciFixes: 0, conflictTells: 0 } : {}) });
+  conversations.update(conv.id, { prNumber: number, ...(conv.prNumber !== number ? { prAt: new Date().toISOString(), prWatch: null, ciFixes: 0, conflictTells: 0, prComments: 0, prCommentsCapped: false } : {}) });
   conversations.addKey(conv.id, prKey(conv.repo, number));
   if (opened) console.error(`[conv] ${conv.repo}: opened PR #${number} (${conv.branch} → ${conv.base})`);
   return { number, opened };
@@ -2878,6 +2884,11 @@ app.post('/api/chat/merges/:id', async (req, res) => {
     notifyOrchestrator(r.conv, `PR #${r.number} was merged (the operator confirmed).`);
     res.json(chatState());
   } catch (e) {
+    if (e.retry) {
+      // Not yet, not never: the button stays, with why.
+      setMerge(req.params.id, { state: 'pending', error: scrubToken(e.message).slice(0, 300) });
+      return res.status(409).json({ error: scrubToken(e.message), ...chatState() });
+    }
     setMerge(req.params.id, { state: 'failed', error: scrubToken(e.message).slice(0, 300) });
     if (conv) notifyOrchestrator(conv, `Merging PR #${m.pr} failed after the operator confirmed: ${scrubToken(e.message).slice(0, 300)}`);
     res.status(e.status || 500).json({ error: scrubToken(e.message), ...chatState() });

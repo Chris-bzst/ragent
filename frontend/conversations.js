@@ -302,7 +302,8 @@
     if (mg.state === 'pending') {
       const merge = el('button', { class: 'primary', onclick: () => answer('merge', merge) }, `Merge PR #${mg.pr}`);
       const cancel = el('button', { onclick: () => answer('cancel', cancel) }, 'Not now');
-      return el('div', { class: 'row' }, merge, cancel);
+      // Pending again after a click that could not merge yet: say why.
+      return el('div', {}, mg.error ? el('div', { class: 'hint' }, `Not yet: ${mg.error}`) : null, el('div', { class: 'row' }, merge, cancel));
     }
     const label = { merging: 'Merging…', merged: `✅ Merged`, cancelled: 'Not merged (you declined)', replaced: 'Superseded by a newer request', failed: `⚠️ Not merged: ${mg.error || ''}` }[mg.state] || mg.state;
     return el('div', { class: `hint${mg.state === 'failed' ? ' err' : ''}` }, label);

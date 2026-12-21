@@ -2127,6 +2127,10 @@ test('the PRs workers open are followed until merged', async (t) => {
     const comment = (body, user) => ({ action: 'created', repository, issue: { number: w.pr, title: 'x', body: '', user: { login: 'chris' }, pull_request: {} },
       comment: { id: commentSeq++, body, author_association: 'MEMBER', user } });
     await webhook(srv.port, 'issue_comment', comment('Coverage dropped MAKE_COMMIT:bot.txt', { login: 'coverage[bot]', type: 'Bot' }));
+    // Strangers' comments are not heard, and do not use up the insiders' allowance.
+    for (let i = 0; i < 4; i++) {
+      await webhook(srv.port, 'issue_comment', { ...comment(`spam ${i}`, { login: 'stranger', type: 'User' }), comment: { id: commentSeq++, body: `spam ${i}`, author_association: 'NONE', user: { login: 'stranger', type: 'User' } } });
+    }
     const heard = async () => (await msgsOf(w.id)).filter((m) => m.ref && m.ref.unprefixed).length;
     for (let i = 1; i <= 4; i++) {
       await webhook(srv.port, 'issue_comment', comment(`note ${i}`, { login: 'mate', type: 'User' }));
@@ -2140,5 +2144,36 @@ test('the PRs workers open are followed until merged', async (t) => {
     await waitFor(async () => (await msgsOf(w.id)).some((m) => m.text === 'go on'), '/ragent heard');
     await webhook(srv.port, 'issue_comment', comment('note 5', { login: 'mate', type: 'User' }));
     await waitFor(async () => (await heard()) === 4, 'heard again');
+  });
+
+  await t.test('review (10): a click that cannot merge yet keeps the button, with why', async () => {
+    const w = await byTitle('Chatty');
+    await waitFor(() => relayed(new RegExp(`All checks passed on PR #${w.pr}`)), 'green', 20000);
+    await waitFor(async () => !['working', 'queued'].includes((await byTitle('Chatty')).state), 'idle');
+    await say('ORCH_MERGE_T:Chatty');
+    await waitFor(async () => (await cardFor(w.pr)) && (await cardFor(w.pr)).merge.state === 'pending', 'asked');
+    await say('ORCH_SEND_T:Chatty|SLOW');
+    await waitFor(async () => (await byTitle('Chatty')).state === 'working', 'working');
+    const r = await confirmMerge(w.pr);
+    assert.strictEqual(r.status, 409);
+    const card = await cardFor(w.pr);
+    assert.deepStrictEqual([card.merge.state, /still working/.test(card.merge.error)], ['pending', true]);
+    await waitFor(async () => !['working', 'queued'].includes((await byTitle('Chatty')).state), 'idle again', 20000);
+    assert.strictEqual((await confirmMerge(w.pr)).status, 200);
+    assert.strictEqual(gh.state.pulls[w.pr].merged, true);
+  });
+
+  await t.test('review (10): on a PR from before the watcher, CI that settles later on the commit it found is history too', async () => {
+    const dir = fs.mkdtempSync(path.join(world.root, 'late-'));
+    const g = (...a) => execFileSync('git', ['-C', dir, '-c', 'user.name=h', '-c', 'user.email=h@h', ...a], { stdio: 'ignore' });
+    execFileSync('git', ['clone', '-q', world.bare, dir]);
+    g('checkout', '-q', '-b', 'ragent/issue-80'); fs.writeFileSync(path.join(dir, 'ci-late'), 'x\n'); g('add', '.'); g('commit', '-q', '-m', 'late'); g('push', '-q', 'origin', 'ragent/issue-80');
+    gh.state.pulls[963] = { number: 963, title: 'Old late', state: 'open', head: { ref: 'ragent/issue-80', repo: { full_name: REPO } }, base: { ref: 'main' } };
+    await webhook(srv.port, 'issue_comment', ragentComment(963, 'hello', { pr: true }));
+    await waitFor(() => index(world)[`issue:${REPO}#80`] && meta(world, index(world)[`issue:${REPO}#80`]).prWatch, 'looked at');
+    const id = index(world)[`issue:${REPO}#80`];
+    await sleep(5000); // past the late failure
+    assert.strictEqual((await msgsOf(id)).filter((m) => m.channel === 'ragent').length, 0);
+    assert.ok(!(await relayed(/PR #963/)));
   });
 });
