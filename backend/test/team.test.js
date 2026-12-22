@@ -168,6 +168,8 @@ test('a colleague joins, talks, and stays the same one across crashes and restar
     await waitFor(async () => (await srv.said('lead')).includes('missed'), 'the missed one is done');
     assert.strictEqual(w.starts('lead').length, n + 1);
     // Only a login problem is one.
+    await srv.tell('lead', 'SAY:The~page~now~says~Not~logged~in');
+    await waitFor(async () => (await srv.said('lead')).includes('The page now says Not logged in'), 'an answer about it');
     await srv.tell('lead', 'SAY:PR~#401~is~merged,~the~401~on~/login~too');
     await waitFor(async () => (await srv.said('lead')).includes('PR #401 is merged, the 401 on /login too'), 'said as it is');
   });
@@ -177,6 +179,17 @@ test('a colleague joins, talks, and stays the same one across crashes and restar
     await waitFor(async () => (await srv.said('lead')).includes('got-through'), 'in the end');
     const notices = (await srv.log('lead')).filter((e) => /529 overloaded/.test(e.text));
     assert.strictEqual(notices.length, 1, 'the same trouble is told once');
+    assert.strictEqual(w.state('lead').pending.length, 0);
+    // Tried again behind something newer: the CLI's order, not ours.
+    await srv.tell('lead', 'FAIL:3 older');
+    await waitFor(() => w.state('lead').pending.some((p) => p.failed), 'failed');
+    await srv.tell('lead', 'SLEEP:600 newer');
+    await srv.tell('lead', 'newest SAY:all-done');
+    await waitFor(async () => (await srv.said('lead')).includes('all-done'), 'all done');
+    await waitFor(() => !w.state('lead').pending.length, 'nothing left over');
+    // One that never works is given up, and said so.
+    await srv.tell('lead', 'FAIL:99 hopeless');
+    await waitFor(async () => (await srv.log('lead')).some((e) => /Given up after 5 tries: FAIL:99 hopeless/.test(e.text)), 'given up', 15000);
     assert.strictEqual(w.state('lead').pending.length, 0);
   });
 
@@ -206,7 +219,8 @@ test('a colleague joins, talks, and stays the same one across crashes and restar
     await srv.req('POST', '/api/team/lead/restart', {});
     await waitFor(() => w.got('lead').length === n + 1, 'told');
     assert.match(w.got('lead').pop(), /that were running are gone/);
-    assert.throws(() => process.kill(child, 0), 'no orphan');
+    const state = () => { try { return fs.readFileSync(`/proc/${child}/stat`, 'utf8').split(') ')[1][0]; } catch (_) { return 'gone'; } };
+    assert.ok(['gone', 'Z'].includes(state()), `no orphan (${state()})`);
     await waitFor(() => !w.state('lead').working, 'done');
     const after = (await srv.team()).spentToday;
     assert.ok(after - spent < 0.1, `the resumed session's total is not today's again: ${spent} → ${after}`);
@@ -244,6 +258,15 @@ test('the team: joining by directory, talking, mail, budget', async (t) => {
     w.member('temp');
     await waitFor(async () => (await srv.team()).members.some((m) => m.id === 'temp'), 'someone new');
     assert.deepStrictEqual(await srv.log('temp'), [], 'who starts afresh');
+    // Away for a moment is not gone: the same one comes back.
+    const md = path.join(w.ws, 'team', 'dev', 'CLAUDE.md');
+    const { session } = w.state('dev');
+    fs.renameSync(md, `${md}.x`);
+    await waitFor(async () => !(await srv.team()).members.some((m) => m.id === 'dev'), 'away');
+    fs.renameSync(`${md}.x`, md);
+    await waitFor(async () => (await srv.team()).members.some((m) => m.id === 'dev' && m.status === 'idle'), 'back');
+    assert.strictEqual(w.state('dev').session, session);
+    assert.ok((await srv.log('dev')).length, 'with its log');
     fs.rmSync(path.join(w.ws, 'team', 'temp'), { recursive: true });
     await waitFor(async () => (await srv.team()).members.length === 2, 'gone again');
   });
@@ -302,6 +325,8 @@ test('settings are read as they are now; mail survives a redeploy; without a lea
   t.after(() => srv.kill());
   await waitFor(() => w.starts('dev').length, 'online');
   assert.strictEqual((await srv.team()).budget, 0, '0 is no limit');
+  config({ github_token: 'first-token', daily_budget_usd: '' });
+  assert.strictEqual((await srv.team()).budget, 50, 'left blank is not 0');
 
   config({ github_token: 'second-token' });
   await waitFor(() => w.starts('dev').length === 2, 'back with the new token');

@@ -5,7 +5,7 @@
 //   DIE          crash at once
 //   COST:<usd>   this turn costs that    TASK        leave a background task running
 //   PEER:<id>:<w>  SendMessage           ENV:<name>  say an environment variable
-//   CHILD        leave a process running, noted as { child: pid }
+//   CHILD        leave a process running in a group of its own, noted as { child: pid }
 //   FAIL:<n>     an API error the first n times it is seen
 // Like the real one: messages that were waiting come as one, joined by newlines; a
 // session's cost goes on after a resume (not after a hard kill); on SIGTERM it ends its tasks first.
@@ -48,9 +48,9 @@ async function pump() {
   if (/\bDIE\b/.test(text)) process.exit(1);
   let m;
   if ((m = text.match(/PEER:(\S+?):(\S+)/))) out({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'SendMessage', input: { to: m[1], message: m[2] } }] } });
-  if (/\bCHILD\b/.test(text)) note({ child: require('child_process').spawn('sleep', ['300'], { stdio: 'inherit' }).pid });
+  if (/\bCHILD\b/.test(text)) note({ child: require('child_process').spawn('sleep', ['300'], { stdio: 'ignore', detached: true }).pid });
   let failing = false;
-  if ((m = text.match(/FAIL:(\d+)/))) failing = Number(m[1]) >= fs.readFileSync(path.join(home, 'live-calls.jsonl'), 'utf8').split('\n').filter((l) => /"got":.*FAIL:/.test(l)).length;
+  if ((m = text.match(/FAIL:(\d+)/))) failing = Number(m[1]) >= fs.readFileSync(path.join(home, 'live-calls.jsonl'), 'utf8').split('\n').filter((l) => l.includes('"got":') && new RegExp(`${m[0]}\\b`).test(l)).length;
   if (/\bTASK\b/.test(text)) out({ type: 'system', subtype: 'background_tasks_changed', tasks: [{ task_id: 't1', description: 'a long build' }] });
   const until = Date.now() + Number((text.match(/SLEEP:(\d+)/) || [0, 5])[1]);
   while (Date.now() < until && !current.stop) await new Promise((r) => setTimeout(r, 20));

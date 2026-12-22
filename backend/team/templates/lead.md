@@ -35,7 +35,7 @@ You are not a checkpoint. Other colleagues handle what they are responsible for 
 
 ## Recurring
 
-(nothing yet)
+- Once you are responsible for a repository: every morning, look for open issues labeled `agent` and pull requests of ours that nobody is working on (events can get lost).
 
 ## About the operator
 

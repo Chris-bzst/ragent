@@ -100,11 +100,11 @@ app.get('/health', (req, res) => {
 // that leaves the tree is not caught — notably, an agent can reach the web
 // terminal's tmux server (same user) and run commands from there. The real
 // boundary is running agents as a separate OS user (see the design doc).
-// Agents run as our own user. A caller that belongs to another one (root in
-// `docker exec`, a proxy on this machine) cannot be traced, but is no agent.
-function otherUser(socket) {
-  const uid = peerUid(socket);
-  return uid !== null && process.getuid && uid !== process.getuid();
+// Agents run as our own user. Root (the operator in `docker exec`) cannot be
+// traced from here, but is no agent. Other users stay refused: a proxy of
+// theirs would speak for whoever is behind it.
+function rootCaller(socket) {
+  return !!process.getuid && process.getuid() !== 0 && peerUid(socket) === 0;
 }
 const agentProcessGroups = new Set(); // pgid of each running `claude -p` (it leads its own group)
 function localRequestRefusal(req) {
@@ -113,7 +113,7 @@ function localRequestRefusal(req) {
   if (!agentProcessGroups.size) return null; // no agent is running: nothing to tell apart
   const chain = peerChain(req.socket);
   if (chain === null) return null;           // no /proc (not Linux): cannot tell, as before
-  if (!chain.length) return otherUser(req.socket) ? null : 'could not identify the calling process while an agent is running; retry';
+  if (!chain.length) return rootCaller(req.socket) ? null : 'could not identify the calling process while an agent is running; retry';
   if (chain.some((p) => agentProcessGroups.has(p.pgrp) || agentProcessGroups.has(p.pid))) return 'not available to agents';
   return null;
 }
@@ -2286,7 +2286,7 @@ function refuseAgents(req, res, next) {
   if (!ownAddresses().has(a)) return next();
   const chain = peerChain(req.socket);
   if (chain === null) return next(); // no /proc: cannot tell
-  if (!chain.length && otherUser(req.socket)) return next();
+  if (!chain.length && rootCaller(req.socket)) return next();
   if (!chain.length || chain.some((p) => agentProcessGroups.has(p.pgrp) || agentProcessGroups.has(p.pid))) {
     console.error(`[web] refused ${req.method} ${req.originalUrl} from ${chain.length ? 'an agent turn' : 'an untraceable local process'}`);
     return res.status(403).json({ error: 'not available to agents' });
@@ -2317,7 +2317,11 @@ function memberEnv(m) {
 const team = new Team({
   home: path.join(WORKSPACE_DIR, 'team'),
   stateDir: path.join(RAGENT_STATE_DIR, 'team'),
-  budget: () => Number(process.env.RAGENT_DAILY_BUDGET_USD || (fileConfig().daily_budget_usd ?? 50)), // 0: no limit
+  budget: () => { // 0: no limit; anything that is not a number: the default
+    const v = process.env.RAGENT_DAILY_BUDGET_USD || fileConfig().daily_budget_usd;
+    const n = v === '' || v === null || v === undefined ? NaN : Number(v);
+    return Number.isFinite(n) && n >= 0 ? n : 50;
+  },
   github: { ownLogin: process.env.RAGENT_GITHUB_LOGIN || String(fileConfig().github_login || ''), label: ISSUE_LABEL },
   scanMs: Number(process.env.RAGENT_TEAM_SCAN_MS || 5000),
   mailMs: Number(process.env.RAGENT_TEAM_MAIL_MS || 3000),

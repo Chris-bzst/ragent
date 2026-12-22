@@ -39,7 +39,15 @@ class Team extends EventEmitter {
   // Bring online who should be, let go who left, mind the budget.
   scan() {
     let ids = [];
-    try { ids = fs.readdirSync(this.home).filter((n) => ID.test(n) && fs.existsSync(path.join(this.home, n, 'CLAUDE.md'))); } catch (_) {}
+    try { ids = fs.readdirSync(this.home).filter((n) => ID.test(n) && fs.existsSync(path.join(this.home, n, 'CLAUDE.md'))); } catch (e) {
+      if (e.code !== 'ENOENT') throw e; // cannot look right now: nobody has left
+    }
+    for (const [id, m] of this.members) {
+      if (ids.includes(id) && m.sameHome()) continue;
+      m.stop();
+      this.members.delete(id);
+      this.emit('change', id);
+    }
     for (const id of ids) {
       if (this.members.has(id)) continue;
       const m = new Member({ id, home: path.join(this.home, id), stateDir: path.join(this.stateDir, id), ...this.memberOptions });
@@ -48,9 +56,6 @@ class Team extends EventEmitter {
       m.on('spent', (usd) => { this.addSpend(usd); this.scan(); });
       this.members.set(id, m);
       this.emit('change', id);
-    }
-    for (const [id, m] of this.members) {
-      if (!ids.includes(id)) { m.stop(); this.members.delete(id); this.archive(id); this.emit('change', id); }
     }
     const over = this.overBudget();
     for (const m of this.members.values()) {
@@ -61,12 +66,6 @@ class Team extends EventEmitter {
       // A new GitHub token reaches it with its next start: when it has nothing to lose.
       else if (m.status() === 'idle' && !m.state.pending.length && m.usedCredentials !== m.credentials()) m.restart();
     }
-  }
-
-  // Someone who left takes nothing along: a successor under the same id starts afresh.
-  archive(id) {
-    const dir = path.join(this.stateDir, id);
-    try { if (fs.existsSync(dir)) fs.renameSync(dir, `${dir}.left-${Date.now()}`); } catch (e) { console.error(`[team] ${id}: ${e.message}`); }
   }
 
   addSpend(usd) {
@@ -103,7 +102,6 @@ class Team extends EventEmitter {
     if (!n) fail('a name is needed', 400);
     const text = fs.readFileSync(path.join(__dirname, 'templates', TEMPLATES[kind]), 'utf8')
       .replace(/\{\{name\}\}/g, () => n).replace('{{about}}', () => String(about).trim() || '(nothing yet: write here what you learn)');
-    if (!this.members.has(kind)) this.archive(kind); // left while Ragent was down
     fs.mkdirSync(dir, { recursive: true });
     writeJson(path.join(dir, 'member.json'), { name: n, lead: kind === 'lead', repos: [] });
     fs.writeFileSync(path.join(dir, 'CLAUDE.md'), text);

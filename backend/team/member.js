@@ -8,7 +8,10 @@ const fs = require('fs');
 const path = require('path');
 const { summarizeTool } = require('../conversations/stream');
 
+// As an error; and as the CLI says it when it does not call it one.
 const LOGIN = /not logged in|please run \/login|invalid api key|authentication_error|oauth token (has )?expired|API Error: 401/i;
+const LOGIN_ONLY = /^(not logged in|invalid api key)\s*·\s*please run \/login\.?$/i;
+const TRIES = 5; // how often a message is handed in before giving up on it
 const LOG_MAX = 2 * 1024 * 1024; // past this, the older part of the log is dropped
 const today = () => new Date().toISOString().slice(0, 10);
 
@@ -22,16 +25,28 @@ function writeJson(file, value) {
   fs.renameSync(tmp, file);
 }
 
+// End everything started with this mark in its environment. The CLI runs
+// commands in process groups of their own, so killing its group misses them.
+function endMarked(mark) {
+  let pids = [];
+  try { pids = fs.readdirSync('/proc').filter((n) => /^\d+$/.test(n)); } catch (_) { return; } // not Linux
+  for (const pid of pids) {
+    try { if (fs.readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0').includes(mark)) process.kill(Number(pid), 'SIGKILL'); } catch (_) {}
+  }
+}
+
 class Member extends EventEmitter {
   // home: the colleague's own directory; stateDir: what Ragent keeps about it.
   constructor({ id, home, stateDir, bin = 'claude', env = () => process.env, onSpawn, onExit, scrub = (s) => s, backoffMs = 2000, retryMs = 60000, credentials = () => '' }) {
     super();
-    Object.assign(this, { id, home, stateDir, bin, envOf: env, onSpawn, onExit, scrub, backoffMs, retryMs, credentials });
+    this.scrub = (s) => { const t = scrub(String(s)); return this.usedCredentials ? t.split(this.usedCredentials).join('***') : t; };
+    Object.assign(this, { id, home, stateDir, bin, envOf: env, onSpawn, onExit, backoffMs, retryMs, credentials });
     this.stateFile = path.join(stateDir, 'state.json');
+    this._recognize();
     this.logFile = path.join(stateDir, 'log.jsonl');
     // pending: messages handed in and not yet dealt with. They are sent
     // again if the process dies first.
-    this.state = { session: null, started: false, pending: [], working: false, spend: { day: today(), usd: 0 }, ...readJson(this.stateFile, {}) };
+    this.state = { session: null, started: false, pending: [], working: false, spend: { day: today(), usd: 0 }, ...readJson(this.stateFile, {}), mark: this.mark };
     this.activity = [];
     this.tasks = [];      // sub-agents and commands running in the background
     this.child = null;
@@ -40,6 +55,25 @@ class Member extends EventEmitter {
     this.wanted = false;  // should it be online?
     this.trouble = null;  // why it is not, for the web view
     this.seq = this.log().reduce((n, e) => Math.max(n, e.seq), 0);
+  }
+
+  // The mark in its home says whose state this is: a new directory under the
+  // same name is someone new, who starts afresh.
+  _recognize() {
+    const file = path.join(this.home, '.ragent-id');
+    try { this.mark = fs.readFileSync(file, 'utf8').trim(); } catch (_) { this.mark = ''; }
+    const known = readJson(this.stateFile, null);
+    if (this.mark && (!known || known.mark === this.mark)) return;
+    if (known) { try { fs.renameSync(this.stateDir, `${this.stateDir}.left-${Date.now()}`); } catch (e) { console.error(`[team] ${this.id}: ${e.message}`); } }
+    if (!this.mark) {
+      this.mark = crypto.randomUUID();
+      try { fs.writeFileSync(file, this.mark + '\n'); } catch (e) { console.error(`[team] ${this.id}: ${e.message}`); }
+    }
+  }
+
+  // Is the directory still theirs?
+  sameHome() {
+    try { return fs.readFileSync(path.join(this.home, '.ragent-id'), 'utf8').trim() === this.mark; } catch (_) { return false; }
   }
 
   // ── what it is ──────────────────────────────────────────────────────────
@@ -79,14 +113,16 @@ class Member extends EventEmitter {
   }
 
   record(kind, text, extra = {}) {
-    const e = { seq: ++this.seq, ts: new Date().toISOString(), kind, text: this.scrub(String(text)), ...extra };
+    const e = { seq: ++this.seq, ts: new Date().toISOString(), kind, text: this.scrub(text).slice(0, 20000), ...extra };
     // A full disk must not take the server (and the terminal to fix it) down.
     try {
       fs.mkdirSync(this.stateDir, { recursive: true });
       fs.appendFileSync(this.logFile, JSON.stringify(e) + '\n');
       if (fs.statSync(this.logFile).size > LOG_MAX) {
-        const all = this.log();
-        fs.writeFileSync(this.logFile, all.slice(-Math.ceil(all.length / 2)).map((x) => JSON.stringify(x) + '\n').join(''));
+        let lines = this.log().map((x) => JSON.stringify(x) + '\n');
+        let size = 0;
+        lines = lines.reverse().filter((l) => (size += l.length) < LOG_MAX / 2).reverse();
+        fs.writeFileSync(this.logFile, lines.join(''));
       }
     } catch (err) { console.error(`[team] ${this.id}: could not write its log: ${err.message}`); }
     this.emit('change');
@@ -141,7 +177,8 @@ class Member extends EventEmitter {
     this.usedCredentials = this.credentials();
     const args = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--replay-user-messages',
       '--dangerously-skip-permissions', '--name', this.id, this.state.started ? '--resume' : '--session-id', this.state.session];
-    const child = spawn(this.bin, args, { cwd: this.home, env: this.envOf(this), detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
+    const nonce = crypto.randomUUID();
+    const child = spawn(this.bin, args, { cwd: this.home, env: { ...this.envOf(this), RAGENT_MEMBER: nonce }, detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
     this.child = child;
     this.fresh = true; // no result yet from this process
     this.needsLogin = false;
@@ -173,7 +210,7 @@ class Member extends EventEmitter {
     child.on('error', (e) => { err += e.message; exited(null); });
     // Whatever it had started goes with it: an orphan would run on beside
     // the next process, and would no longer be known as a colleague's.
-    child.on('exit', () => { try { process.kill(-child.pid, 'SIGKILL'); } catch (_) {} });
+    child.on('exit', () => { try { process.kill(-child.pid, 'SIGKILL'); } catch (_) {} endMarked(`RAGENT_MEMBER=${nonce}`); });
     child.on('close', exited);
     if (child.pid && this.onSpawn) this.onSpawn(child.pid);
     setTimeout(() => { if (this.child === child && this.trouble && !this.needsLogin) { this.trouble = null; this.emit('change'); } }, 15000).unref();
@@ -184,7 +221,7 @@ class Member extends EventEmitter {
       const again = this.state.pending.map((m) => m.text);
       const text = `[ragent] You were restarted in the middle of your work. Your conversation, memory and reminders are kept; sub-agents and background commands that were running are gone. Check where things stand and carry on.${again.length ? `\n\nNot dealt with yet (you may have seen it):\n\n${again.join('\n\n')}` : ''}`;
       this.save({ pending: [{ text }], working: false, lostTasks: false });
-    } else this.save({ pending: this.state.pending.map((m) => ({ text: m.text })), working: false, lostTasks: false });
+    } else this.save({ pending: this.state.pending.map((m) => ({ text: m.text, tries: m.tries || 0 })), working: false, lostTasks: false });
     for (const m of this.state.pending) this._write(m);
     this.emit('change');
   }
@@ -246,14 +283,13 @@ class Member extends EventEmitter {
     const c = m.message && m.message.content;
     let text = typeof c === 'string' ? c : (c || []).map((p) => p.text || '').join('\n');
     const waiting = this.state.pending.filter((x) => !x.taken && !x.failed);
-    let any = false;
-    for (const p of waiting) {
-      if (!text.startsWith(p.text)) continue;
-      p.taken = any = true;
+    const next = () => waiting.find((x) => !x.taken && x.text && text.startsWith(x.text)); // not always in our order
+    let p = next();
+    if (!p && waiting[0]) waiting[0].taken = true;
+    for (; p; p = next()) {
+      p.taken = true;
       text = text.slice(p.text.length).replace(/^\n+/, '');
-      if (!text) break;
     }
-    if (!any && waiting[0]) waiting[0].taken = true;
     if (waiting.length) this.save({ working: true });
   }
 
@@ -283,15 +319,23 @@ class Member extends EventEmitter {
     const total = Number(m.total_cost_usd) || 0;
     const before = this.state.reported || 0;
     const spent = this.fresh && total < before ? total : Math.max(0, total - before);
+    const reported = this.fresh ? total : Math.max(total, before); // a dying CLI may report 0
     this.fresh = false;
+    if (this.stopping && m.is_error) { // cut off by being stopped: it is told, and gets its messages, when it is back
+      this.save({ reported, spend: { day: today(), usd: this.spentToday() + spent } });
+      if (spent) this.emit('spent', spent);
+      return;
+    }
     const text = String(m.result || '').trim();
     const stopped = this.interrupted && (m.is_error || !text);
-    const login = LOGIN.test(text) && (m.is_error || text.length < 100);
+    const login = m.is_error ? LOGIN.test(text) : LOGIN_ONLY.test(text);
     const failed = !stopped && (m.is_error || login);
     this.interrupted = false;
     // Dealt with; or, if the turn failed, to be handed in again.
-    const pending = failed ? this.state.pending.map((p) => (p.taken ? { text: p.text, failed: true } : p)) : this.state.pending.filter((p) => !p.taken);
-    this.save({ working: false, pending, reported: total, spend: { day: today(), usd: this.spentToday() + spent } });
+    let pending = failed ? this.state.pending.map((p) => (p.taken ? { text: p.text, failed: true, tries: (p.tries || 0) + (login ? 0 : 1) } : p)) : this.state.pending.filter((p) => !p.taken);
+    const givenUp = pending.filter((p) => p.tries >= TRIES);
+    pending = pending.filter((p) => !givenUp.includes(p));
+    this.save({ working: false, pending, reported, spend: { day: today(), usd: this.spentToday() + spent } });
     if (stopped) this.record('notice', 'Stopped. It is waiting for you.');
     else if (failed) {
       const was = this.trouble;
@@ -302,6 +346,7 @@ class Member extends EventEmitter {
           ? 'Claude Code is not logged in here. Open the terminal, run `claude` and log in (or set CLAUDE_API_KEY), then write to me again. What reached me meanwhile is kept.'
           : `This turn failed: ${this.trouble}\nIt is tried again by itself.`);
       }
+      for (const p of givenUp) this.record('notice', `Given up after ${TRIES} tries: ${p.text.slice(0, 200)}`);
       if (!login) this._retryLater();
     } else {
       this.trouble = null;
