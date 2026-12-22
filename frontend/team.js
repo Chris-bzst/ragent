@@ -63,6 +63,7 @@
       $('#people').replaceChildren(...t.members.map((m) => el('button', { class: `person${m.id === st.here ? ' here' : ''}`, onclick: () => open(m.id) },
         el('div', { class: 'name' }, el('span', { class: `dot ${m.status}` }), m.name),
         el('div', { class: 'sub' }, `${m.lead ? 'lead · ' : ''}${STATUS[m.status]}`))),
+      ...(t.gone.includes('lead') ? [el('div', { class: 'hire' }, el('div', { class: 'why' }, 'The team has no lead: the one you tell what you need.'), hireForm('lead', 'Name a lead', 'Bring in'))] : []),
       ...(t.gone.includes('caretaker') && !t.gone.includes('lead') ? [el('div', { class: 'hire' }, el('div', { class: 'why' }, 'Someone to look after this place: disk, versions, logins, webhooks, and Ragent itself.'), hireForm('caretaker', 'Name a caretaker', 'Bring in'))] : []));
     }
     renderPane();
@@ -78,7 +79,7 @@
   function renderPane() {
     const d = st.detail;
     const pane = $('#pane');
-    if (!pane || !d) return;
+    if (!pane || !d || d.member.id !== st.here) return;
     const m = d.member;
     if (pane.dataset.id !== m.id) {
       pane.dataset.id = m.id;
@@ -99,14 +100,14 @@
     pane.querySelector('.head').replaceChildren(el('div', { class: 'who' }, el('strong', {}, m.name), ' ',
       el('span', { class: 'sub' }, [STATUS[m.status], m.background.length ? `${m.background.length} in the background` : '', m.repos.join(', '), `$${m.spentToday.toFixed(2)} today`].filter(Boolean).join(' · ')),
       m.trouble ? el('div', { class: 'trouble' }, m.trouble) : null),
-    m.status === 'working' ? el('button', { onclick: act('interrupt') }, 'Stop') : null,
-    m.status !== 'offline' ? el('button', { title: 'Conversation, memory and reminders are kept', onclick: act('restart') }, 'Restart') : null);
+    ...(m.status === 'working' ? [el('button', { onclick: act('interrupt') }, 'Stop')] : []),
+    ...(m.status !== 'offline' ? [el('button', { title: 'Conversation, memory and reminders are kept', onclick: act('restart') }, 'Restart')] : []));
     const log = $('#log');
     const atEnd = log.scrollHeight - log.scrollTop - log.clientHeight < 80 || !log.childElementCount;
     log.replaceChildren(...d.log.map(entry));
     if (!d.log.length) log.append(el('div', { class: 'note' }, 'Nothing said yet.'));
     const doing = [];
-    if (m.status === 'working') doing.push(...d.activity.slice(-6).map((a) => (a.kind === 'tool' ? el('div', {}, a.sub ? '  ↳ ' : '', el('span', { class: 'tool' }, a.tool), ` ${a.detail}`) : el('div', {}, a.text))));
+    if (m.status === 'working' || m.status === 'background') doing.push(...d.activity.slice(-6).map((a) => (a.kind === 'tool' ? el('div', {}, a.sub ? '  ↳ ' : '', el('span', { class: 'tool' }, a.tool), ` ${a.detail}`) : el('div', {}, a.text))));
     doing.push(...m.background.map((b) => el('div', {}, `In the background: ${b}`)));
     if (doing.length) log.append(el('div', { class: 'doing' }, doing));
     if (atEnd) log.scrollTop = log.scrollHeight;
@@ -125,8 +126,9 @@
     st.team = await api('GET', '/api/team');
     const ids = st.team.members.map((m) => m.id);
     if (!ids.includes(st.here)) st.here = ids.includes(location.hash.slice(1)) ? location.hash.slice(1) : ids[0] || null;
-    if (st.here) st.detail = await api('GET', `/api/team/${st.here}`);
+    if (!st.here) { render(); return; }
     render();
+    await load(st.here); // drops the answer if another one was opened meanwhile
   }
 
   let timer = null;

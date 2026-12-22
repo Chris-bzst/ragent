@@ -4,9 +4,10 @@
 const { EventEmitter } = require('events');
 const fs = require('fs');
 const path = require('path');
-const { Member, writeJson } = require('./member');
+const { Member, readJson, writeJson } = require('./member');
 const { describe } = require('./github');
 
+const today = () => new Date().toISOString().slice(0, 10);
 const ID = /^[a-z0-9][a-z0-9-]{0,30}$/;
 const TEMPLATES = { lead: 'lead.md', caretaker: 'caretaker.md' };
 
@@ -18,16 +19,20 @@ class Team extends EventEmitter {
     this.members = new Map();
     this.mail = new Map(); // id → GitHub lines collected for a moment
     this.setMaxListeners(0);
+    // What the team spent today, whoever is still here.
+    this.spendFile = path.join(stateDir, 'spend.json');
+    this.spend = readJson(this.spendFile, null) || { day: today(), usd: 0 };
   }
 
   start() {
     this.scan();
-    this.timer = setInterval(() => this.scan(), this.scanMs);
+    this.timer = setInterval(() => { try { this.scan(); } catch (e) { console.error(`[team] ${e.stack}`); } }, this.scanMs);
     this.timer.unref();
   }
 
   stop() {
     clearInterval(this.timer);
+    for (const id of [...this.mail.keys()]) this.handIn(id); // kept for the next start
     for (const m of this.members.values()) m.stop();
   }
 
@@ -40,12 +45,12 @@ class Team extends EventEmitter {
       const m = new Member({ id, home: path.join(this.home, id), stateDir: path.join(this.stateDir, id), ...this.memberOptions });
       m.on('change', () => this.emit('change', id));
       m.on('activity', (ev) => this.emit('activity', id, ev));
-      m.on('spent', () => this.scan());
+      m.on('spent', (usd) => { this.addSpend(usd); this.scan(); });
       this.members.set(id, m);
       this.emit('change', id);
     }
     for (const [id, m] of this.members) {
-      if (!ids.includes(id)) { m.stop(); this.members.delete(id); this.emit('change', id); }
+      if (!ids.includes(id)) { m.stop(); this.members.delete(id); this.archive(id); this.emit('change', id); }
     }
     const over = this.overBudget();
     for (const m of this.members.values()) {
@@ -53,11 +58,24 @@ class Team extends EventEmitter {
         : m.config().paused ? 'Paused (member.json).' : null;
       if (why && m.wanted) { m.stop(why); if (over) m.record('notice', why); } else if (why) m.trouble = why;
       else if (!m.wanted) { m.trouble = null; m.start(); }
+      // A new GitHub token reaches it with its next start: when it has nothing to lose.
+      else if (m.status() === 'idle' && !m.state.pending.length && m.usedCredentials !== m.credentials()) m.restart();
     }
   }
 
+  // Someone who left takes nothing along: a successor under the same id starts afresh.
+  archive(id) {
+    const dir = path.join(this.stateDir, id);
+    try { if (fs.existsSync(dir)) fs.renameSync(dir, `${dir}.left-${Date.now()}`); } catch (e) { console.error(`[team] ${id}: ${e.message}`); }
+  }
+
+  addSpend(usd) {
+    this.spend = { day: today(), usd: this.spentToday() + usd };
+    try { writeJson(this.spendFile, this.spend); } catch (e) { console.error(`[team] ${e.message}`); }
+  }
+
   spentToday() {
-    return [...this.members.values()].reduce((n, m) => n + m.spentToday(), 0);
+    return this.spend.day === today() ? this.spend.usd : 0;
   }
 
   overBudget() {
@@ -72,8 +90,7 @@ class Team extends EventEmitter {
   }
 
   lead() {
-    const l = this.list()[0];
-    return l ? this.get(l.id) : null;
+    return [...this.members.values()].find((m) => m.config().lead) || null;
   }
 
   // ── joining ─────────────────────────────────────────────────────────────
@@ -86,6 +103,7 @@ class Team extends EventEmitter {
     if (!n) fail('a name is needed', 400);
     const text = fs.readFileSync(path.join(__dirname, 'templates', TEMPLATES[kind]), 'utf8')
       .replace(/\{\{name\}\}/g, () => n).replace('{{about}}', () => String(about).trim() || '(nothing yet: write here what you learn)');
+    if (!this.members.has(kind)) this.archive(kind); // left while Ragent was down
     fs.mkdirSync(dir, { recursive: true });
     writeJson(path.join(dir, 'member.json'), { name: n, lead: kind === 'lead', repos: [] });
     fs.writeFileSync(path.join(dir, 'CLAUDE.md'), text);
@@ -118,16 +136,19 @@ class Team extends EventEmitter {
     if (!text) return false;
     if (!this.mail.has(m.id)) {
       this.mail.set(m.id, []);
-      setTimeout(() => {
-        const lines = this.mail.get(m.id) || [];
-        this.mail.delete(m.id);
-        if (this.get(m.id) !== m) return;
-        m.record('github', lines.join('\n\n'));
-        m.deliver(`[github]\n${lines.join('\n\n')}`);
-      }, this.mailMs);
+      setTimeout(() => this.handIn(m.id), this.mailMs);
     }
     this.mail.get(m.id).push(text);
     return true;
+  }
+
+  handIn(id) {
+    const lines = this.mail.get(id);
+    this.mail.delete(id);
+    const m = this.get(id);
+    if (!m || !lines || !lines.length) return;
+    m.record('github', lines.join('\n\n'));
+    m.deliver(`[github]\n${lines.join('\n\n')}`);
   }
 }
 

@@ -39,9 +39,15 @@ function describe(event, pl, { ownLogin = '', label = 'agent' } = {}) {
     if (pl.action === 'closed' && !own(pl.sender)) return `PR ${repo}#${p.number} "${cut(p.title, 200)}" was ${p.merged ? 'merged' : 'closed without merging'} by ${who(pl.sender)}.`;
     return null;
   }
+  if (event === 'pull_request_review_comment' && pl.action === 'created' && pl.pull_request && heard(pl.comment)) {
+    const c = pl.comment;
+    return `${who(c.user)} commented on ${c.path}${c.line ? `:${c.line}` : ''} in PR ${repo}#${pl.pull_request.number} ${c.html_url || ''}${quote(c.body)}`;
+  }
   if (event === 'pull_request_review' && pl.action === 'submitted' && pl.pull_request && heard(pl.review)) {
+    // Only line comments (GitHub wraps every reply to one in such a review): those come by themselves, above.
+    if (String(pl.review.state).toLowerCase() === 'commented' && !String(pl.review.body || '').trim()) return null;
     const verdict = { approved: 'approved', changes_requested: 'requested changes on', commented: 'reviewed' }[String(pl.review.state).toLowerCase()] || 'reviewed';
-    return `${who(pl.review.user)} ${verdict} PR ${repo}#${pl.pull_request.number} "${cut(pl.pull_request.title, 200)}" (see the line comments too) ${pl.review.html_url || ''}${quote(pl.review.body)}`;
+    return `${who(pl.review.user)} ${verdict} PR ${repo}#${pl.pull_request.number} "${cut(pl.pull_request.title, 200)}" ${pl.review.html_url || ''}${quote(pl.review.body)}`;
   }
   if (event === 'check_suite' && pl.action === 'completed' && pl.check_suite) {
     const s = pl.check_suite;

@@ -2,9 +2,14 @@
 // Stands in for a Claude Code that stays up (-p --input-format stream-json).
 // What it does is written in the message. Calls are noted in $HOME/live-calls.jsonl.
 //   SLEEP:<ms>   work that long          SAY:<text>  end with this text (~ is a space)
-//   DIE          crash at once           LOGIN       answer as a CLI that is not logged in
+//   DIE          crash at once
 //   COST:<usd>   this turn costs that    TASK        leave a background task running
 //   PEER:<id>:<w>  SendMessage           ENV:<name>  say an environment variable
+//   CHILD        leave a process running, noted as { child: pid }
+//   FAIL:<n>     an API error the first n times it is seen
+// Like the real one: messages that were waiting come as one, joined by newlines; a
+// session's cost goes on after a resume (not after a hard kill); on SIGTERM it ends its tasks first.
+// $HOME/live-logged-out: answer as a CLI that is not logged in.
 // $HOME/live-die: crash at start with this file's text on stderr.
 const fs = require('fs');
 const path = require('path');
@@ -23,13 +28,19 @@ const has = fs.existsSync(path.join(sessions, sid));
 if (arg('--resume') && !has) { process.stderr.write(`No conversation found with session ID: ${sid}\n`); process.exit(1); }
 if (arg('--session-id') && has) { process.stderr.write(`Error: Session ID ${sid} is already in use.\n`); process.exit(1); }
 let total = 0;
+if (has) total = Number(fs.readFileSync(path.join(sessions, sid), 'utf8')) || 0;
+process.on('SIGTERM', () => {
+  out({ type: 'system', subtype: 'background_tasks_changed', tasks: [] });
+  if (current || total) fs.writeFileSync(path.join(sessions, sid), String(total));
+  setTimeout(() => process.exit(143), 30);
+});
 const queue = [];
 let current = null;
 async function pump() {
   if (current || !queue.length) return;
-  const text = queue.shift();
+  const text = queue.splice(0).join('\n');
   current = { text, stop: false };
-  fs.writeFileSync(path.join(sessions, sid), '');
+  if (!fs.existsSync(path.join(sessions, sid))) fs.writeFileSync(path.join(sessions, sid), '');
   out({ type: 'system', subtype: 'init', session_id: sid });
   out({ type: 'user', isReplay: true, message: { role: 'user', content: text } });
   note({ got: text });
@@ -37,6 +48,9 @@ async function pump() {
   if (/\bDIE\b/.test(text)) process.exit(1);
   let m;
   if ((m = text.match(/PEER:(\S+?):(\S+)/))) out({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'SendMessage', input: { to: m[1], message: m[2] } }] } });
+  if (/\bCHILD\b/.test(text)) note({ child: require('child_process').spawn('sleep', ['300'], { stdio: 'inherit' }).pid });
+  let failing = false;
+  if ((m = text.match(/FAIL:(\d+)/))) failing = Number(m[1]) >= fs.readFileSync(path.join(home, 'live-calls.jsonl'), 'utf8').split('\n').filter((l) => /"got":.*FAIL:/.test(l)).length;
   if (/\bTASK\b/.test(text)) out({ type: 'system', subtype: 'background_tasks_changed', tasks: [{ task_id: 't1', description: 'a long build' }] });
   const until = Date.now() + Number((text.match(/SLEEP:(\d+)/) || [0, 5])[1]);
   while (Date.now() < until && !current.stop) await new Promise((r) => setTimeout(r, 20));
@@ -44,10 +58,12 @@ async function pump() {
   let result = 'ok';
   if ((m = text.match(/SAY:(\S+)/))) result = m[1].replace(/~/g, ' ');
   if ((m = text.match(/ENV:(\w+)/))) result = `${m[1]}=${process.env[m[1]] || ''}`;
-  if (/\bLOGIN\b/.test(text)) result = 'Not logged in · Please run /login';
-  if (current.stop) out({ type: 'result', subtype: 'error_during_execution', is_error: true, total_cost_usd: total });
+  const loggedOut = fs.existsSync(path.join(home, 'live-logged-out'));
+  if (loggedOut) result = 'Not logged in · Please run /login';
+  if (failing) out({ type: 'result', subtype: 'success', is_error: true, result: 'API Error: 529 overloaded', total_cost_usd: total });
+  else if (current.stop) out({ type: 'result', subtype: 'error_during_execution', is_error: true, total_cost_usd: total });
   else {
-    const line = Buffer.from(JSON.stringify({ type: 'result', subtype: 'success', is_error: /\bLOGIN\b/.test(text), result, total_cost_usd: total }) + '\n');
+    const line = Buffer.from(JSON.stringify({ type: 'result', subtype: 'success', is_error: loggedOut, result, total_cost_usd: total }) + '\n');
     const cut = line.findIndex((b) => b >= 0x80) + 1; // split a multi-byte character across two writes
     process.stdout.write(line.subarray(0, cut)); await new Promise((r) => setTimeout(r, 15)); process.stdout.write(line.subarray(cut));
   }

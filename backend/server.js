@@ -12,7 +12,7 @@ const SessionStore = require('./utils/session-store');
 const { createAuth, isOriginAllowed, rejectUpgrade } = require('./utils/auth');
 const { ConversationStore } = require('./conversations/store');
 const { DeskPool } = require('./conversations/desks');
-const { peerChain } = require('./utils/peer');
+const { peerChain, peerUid } = require('./utils/peer');
 const { StreamParser } = require('./conversations/stream');
 const { peelTrailingBlocks, parseStatus } = require('./conversations/blocks');
 const { Colleague } = require('./conversations/colleague');
@@ -100,6 +100,12 @@ app.get('/health', (req, res) => {
 // that leaves the tree is not caught — notably, an agent can reach the web
 // terminal's tmux server (same user) and run commands from there. The real
 // boundary is running agents as a separate OS user (see the design doc).
+// Agents run as our own user. A caller that belongs to another one (root in
+// `docker exec`, a proxy on this machine) cannot be traced, but is no agent.
+function otherUser(socket) {
+  const uid = peerUid(socket);
+  return uid !== null && process.getuid && uid !== process.getuid();
+}
 const agentProcessGroups = new Set(); // pgid of each running `claude -p` (it leads its own group)
 function localRequestRefusal(req) {
   const a = (req.socket && req.socket.remoteAddress) || '';
@@ -107,7 +113,7 @@ function localRequestRefusal(req) {
   if (!agentProcessGroups.size) return null; // no agent is running: nothing to tell apart
   const chain = peerChain(req.socket);
   if (chain === null) return null;           // no /proc (not Linux): cannot tell, as before
-  if (!chain.length) return 'could not identify the calling process while an agent is running; retry';
+  if (!chain.length) return otherUser(req.socket) ? null : 'could not identify the calling process while an agent is running; retry';
   if (chain.some((p) => agentProcessGroups.has(p.pgrp) || agentProcessGroups.has(p.pid))) return 'not available to agents';
   return null;
 }
@@ -2133,6 +2139,7 @@ async function reconcileSweep() {
   if (!repos.length) return;
 
   for (const repo of repos) {
+    if (team.owner(repo)) continue; // a colleague has it
     try {
       const repoR = await githubGet(`/repos/${repo}`);
       if (!repoR.ok) {
@@ -2279,6 +2286,7 @@ function refuseAgents(req, res, next) {
   if (!ownAddresses().has(a)) return next();
   const chain = peerChain(req.socket);
   if (chain === null) return next(); // no /proc: cannot tell
+  if (!chain.length && otherUser(req.socket)) return next();
   if (!chain.length || chain.some((p) => agentProcessGroups.has(p.pgrp) || agentProcessGroups.has(p.pid))) {
     console.error(`[web] refused ${req.method} ${req.originalUrl} from ${chain.length ? 'an agent turn' : 'an untraceable local process'}`);
     return res.status(403).json({ error: 'not available to agents' });
@@ -2309,13 +2317,14 @@ function memberEnv(m) {
 const team = new Team({
   home: path.join(WORKSPACE_DIR, 'team'),
   stateDir: path.join(RAGENT_STATE_DIR, 'team'),
-  budget: () => Number(process.env.RAGENT_DAILY_BUDGET_USD || fileConfig().daily_budget_usd || 50),
+  budget: () => Number(process.env.RAGENT_DAILY_BUDGET_USD || (fileConfig().daily_budget_usd ?? 50)), // 0: no limit
   github: { ownLogin: process.env.RAGENT_GITHUB_LOGIN || String(fileConfig().github_login || ''), label: ISSUE_LABEL },
   scanMs: Number(process.env.RAGENT_TEAM_SCAN_MS || 5000),
   mailMs: Number(process.env.RAGENT_TEAM_MAIL_MS || 3000),
   memberOptions: {
     bin: claudeBinary(),
-    env: memberEnv, scrub: scrubToken,
+    env: memberEnv, scrub: scrubToken, credentials: ghToken,
+    retryMs: Number(process.env.RAGENT_TEAM_RETRY_MS || 60000),
     backoffMs: Number(process.env.RAGENT_TEAM_BACKOFF_MS || 2000),
     // They act for themselves, never as the operator: like every agent they
     // are kept off the operator's own API.
@@ -2344,7 +2353,7 @@ app.get('/api/team/stream', (req, res) => {
 });
 app.get('/api/team/:id', (req, res) => {
   const m = memberOr404(req, res);
-  if (m) res.json({ member: m.summary(), log: m.log(200).filter((e) => !e.silent), activity: m.activity });
+  if (m) res.json({ member: m.summary(), log: m.shown(200), activity: m.activity });
 });
 app.post('/api/team', (req, res) => {
   try {

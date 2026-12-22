@@ -8,7 +8,8 @@ const fs = require('fs');
 const path = require('path');
 const { summarizeTool } = require('../conversations/stream');
 
-const LOGIN = /not logged in|please run \/login|invalid api key|authentication_error|oauth token (has )?expired|\b401\b/i;
+const LOGIN = /not logged in|please run \/login|invalid api key|authentication_error|oauth token (has )?expired|API Error: 401/i;
+const LOG_MAX = 2 * 1024 * 1024; // past this, the older part of the log is dropped
 const today = () => new Date().toISOString().slice(0, 10);
 
 function readJson(file, fallback) {
@@ -23,9 +24,9 @@ function writeJson(file, value) {
 
 class Member extends EventEmitter {
   // home: the colleague's own directory; stateDir: what Ragent keeps about it.
-  constructor({ id, home, stateDir, bin = 'claude', env = () => process.env, onSpawn, onExit, scrub = (s) => s, backoffMs = 2000 }) {
+  constructor({ id, home, stateDir, bin = 'claude', env = () => process.env, onSpawn, onExit, scrub = (s) => s, backoffMs = 2000, retryMs = 60000, credentials = () => '' }) {
     super();
-    Object.assign(this, { id, home, stateDir, bin, envOf: env, onSpawn, onExit, scrub, backoffMs });
+    Object.assign(this, { id, home, stateDir, bin, envOf: env, onSpawn, onExit, scrub, backoffMs, retryMs, credentials });
     this.stateFile = path.join(stateDir, 'state.json');
     this.logFile = path.join(stateDir, 'log.jsonl');
     // pending: messages handed in and not yet dealt with. They are sent
@@ -35,9 +36,10 @@ class Member extends EventEmitter {
     this.tasks = [];      // sub-agents and commands running in the background
     this.child = null;
     this.failures = 0;
+    this.errors = 0;      // failed turns in a row
     this.wanted = false;  // should it be online?
     this.trouble = null;  // why it is not, for the web view
-    this.seq = this.log(1).reduce((n, e) => Math.max(n, e.seq), 0);
+    this.seq = this.log().reduce((n, e) => Math.max(n, e.seq), 0);
   }
 
   // ── what it is ──────────────────────────────────────────────────────────
@@ -65,23 +67,35 @@ class Member extends EventEmitter {
   }
 
   // ── the record of what was said ─────────────────────────────────────────
-  log(max = 200) {
+  log() {
     let raw = '';
     try { raw = fs.readFileSync(this.logFile, 'utf8'); } catch (_) { return []; }
-    return raw.split('\n').filter(Boolean).slice(-max).map((l) => { try { return JSON.parse(l); } catch (_) { return null; } }).filter(Boolean);
+    return raw.split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l); } catch (_) { return null; } }).filter(Boolean);
+  }
+
+  // What the page shows: the last `max` entries that are meant to be seen.
+  shown(max = 200) {
+    return this.log().filter((e) => !e.silent).slice(-max);
   }
 
   record(kind, text, extra = {}) {
     const e = { seq: ++this.seq, ts: new Date().toISOString(), kind, text: this.scrub(String(text)), ...extra };
-    fs.mkdirSync(this.stateDir, { recursive: true });
-    fs.appendFileSync(this.logFile, JSON.stringify(e) + '\n');
+    // A full disk must not take the server (and the terminal to fix it) down.
+    try {
+      fs.mkdirSync(this.stateDir, { recursive: true });
+      fs.appendFileSync(this.logFile, JSON.stringify(e) + '\n');
+      if (fs.statSync(this.logFile).size > LOG_MAX) {
+        const all = this.log();
+        fs.writeFileSync(this.logFile, all.slice(-Math.ceil(all.length / 2)).map((x) => JSON.stringify(x) + '\n').join(''));
+      }
+    } catch (err) { console.error(`[team] ${this.id}: could not write its log: ${err.message}`); }
     this.emit('change');
     return e;
   }
 
   save(patch = {}) {
     Object.assign(this.state, patch);
-    writeJson(this.stateFile, this.state);
+    try { writeJson(this.stateFile, this.state); } catch (err) { console.error(`[team] ${this.id}: could not save its state: ${err.message}`); }
     this.emit('change');
   }
 
@@ -111,6 +125,7 @@ class Member extends EventEmitter {
 
   _kill() {
     if (!this.child) return;
+    this.stopping = true; // what it reports from now on is about being stopped
     // It leads its own process group: whatever it started goes with it.
     try { process.kill(-this.child.pid, 'SIGTERM'); } catch (_) {}
     const c = this.child;
@@ -119,12 +134,16 @@ class Member extends EventEmitter {
 
   _spawn() {
     this.restartTimer = null;
-    if (!this.state.session) this.save({ session: crypto.randomUUID(), started: false });
+    clearTimeout(this.retryTimer);
+    this.stopping = false;
+    this.interrupted = false;
+    if (!this.state.session) this.save({ session: crypto.randomUUID(), started: false, reported: 0 });
+    this.usedCredentials = this.credentials();
     const args = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--replay-user-messages',
       '--dangerously-skip-permissions', '--name', this.id, this.state.started ? '--resume' : '--session-id', this.state.session];
     const child = spawn(this.bin, args, { cwd: this.home, env: this.envOf(this), detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
     this.child = child;
-    this.cost = 0;      // the CLI reports the total since the process started
+    this.fresh = true; // no result yet from this process
     this.needsLogin = false;
     this.upSince = Date.now();
     let err = '';
@@ -139,7 +158,7 @@ class Member extends EventEmitter {
         const line = buf.slice(0, nl); buf = buf.slice(nl + 1);
         let m = null;
         try { m = JSON.parse(line); } catch (_) { err = (err + line + '\n').slice(-2000); }
-        if (m) this._event(m);
+        try { if (m) this._event(m); } catch (e) { console.error(`[team] ${this.id}: ${e.stack}`); }
       }
     });
     child.stderr.on('data', (d) => { err = (err + d).slice(-2000); });
@@ -152,6 +171,9 @@ class Member extends EventEmitter {
       this._exited(code, err);
     };
     child.on('error', (e) => { err += e.message; exited(null); });
+    // Whatever it had started goes with it: an orphan would run on beside
+    // the next process, and would no longer be known as a colleague's.
+    child.on('exit', () => { try { process.kill(-child.pid, 'SIGKILL'); } catch (_) {} });
     child.on('close', exited);
     if (child.pid && this.onSpawn) this.onSpawn(child.pid);
     setTimeout(() => { if (this.child === child && this.trouble && !this.needsLogin) { this.trouble = null; this.emit('change'); } }, 15000).unref();
@@ -162,7 +184,7 @@ class Member extends EventEmitter {
       const again = this.state.pending.map((m) => m.text);
       const text = `[ragent] You were restarted in the middle of your work. Your conversation, memory and reminders are kept; sub-agents and background commands that were running are gone. Check where things stand and carry on.${again.length ? `\n\nNot dealt with yet (you may have seen it):\n\n${again.join('\n\n')}` : ''}`;
       this.save({ pending: [{ text }], working: false, lostTasks: false });
-    } else if (this.state.working || this.state.lostTasks) this.save({ working: false, lostTasks: false });
+    } else this.save({ pending: this.state.pending.map((m) => ({ text: m.text })), working: false, lostTasks: false });
     for (const m of this.state.pending) this._write(m);
     this.emit('change');
   }
@@ -174,7 +196,7 @@ class Member extends EventEmitter {
     const said = err.trim();
     // The session it was to resume is gone, or was created just before a crash.
     if (/no conversation found/i.test(said)) {
-      this.save({ session: null, started: false });
+      this.save({ session: null, started: false, reported: 0 });
       this.record('notice', 'Its earlier session could not be found, so it starts a new one. Its memory and files are kept.');
     } else if (/already in use/i.test(said)) this.save({ started: true });
     if (Date.now() - this.upSince > 10 * 60000) this.failures = 0;
@@ -199,7 +221,7 @@ class Member extends EventEmitter {
   }
 
   interrupt() {
-    if (!this.child) return false;
+    if (!this.child || !this.state.working) return false;
     this.child.stdin.write(JSON.stringify({ type: 'control_request', request_id: crypto.randomUUID(), request: { subtype: 'interrupt' } }) + '\n');
     this.interrupted = true;
     return true;
@@ -210,23 +232,34 @@ class Member extends EventEmitter {
     if (m.type === 'system' && m.subtype === 'init' && !this.state.started) this.save({ started: true });
     if (m.type === 'system' && m.subtype === 'background_tasks_changed') {
       this.tasks = (m.tasks || []).map((t) => String(t.description || t.task_type || 'task').slice(0, 120));
-      this.save({ lostTasks: this.tasks.length > 0 });
+      // Being stopped, it ends its tasks and reports none: they are lost all the same.
+      if (!this.stopping) this.save({ lostTasks: this.tasks.length > 0 });
     }
     if (m.type === 'user' && m.isReplay) this._taken(m);
     if (m.type === 'assistant' && m.message && Array.isArray(m.message.content)) this._doing(m);
     if (m.type === 'result') this._result(m);
   }
 
-  // The CLI hands our message to the model (possibly in the middle of a turn).
+  // The CLI hands our messages to the model (possibly in the middle of a
+  // turn). Several that were waiting come as one, joined by newlines.
   _taken(m) {
     const c = m.message && m.message.content;
-    const text = typeof c === 'string' ? c : (c || []).map((p) => p.text || '').join('');
-    const p = this.state.pending.find((x) => !x.taken && x.text === text) || this.state.pending.find((x) => !x.taken);
-    if (p) { p.taken = true; this.save({ working: true }); }
+    let text = typeof c === 'string' ? c : (c || []).map((p) => p.text || '').join('\n');
+    const waiting = this.state.pending.filter((x) => !x.taken && !x.failed);
+    let any = false;
+    for (const p of waiting) {
+      if (!text.startsWith(p.text)) continue;
+      p.taken = any = true;
+      text = text.slice(p.text.length).replace(/^\n+/, '');
+      if (!text) break;
+    }
+    if (!any && waiting[0]) waiting[0].taken = true;
+    if (waiting.length) this.save({ working: true });
   }
 
   _doing(m) {
-    if (!this.state.working) { this.activity = []; this.save({ working: true }); }
+    // A sub-agent in the background does not make its colleague busy.
+    if (!m.parent_tool_use_id && !this.state.working) { this.activity = []; this.save({ working: true }); }
     for (const part of m.message.content) {
       if (part.type === 'tool_use') {
         const i = part.input || {};
@@ -245,28 +278,55 @@ class Member extends EventEmitter {
   }
 
   _result(m) {
+    // The CLI reports a running total. A resumed session goes on from its
+    // earlier total, or from zero if that was not saved (a hard kill).
     const total = Number(m.total_cost_usd) || 0;
-    const spent = Math.max(0, total - this.cost);
-    this.cost = total;
-    const spend = { day: today(), usd: this.spentToday() + spent };
-    this.save({ working: false, spend, pending: this.state.pending.filter((p) => !p.taken) });
+    const before = this.state.reported || 0;
+    const spent = this.fresh && total < before ? total : Math.max(0, total - before);
+    this.fresh = false;
     const text = String(m.result || '').trim();
-    if (LOGIN.test(text) && text.length < 400) {
-      this.needsLogin = true;
-      this.trouble = 'Claude Code is not logged in';
-      this.record('notice', 'Claude Code is not logged in here. Open the terminal, run `claude` and log in (or set CLAUDE_API_KEY), then write to me again.');
-    } else if (this.interrupted) {
-      this.interrupted = false;
-      this.record('notice', 'Stopped. It is waiting for you.');
-    } else if (m.is_error) {
-      this.trouble = this.scrub(text || m.subtype || 'error').slice(0, 300);
-      this.record('notice', `This turn failed: ${this.trouble}`);
+    const stopped = this.interrupted && (m.is_error || !text);
+    const login = LOGIN.test(text) && (m.is_error || text.length < 100);
+    const failed = !stopped && (m.is_error || login);
+    this.interrupted = false;
+    // Dealt with; or, if the turn failed, to be handed in again.
+    const pending = failed ? this.state.pending.map((p) => (p.taken ? { text: p.text, failed: true } : p)) : this.state.pending.filter((p) => !p.taken);
+    this.save({ working: false, pending, reported: total, spend: { day: today(), usd: this.spentToday() + spent } });
+    if (stopped) this.record('notice', 'Stopped. It is waiting for you.');
+    else if (failed) {
+      const was = this.trouble;
+      this.needsLogin = login;
+      this.trouble = login ? 'Claude Code is not logged in' : this.scrub(text || m.subtype || 'error').slice(0, 300);
+      if (this.trouble !== was) {
+        this.record('notice', login
+          ? 'Claude Code is not logged in here. Open the terminal, run `claude` and log in (or set CLAUDE_API_KEY), then write to me again. What reached me meanwhile is kept.'
+          : `This turn failed: ${this.trouble}\nIt is tried again by itself.`);
+      }
+      if (!login) this._retryLater();
     } else {
       this.trouble = null;
       this.failures = 0;
+      this.errors = 0;
       if (text) this.record('said', text.replace(/^\[silent\]\s*/i, ''), /^\[silent\]/i.test(text) ? { silent: true } : {});
+      this._retry(); // it works again: what had failed goes in now
     }
-    if (spent) this.emit('spent');
+    if (spent) this.emit('spent', spent);
+  }
+
+  _retry() {
+    clearTimeout(this.retryTimer);
+    if (!this.child || this.stopping) return;
+    const again = this.state.pending.filter((p) => p.failed);
+    if (!again.length) return;
+    for (const p of again) p.failed = false;
+    this.save();
+    for (const p of again) this._write(p);
+  }
+
+  _retryLater() {
+    clearTimeout(this.retryTimer);
+    this.retryTimer = setTimeout(() => this._retry(), Math.min(this.retryMs * 2 ** this.errors++, 30 * 60000));
+    this.retryTimer.unref();
   }
 }
 
