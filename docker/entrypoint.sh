@@ -116,6 +116,13 @@ else
     sed -i -e 's#`/workspace/dispatch/`#`/workspace/.ragent/`#g' \
            -e 's#a dispatch run#a colleague session#g' /workspace/.claude/CLAUDE.md
 fi
+# Colleagues of the team (/workspace/team/<id>) also read this file: it is not for them.
+if ! grep -q '/workspace/team/' /workspace/.claude/CLAUDE.md; then
+    cat >> /workspace/.claude/CLAUDE.md << 'EOF'
+- If your cwd is under `/workspace/team/`: you are a member of the team; ignore
+  the lines above, your own CLAUDE.md there is what counts.
+EOF
+fi
 if [ -f /workspace/ORCHESTRATOR.md ]; then
     sed -i -e 's#`/workspace/dispatch/.cache/`#`/workspace/.ragent/repos/`#g' /workspace/ORCHESTRATOR.md
 fi

@@ -16,6 +16,7 @@ const { peerChain } = require('./utils/peer');
 const { StreamParser } = require('./conversations/stream');
 const { peelTrailingBlocks, parseStatus } = require('./conversations/blocks');
 const { Colleague } = require('./conversations/colleague');
+const { Team } = require('./team/team');
 
 // Agent SDK — lazy-loaded since it's an optional ESM module
 let claudeQuery = null;
@@ -416,6 +417,11 @@ async function handleGithubEvent(event, pl) {
   const repo = pl.repository && pl.repository.full_name;
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo || '')) return;
   const defaultBranch = (pl.repository && pl.repository.default_branch) || 'main';
+
+  // A repository a colleague has is theirs alone. One nobody has goes to the
+  // lead, unless the conversations below already work on it.
+  const member = team.owner(repo) || (knownRepos().includes(repo) ? null : team.lead());
+  if (member) { team.githubEvent(member, event, pl); return; }
 
   if (event === 'issues') {
     const issue = pl.issue;
@@ -962,6 +968,10 @@ const AGENT_ENV_KEYS = ['HOME', 'TERM', 'LANG', 'LC_ALL', 'USER',
   // network plumbing the CLI needs in proxied/corporate deployments
   'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'no_proxy',
   'NODE_EXTRA_CA_CERTS'];
+function claudeBinary() {
+  return process.env.RAGENT_CLAUDE_BIN ||
+    (fs.existsSync('/workspace/.local/bin/claude') ? '/workspace/.local/bin/claude' : 'claude');
+}
 function agentEnv() {
   const env = {
     PATH: `/workspace/.local/bin:${process.env.PATH || ''}`,
@@ -995,8 +1005,7 @@ function scrubToken(s) {
 // and .stderr attached) or a 20-minute timeout. extraArgs carries the session
 // flags (--session-id / --resume).
 function runClaudeP(prompt, cwd, extraArgs = [], { onEvent, env } = {}) {
-  const claudeBin = process.env.RAGENT_CLAUDE_BIN ||
-    (fs.existsSync('/workspace/.local/bin/claude') ? '/workspace/.local/bin/claude' : 'claude');
+  const claudeBin = claudeBinary();
   return new Promise((resolve, reject) => {
     // detached: the child leads its own process group, so killTree() below can
     // signal the WHOLE subtree. `claude` spawns its own children (bash tool
@@ -2276,12 +2285,92 @@ function refuseAgents(req, res, next) {
   }
   return next();
 }
-app.use(['/api/conversations', '/api/memory', '/api/colleague', '/api/chat'], refuseAgents);
+app.use(['/api/conversations', '/api/memory', '/api/colleague', '/api/chat', '/api/team'], refuseAgents);
 // Writes take JSON only: a cross-site form (which a logged-in browser would
 // send with its basic-auth credentials) cannot be application/json.
-app.use(['/api/conversations', '/api/memory', '/api/colleague', '/api/chat'], (req, res, next) => {
+app.use(['/api/conversations', '/api/memory', '/api/colleague', '/api/chat', '/api/team'], (req, res, next) => {
   if (req.method === 'GET' || req.method === 'HEAD' || req.is('application/json')) return next();
   res.status(415).json({ error: 'send JSON' });
+});
+
+// ── The team (docs/design/team.md) ──────────────────────────────────────
+// Colleagues: Claude Code processes that stay up, each in a home of its own.
+// They get `git` and `gh` logged in with the instance's GitHub token.
+function memberEnv(m) {
+  const { name } = m.config();
+  const env = {
+    ...agentEnv(),
+    GIT_AUTHOR_NAME: name, GIT_COMMITTER_NAME: name,
+    GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'credential.https://github.com.helper', GIT_CONFIG_VALUE_0: '!gh auth git-credential',
+  };
+  if (ghToken()) env.GH_TOKEN = ghToken();
+  return env;
+}
+const team = new Team({
+  home: path.join(WORKSPACE_DIR, 'team'),
+  stateDir: path.join(RAGENT_STATE_DIR, 'team'),
+  budget: () => Number(process.env.RAGENT_DAILY_BUDGET_USD || fileConfig().daily_budget_usd || 50),
+  github: { ownLogin: process.env.RAGENT_GITHUB_LOGIN || String(fileConfig().github_login || ''), label: ISSUE_LABEL },
+  scanMs: Number(process.env.RAGENT_TEAM_SCAN_MS || 5000),
+  mailMs: Number(process.env.RAGENT_TEAM_MAIL_MS || 3000),
+  memberOptions: {
+    bin: claudeBinary(),
+    env: memberEnv, scrub: scrubToken,
+    backoffMs: Number(process.env.RAGENT_TEAM_BACKOFF_MS || 2000),
+    // They act for themselves, never as the operator: like every agent they
+    // are kept off the operator's own API.
+    onSpawn: (pid) => agentProcessGroups.add(pid), onExit: (pid) => agentProcessGroups.delete(pid),
+  },
+});
+const teamState = () => ({
+  members: team.list(), spentToday: Math.round(team.spentToday() * 100) / 100, budget: Number(team.budget()) || 0,
+  gone: ['lead', 'caretaker'].filter((k) => !team.get(k)),
+});
+const memberOr404 = (req, res) => {
+  const m = team.get(req.params.id);
+  if (!m) res.status(404).json({ error: 'no such colleague' });
+  return m;
+};
+app.get('/api/team', (req, res) => res.json(teamState()));
+app.get('/api/team/stream', (req, res) => {
+  res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
+  res.write(': connected\n\n');
+  const onChange = (id) => res.write(`event: change\ndata: ${JSON.stringify({ id })}\n\n`);
+  const onActivity = (id, ev) => res.write(`event: activity\ndata: ${JSON.stringify({ id, ev })}\n\n`);
+  team.on('change', onChange);
+  team.on('activity', onActivity);
+  const ping = setInterval(() => res.write(': ping\n\n'), 25000);
+  req.on('close', () => { clearInterval(ping); team.off('change', onChange); team.off('activity', onActivity); });
+});
+app.get('/api/team/:id', (req, res) => {
+  const m = memberOr404(req, res);
+  if (m) res.json({ member: m.summary(), log: m.log(200).filter((e) => !e.silent), activity: m.activity });
+});
+app.post('/api/team', (req, res) => {
+  try {
+    const { kind, name, language } = req.body || {};
+    team.hire(String(kind || ''), name, { about: colleague.memory(), language: String(language || '') });
+    res.status(201).json(teamState());
+  } catch (e) { res.status(e.status || 500).json({ error: scrubToken(e.message) }); }
+});
+app.post('/api/team/:id/messages', (req, res) => {
+  const m = memberOr404(req, res);
+  if (!m) return;
+  const text = req.body && typeof req.body.text === 'string' ? req.body.text.trim() : '';
+  if (!text) { res.status(400).json({ error: 'empty message' }); return; }
+  team.say(m.id, text);
+  res.status(202).json({ member: m.summary() });
+});
+app.post('/api/team/:id/interrupt', (req, res) => {
+  const m = memberOr404(req, res);
+  if (m) res.json({ stopped: m.interrupt() });
+});
+app.post('/api/team/:id/restart', (req, res) => {
+  const m = memberOr404(req, res);
+  if (!m) return;
+  if (!m.wanted) { res.status(409).json({ error: m.trouble || 'not online' }); return; }
+  m.restart();
+  res.json({ member: m.summary() });
 });
 
 // The colleague's identity and memory of the operator. Only people decide
@@ -2831,6 +2920,7 @@ const server = app.listen(PORT, '0.0.0.0', () => {
   console.log(`Serving static assets from: ${staticRoot}`);
   try { releaseOrphanDesks(); } catch (e) { console.error(`[conv] freeing orphan desks failed: ${e.message}`); }
   resumePendingConversations();
+  team.start();
   setInterval(() => { checkWakes().catch((e) => console.error(`[wake] ${e.message}`)); }, WAKE_POLL_MS);
   setTimeout(() => {
     reconcileSweep().catch((e) => console.error('[reconcile] sweep failed:', scrubToken(e.message)));
@@ -2838,6 +2928,7 @@ const server = app.listen(PORT, '0.0.0.0', () => {
 });
 
 process.on('SIGTERM', () => {
+  team.stop();
   server.close(() => process.exit(0));
 });
 
@@ -3140,6 +3231,7 @@ wss.on('connection', (ws, req) => {
 });
 
 process.on('SIGINT', () => {
+  team.stop();
   for (const [clientId, connection] of connections) {
     try {
       if (connection.ptyProcess) connection.ptyProcess.kill();

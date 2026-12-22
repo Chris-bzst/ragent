@@ -1,5 +1,7 @@
 # Ragent 设计：编排 agent + worker
 
+> 已被 [`team.md`](team.md) 取代。这里描述的部分在新的跑稳之前仍在运行。
+
 > 状态：草案 · 2026-12-18
 > 这一页取代 [engineer-colleague.md](engineer-colleague.md) 里“用户管理对话”的使用模型。那边做好的对话引擎（会话续接、工位、推送开 PR、实时进展）原样保留，作为这里的 worker。
 
