@@ -143,6 +143,7 @@ class Team extends EventEmitter {
       setTimeout(() => this.handIn(m.id), this.mailMs);
     }
     this.mail.get(m.id).push(text);
+    if (this.closed) this.handIn(m.id); // no later to wait for
   }
 
   handIn(id) {

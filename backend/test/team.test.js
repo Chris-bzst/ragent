@@ -203,6 +203,23 @@ test('a colleague joins, talks, and stays the same one across crashes and restar
     assert.ok(w.got('lead').every((x) => (x.match(/You were restarted/g) || []).length <= 1), 'nothing piles up');
   });
 
+  await t.test('told of a restart even if the first turn after it fails; a path is not a command', async () => {
+    await srv.tell('lead', 'TASK');
+    await waitFor(async () => (await srv.team()).members[0].status === 'background', 'background');
+    fs.writeFileSync(path.join(w.home, 'live-logged-out'), '');
+    let n = w.got('lead').length;
+    await srv.req('POST', '/api/team/lead/restart', {});
+    await waitFor(() => w.got('lead').length > n && !w.state('lead').working, 'told, but not heard');
+    await srv.tell('lead', '/workspace/app crashes SAY:looked');
+    await waitFor(() => w.state('lead').pending.some((p) => p.failed && /crashes/.test(p.text)), 'not heard either');
+    fs.rmSync(path.join(w.home, 'live-logged-out'));
+    n = w.got('lead').length;
+    await srv.tell('lead', 'logged in');
+    await waitFor(async () => (await srv.said('lead')).includes('looked'), 'the message with a path');
+    assert.ok(w.got('lead').slice(n).some((x) => /You were restarted/.test(x)), 'and the restart');
+    await waitFor(() => !w.state('lead').pending.length && !w.state('lead').working, 'done');
+  });
+
   await t.test('a turn of its own that fails is taken up again', async () => {
     const n = w.got('lead').length;
     await srv.tell('lead', 'SELF');
@@ -325,6 +342,7 @@ test('the team: joining by directory, talking, mail, budget', async (t) => {
     const dev = (await srv.team()).members.find((m) => m.id === 'dev');
     assert.deepStrictEqual([dev.name, dev.repos], ['Dev', ['o/app']]);
     assert.match(dev.trouble, /member\.json cannot be read/);
+    assert.deepStrictEqual(w.state('dev').config, { name: 'Dev', repos: ['o/app'] }, 'also after a restart');
     fs.writeFileSync(f, '{ "name": "Dev", "repos": ["o/app"] }');
     assert.strictEqual((await srv.team()).members.find((m) => m.id === 'dev').trouble, null);
   });
@@ -392,12 +410,23 @@ test('settings are read as they are now; mail survives a redeploy; without a lea
   const probe = { repo: 'o/old', branch: 'x', pr_number: 3, findings: [], summary: 'broken' };
   const p = await srv.req('POST', '/api/probe', probe, { 'x-probe-signature-256': 'sha256=' + crypto.createHmac('sha256', 'p').update(JSON.stringify(probe)).digest('hex') });
   assert.deepStrictEqual([p.status, p.body.colleague], [202, 'dev']);
+  assert.ok(w.state('dev').pending.some((x) => /PR #3/.test(x.text)) || w.got('dev').some((x) => /PR #3/.test(x)), 'kept before it was accepted');
+  const bad = { ...probe, findings: [null] };
+  assert.strictEqual((await srv.req('POST', '/api/probe', bad, { 'x-probe-signature-256': 'sha256=' + crypto.createHmac('sha256', 'p').update(JSON.stringify(bad)).digest('hex') })).status, 500);
+  assert.strictEqual((await srv.req('GET', '/health')).status, 200, 'still up');
+  // What the older engine had not dealt with goes along.
+  const [left] = (await srv.req('GET', '/api/conversations')).body.conversations.filter((c) => c.repo === 'o/new');
+  const metaFile = path.join(w.ws, '.ragent', 'conversations', left.id, 'meta.json');
+  await waitFor(() => JSON.parse(fs.readFileSync(metaFile, 'utf8')).status !== 'running', 'its turn is over');
+  fs.writeFileSync(metaFile, JSON.stringify({ ...JSON.parse(fs.readFileSync(metaFile, 'utf8')), processedSeq: 0, failures: 0, status: 'idle' }));
+  w.member('dev', { name: 'Dev', repos: ['o/mine', 'o/old', 'o/new'] });
 
   await srv.hook('issues', { action: 'closed', repository: { full_name: 'o/mine' }, sender: { login: 'chris' }, issue: { number: 1, title: 'T' } });
   await sleep(150);
   await srv.kill('SIGTERM');
   srv = await boot(w, env);
-  await waitFor(() => w.got('dev').some((x) => /o\/mine#1 "T" was closed/.test(x) && /o\/old: Probe .* PR #3/.test(x)), 'the event was kept');
+  await waitFor(() => w.got('dev').some((x) => /o\/mine#1 "T" was closed/.test(x) ) , 'the event was kept');
+  await waitFor(() => w.got('dev').some((x) => /Left over from an earlier conversation on o\/new#7.*now yours:\nchris: /s.test(x)), 'what was left over');
   // Going down while someone works: nobody is brought back.
   await srv.tell('dev', 'SLEEP:4000 COST:1');
   await waitFor(() => w.state('dev').working, 'working');

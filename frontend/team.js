@@ -111,8 +111,9 @@
     ...(m.status === 'working' ? [el('button', { onclick: act('interrupt') }, 'Stop')] : []),
     ...(m.status !== 'offline' ? [el('button', { title: 'Conversation, memory and reminders are kept', onclick: act('restart') }, 'Restart')] : [])]);
     const log = $('#log');
-    const atEnd = log.scrollHeight - log.scrollTop - log.clientHeight < 80 || log.dataset.id !== m.id;
-    if (log.dataset.id !== m.id) { log.dataset.id = m.id; log.last = 0; log.replaceChildren(el('div', { class: 'doing' })); }
+    const atEnd = log.scrollHeight - log.scrollTop - log.clientHeight < 80 || log.dataset.id !== m.mark;
+    if (log.dataset.id !== m.mark) { log.dataset.id = m.mark; // someone else, perhaps under the same id
+      log.last = 0; log.replaceChildren(el('div', { class: 'doing' })); }
     const now = log.lastElementChild; // what they are doing stays last
     const fresh = d.log.filter((e) => e.seq > log.last);
     for (const e of fresh) { now.before(entry(e)); log.last = e.seq; }

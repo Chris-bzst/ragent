@@ -369,13 +369,14 @@ app.post(['/api/probe', '/api/dispatch'], express.raw({ type: '*/*', limit: '2mb
     return res.status(400).json({ error: 'malformed payload (repo/branch/pr_number)' });
   }
 
-  const member = team.owner(p.repo);
-  if (member) {
-    team.post(member, p.kind === 'implement' ? `Probe (the acceptance agent) asks for issue ${p.repo}#${p.issue_number} to be implemented: ${p.title || ''}`
-      : p.kind === 'converse' ? `Probe (the acceptance agent) on ${p.repo}#${p.issue_number}: ${p.request || ''}` : `${p.repo}: ${formatFindings(p)}`);
-    return res.status(202).json({ accepted: true, status: 'queued', colleague: member.id });
-  }
   try {
+    const member = team.owner(p.repo);
+    if (member) {
+      team.post(member, p.kind === 'implement' ? `Probe (the acceptance agent) asks for issue ${p.repo}#${p.issue_number} to be implemented, starting from the branch ${p.base_branch}: ${p.title || ''}\n${p.body || ''}`
+        : p.kind === 'converse' ? `Probe (the acceptance agent) on ${p.repo}#${p.issue_number}: ${p.request || ''}` : `${p.repo}: ${formatFindings(p)}`);
+      team.handIn(member.id); // on disk before we say it is accepted
+      return res.status(202).json({ accepted: true, status: 'queued', colleague: member.id });
+    }
     const from = { type: 'agent', login: 'probe' };
     let conv;
     if (p.kind === 'implement' || p.kind === 'converse') {
@@ -915,11 +916,26 @@ const queuedIds = new Set();
 const runningIds = new Set();
 const activeRepos = new Set();
 
+// A conversation whose repository a colleague has now rests; what it had
+// not dealt with yet goes to them.
+function handedOver(id) {
+  const c = conversations.get(id);
+  const m = c && c.repo && team.owner(c.repo);
+  if (!m) return false;
+  const left = conversations.messages(id, { afterSeq: c.processedSeq }).filter((x) => x.from && x.from.type !== 'colleague' && x.from.type !== 'system');
+  if (left.length) {
+    team.post(m, `Left over from an earlier conversation on ${c.repo}${c.issueNumber || c.prNumber ? `#${c.issueNumber || c.prNumber}` : ''}${c.branch ? ` (branch ${c.branch})` : ''}, now yours:\n${left.map((x) => `${x.from.login || 'someone'}: ${x.text}`).join('\n')}`);
+    team.handIn(m.id);
+  }
+  if (c.lastInboundSeq > c.processedSeq || c.status === 'running') conversations.update(id, { processedSeq: c.lastInboundSeq, status: c.status === 'closed' ? 'closed' : 'idle' });
+  console.error(`[conv] ${id} rests: ${c.repo} is ${m.id}'s now`);
+  return true;
+}
+
 function scheduleConversation(id) {
   // A running conversation re-checks for new messages when its turn ends.
   if (queuedIds.has(id) || runningIds.has(id)) return;
-  const { repo } = conversations.get(id) || {};
-  if (repo && team.owner(repo)) { console.error(`[conv] ${id} rests: ${repo} is a colleague's now`); return; }
+  if (handedOver(id)) return;
   queuedIds.add(id);
   runQueue.push(id);
   conversations.emit('change', id);
@@ -939,7 +955,7 @@ function pumpConversations() {
   while (i < runQueue.length) {
     const id = runQueue[i];
     const conv = conversations.get(id);
-    if (!conv) { runQueue.splice(i, 1); queuedIds.delete(id); continue; }
+    if (!conv || handedOver(id)) { runQueue.splice(i, 1); queuedIds.delete(id); continue; }
     // The orchestrator only decides and directs, in short turns: it never
     // waits for a worker slot, so the operator always gets an answer.
     const isOrch = conv.kind === 'orchestrator';
