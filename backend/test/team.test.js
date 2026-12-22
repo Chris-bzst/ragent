@@ -1,0 +1,462 @@
+const test = require('node:test');
+const assert = require('node:assert');
+const { spawn } = require('child_process');
+const crypto = require('crypto');
+const fs = require('fs');
+const http = require('http');
+const net = require('net');
+const os = require('os');
+const path = require('path');
+const { describe: describeEvent } = require('../team/github');
+
+const STUB = path.join(__dirname, 'fixtures', 'claude-live-stub.js');
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function waitFor(fn, what, timeout = 10000) {
+  const end = Date.now() + timeout;
+  for (;;) {
+    let v; try { v = await fn(); } catch (_) { v = false; }
+    if (v) return v;
+    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+    await sleep(40);
+  }
+}
+const freePort = () => new Promise((r) => { const s = net.createServer().listen(0, () => { const { port } = s.address(); s.close(() => r(port)); }); });
+
+function world() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ragent-team-'));
+  const w = { root, ws: path.join(root, 'ws'), home: path.join(root, 'home') };
+  fs.mkdirSync(w.ws); fs.mkdirSync(w.home);
+  w.calls = () => { try { return fs.readFileSync(path.join(w.home, 'live-calls.jsonl'), 'utf8').split('\n').filter(Boolean).map(JSON.parse); } catch (_) { return []; } };
+  w.got = (id) => w.calls().filter((c) => c.name === id && c.got).map((c) => c.got);
+  w.starts = (id) => w.calls().filter((c) => c.name === id && c.start);
+  w.state = (id) => JSON.parse(fs.readFileSync(path.join(w.ws, '.ragent', 'team', id, 'state.json'), 'utf8'));
+  w.member = (id, cfg = {}) => {
+    const d = path.join(w.ws, 'team', id);
+    fs.mkdirSync(d, { recursive: true });
+    fs.writeFileSync(path.join(d, 'member.json'), JSON.stringify(cfg));
+    fs.writeFileSync(path.join(d, 'CLAUDE.md'), `# ${id}`);
+  };
+  return w;
+}
+async function boot(w, extra = {}) {
+  const port = await freePort();
+  const proc = spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], {
+    stdio: ['ignore', 'ignore', 'pipe'],
+    env: { PATH: process.env.PATH, HOME: w.home, PORT: String(port), WORKSPACE_DIR: w.ws, SESSION_STORE_PATH: path.join(w.ws, 'sessions'), RAGENT_RECONCILE: '0',
+      RAGENT_CLAUDE_BIN: STUB, GITHUB_WEBHOOK_SECRET: 's', RAGENT_GITHUB_TOKEN: 'tok-123456', GITHUB_API_URL: 'http://127.0.0.1:9',
+      RAGENT_TEAM_SCAN_MS: '150', RAGENT_TEAM_MAIL_MS: '150', RAGENT_TEAM_BACKOFF_MS: '100', RAGENT_TEAM_RETRY_MS: '200', ...extra },
+  });
+  let err = ''; proc.stderr.on('data', (d) => { err += d; });
+  const req = (method, url, body, headers = {}) => new Promise((resolve, reject) => {
+    const data = body ? JSON.stringify(body) : null;
+    const r = http.request({ host: '127.0.0.1', port, path: url, method, headers: { ...(data ? { 'content-type': 'application/json' } : {}), ...headers } }, (res) => {
+      let b = ''; res.setEncoding('utf8'); res.on('data', (c) => (b += c)); res.on('end', () => { let j = {}; try { j = JSON.parse(b); } catch (_) {} resolve({ status: res.statusCode, body: j }); });
+    });
+    r.on('error', reject); r.end(data || undefined);
+  });
+  await waitFor(async () => (await req('GET', '/health')).status === 200, `server up (${err})`);
+  const srv = {
+    req, port, err: () => err,
+    kill: (sig = 'SIGKILL') => new Promise((r) => { if (proc.exitCode !== null || proc.signalCode) return r(); proc.once('exit', r); proc.kill(sig); setTimeout(() => proc.kill('SIGKILL'), 1500).unref(); return undefined; }),
+    team: async () => (await req('GET', '/api/team')).body,
+    log: async (id) => (await req('GET', `/api/team/${id}`)).body.log,
+    said: async (id) => (await srv.log(id)).filter((e) => e.kind === 'said').map((e) => e.text),
+    tell: (id, text) => req('POST', `/api/team/${id}/messages`, { text }),
+    hook: (event, payload) => req('POST', '/webhooks/github', payload, { 'x-github-event': event, 'x-hub-signature-256': 'sha256=' + crypto.createHmac('sha256', 's').update(JSON.stringify(payload)).digest('hex') }),
+  };
+  return srv;
+}
+
+test('a colleague joins, talks, and stays the same one across crashes and restarts', async (t) => {
+  const w = world();
+  let srv = await boot(w);
+  t.after(() => srv.kill());
+
+  await t.test('hired from the page: a home, a charter with its name, and a first message', async () => {
+    assert.deepStrictEqual((await srv.team()).gone, ['lead', 'caretaker']);
+    assert.strictEqual((await srv.req('POST', '/api/team', { kind: 'lead', name: ' ' })).status, 400);
+    assert.strictEqual((await srv.req('POST', '/api/team', { kind: '../x', name: 'A' })).status, 400);
+    assert.strictEqual((await srv.req('POST', '/api/team', { kind: 'lead', name: '小林', language: 'zh-CN' })).status, 201);
+    const md = fs.readFileSync(path.join(w.ws, 'team', 'lead', 'CLAUDE.md'), 'utf8');
+    assert.match(md, /^# You are 小林\n/);
+    assert.ok(!md.includes('{{'));
+    await waitFor(() => /You have just joined.*browser is set to zh-CN/.test(w.got('lead')[0]), 'first message');
+    assert.strictEqual((await srv.req('POST', '/api/team', { kind: 'lead', name: 'B' })).status, 409);
+    const [m] = (await srv.team()).members;
+    assert.deepStrictEqual([m.name, m.lead], ['小林', true]);
+    assert.strictEqual(w.starts('lead')[0].cwd, path.join(w.ws, 'team', 'lead'));
+  });
+
+  await t.test('says what it says, whole characters and no token; [silent] is not shown', async () => {
+    await srv.tell('lead', 'SAY:你好，做完了');
+    await waitFor(async () => (await srv.said('lead')).includes('你好，做完了'), 'reply');
+    await srv.tell('lead', 'ENV:GH_TOKEN');
+    await waitFor(async () => (await srv.said('lead')).some((x) => x === 'GH_TOKEN=***'), 'it has the token, the page does not');
+    await srv.tell('lead', 'ENV:GIT_AUTHOR_NAME');
+    await waitFor(async () => (await srv.said('lead')).includes('GIT_AUTHOR_NAME=小林'), 'commits under its name');
+    await srv.tell('lead', 'SAY:[silent]~nothing');
+    await waitFor(() => !w.state('lead').pending.length && !w.state('lead').working, 'done');
+    await srv.tell('lead', 'SAY:last');
+    await waitFor(async () => (await srv.said('lead')).includes('last'), 'last');
+    assert.ok(!(await srv.said('lead')).some((x) => /nothing/.test(x)));
+  });
+
+  await t.test('can be stopped in the middle, and goes on listening', async () => {
+    await srv.tell('lead', 'SLEEP:8000 long');
+    await waitFor(async () => (await srv.team()).members[0].status === 'working', 'working');
+    assert.strictEqual((await srv.req('POST', '/api/team/lead/interrupt', {})).body.stopped, true);
+    await waitFor(async () => (await srv.log('lead')).some((e) => e.kind === 'notice' && /Stopped/.test(e.text)), 'stopped');
+    await srv.tell('lead', 'SAY:still-here');
+    await waitFor(async () => (await srv.said('lead')).includes('still-here'), 'answers', 3000);
+  });
+
+  await t.test('a crash in the middle: same session, told so, and gets the message again', async () => {
+    const session = w.state('lead').session;
+    const n = w.starts('lead').length;
+    process.kill(w.starts('lead').pop().pid, 0);
+    await srv.tell('lead', 'SLEEP:3000 SAY:survived');
+    await waitFor(() => w.got('lead').some((x) => /survived/.test(x)), 'taken');
+    process.kill(w.starts('lead').pop().pid, 'SIGKILL');
+    await waitFor(() => w.starts('lead').length === n + 1, 'back');
+    assert.deepStrictEqual(w.starts('lead').pop().start.slice(-2), ['--resume', session]);
+    await waitFor(async () => (await srv.said('lead')).includes('survived'), 'did it after all');
+    assert.match(w.got('lead').slice(-2)[0], /^\[ragent\] You were restarted in the middle.*handed to you again/s);
+  });
+
+  await t.test('a redeploy: what was running in the background is reported lost; idle colleagues are not bothered', async () => {
+    await srv.tell('lead', 'TASK SAY:started');
+    await waitFor(async () => (await srv.team()).members[0].status === 'background', 'background');
+    await srv.kill('SIGTERM');
+    let n = w.got('lead').length;
+    srv = await boot(w);
+    await waitFor(() => w.got('lead').length === n + 1, 'told');
+    assert.match(w.got('lead').pop(), /sub-agents and background commands that were running are gone/);
+    await waitFor(async () => (await srv.team()).members[0].status === 'idle', 'idle');
+    await srv.kill('SIGTERM');
+    n = w.got('lead').length;
+    srv = await boot(w);
+    await waitFor(async () => (await srv.team()).members[0].status === 'idle', 'idle again');
+    await sleep(400);
+    assert.strictEqual(w.got('lead').length, n);
+    assert.ok((await srv.said('lead')).includes('survived'), 'the page still shows what was said');
+  });
+
+  await t.test('a message sent while it is down is not lost', async () => {
+    fs.writeFileSync(path.join(w.home, 'live-die'), 'boom\n');
+    process.kill(w.starts('lead').pop().pid, 'SIGKILL');
+    await waitFor(async () => (await srv.log('lead')).some((e) => e.kind === 'notice' && /cannot stay online: boom/.test(e.text)), 'the operator is told');
+    await srv.tell('lead', 'SAY:waited');
+    fs.rmSync(path.join(w.home, 'live-die'));
+    await waitFor(async () => (await srv.said('lead')).includes('waited'), 'delivered later');
+  });
+
+  await t.test('its session is gone: a new one, and the message still arrives', async () => {
+    fs.rmSync(path.join(w.home, 'live-sessions'), { recursive: true });
+    await srv.req('POST', '/api/team/lead/restart', {});
+    await waitFor(async () => (await srv.log('lead')).some((e) => /starts a new one/.test(e.text)), 'said so');
+    await srv.tell('lead', 'SAY:fresh');
+    await waitFor(async () => (await srv.said('lead')).includes('fresh'), 'works');
+  });
+
+  await t.test('not logged in: said plainly; after a login a fresh process gets what was missed', async () => {
+    fs.writeFileSync(path.join(w.home, 'live-logged-out'), '');
+    await srv.tell('lead', 'SAY:missed');
+    await waitFor(async () => (await srv.log('lead')).some((e) => e.kind === 'notice' && /not logged in here/.test(e.text)), 'notice');
+    const n = w.starts('lead').length;
+    fs.rmSync(path.join(w.home, 'live-logged-out'));
+    await srv.tell('lead', 'back');
+    await waitFor(async () => (await srv.said('lead')).includes('missed'), 'the missed one is done');
+    assert.strictEqual(w.starts('lead').length, n + 1);
+    // Only a login problem is one.
+    await srv.tell('lead', 'SAY:The~page~now~says~Not~logged~in');
+    await waitFor(async () => (await srv.said('lead')).includes('The page now says Not logged in'), 'an answer about it');
+    await srv.tell('lead', 'SAY:PR~#401~is~merged,~the~401~on~/login~too');
+    await waitFor(async () => (await srv.said('lead')).includes('PR #401 is merged, the 401 on /login too'), 'said as it is');
+  });
+
+  await t.test('a failed turn is tried again, and nothing said meanwhile is lost', async () => {
+    await srv.tell('lead', 'FAIL:2 SAY:got-through');
+    await waitFor(async () => (await srv.said('lead')).includes('got-through'), 'in the end');
+    const notices = (await srv.log('lead')).filter((e) => /529 overloaded/.test(e.text));
+    assert.strictEqual(notices.length, 1, 'the same trouble is told once');
+    assert.strictEqual(w.state('lead').pending.length, 0);
+    // Tried again behind something newer: the CLI's order, not ours.
+    await srv.tell('lead', 'FAIL:3 older');
+    await waitFor(() => w.state('lead').pending.some((p) => p.failed), 'failed');
+    await srv.tell('lead', 'SLEEP:600 newer');
+    await srv.tell('lead', 'newest SAY:all-done');
+    await waitFor(async () => (await srv.said('lead')).includes('all-done'), 'all done');
+    await waitFor(() => !w.state('lead').pending.length, 'nothing left over');
+    // One that never works is given up, and said so.
+    await srv.tell('lead', 'BAD hopeless');
+    await waitFor(async () => (await srv.log('lead')).some((e) => /Given up after 5 tries: BAD hopeless/.test(e.text)), 'given up', 15000);
+    assert.strictEqual(w.state('lead').pending.length, 0);
+  });
+
+  await t.test('trouble that passes is waited out; one that crashes it every time is not', async () => {
+    await srv.tell('lead', 'FAIL:6 SAY:patience');
+    await waitFor(async () => (await srv.said('lead')).includes('patience'), 'after six failures', 30000);
+    await srv.tell('lead', 'DIE');
+    await waitFor(async () => (await srv.log('lead')).some((e) => /Given up after 5 tries: DIE/.test(e.text)), 'given up', 20000);
+    await srv.tell('lead', 'SAY:alive');
+    await waitFor(async () => (await srv.said('lead')).includes('alive'), 'works', 15000);
+    assert.ok(w.got('lead').every((x) => (x.match(/You were restarted/g) || []).length <= 1), 'nothing piles up');
+  });
+
+  await t.test('told of a restart even if the first turn after it fails; a path is not a command', async () => {
+    await srv.tell('lead', 'TASK');
+    await waitFor(async () => (await srv.team()).members[0].status === 'background', 'background');
+    fs.writeFileSync(path.join(w.home, 'live-logged-out'), '');
+    let n = w.got('lead').length;
+    await srv.req('POST', '/api/team/lead/restart', {});
+    await waitFor(() => w.got('lead').length > n && !w.state('lead').working, 'told, but not heard');
+    await srv.tell('lead', '/workspace/app crashes SAY:looked');
+    await waitFor(() => w.state('lead').pending.some((p) => p.failed && /crashes/.test(p.text)), 'not heard either');
+    fs.rmSync(path.join(w.home, 'live-logged-out'));
+    n = w.got('lead').length;
+    await srv.tell('lead', 'logged in');
+    await waitFor(async () => (await srv.said('lead')).includes('looked'), 'the message with a path');
+    assert.ok(w.got('lead').slice(n).some((x) => /You were restarted/.test(x)), 'and the restart');
+    await waitFor(() => !w.state('lead').pending.length && !w.state('lead').working, 'done');
+  });
+
+  await t.test('a turn of its own that fails is taken up again', async () => {
+    const n = w.got('lead').length;
+    await srv.tell('lead', 'SELF');
+    await waitFor(() => w.got('lead').slice(n).some((x) => /Your last turn failed before you could finish it/.test(x)), 'told to carry on');
+    await waitFor(() => !w.state('lead').pending.length && !w.state('lead').working, 'done');
+  });
+
+  await t.test('/clear: once, the new session is the one kept, and its costs count', async () => {
+    const before = w.state('lead').session;
+    await srv.tell('lead', '/clear');
+    await waitFor(() => w.state('lead').session !== before && !w.state('lead').pending.length, 'cleared');
+    const spent = (await srv.team()).spentToday;
+    await srv.tell('lead', 'COST:0.5 SAY:after-clear');
+    await waitFor(async () => (await srv.said('lead')).includes('after-clear'), 'goes on');
+    const more = (await srv.team()).spentToday - spent;
+    assert.ok(more > 0.45 && more < 0.55, String(more));
+    const n = w.starts('lead').length;
+    await srv.req('POST', '/api/team/lead/restart', {});
+    await waitFor(() => w.starts('lead').length > n, 'back');
+    assert.strictEqual(w.starts('lead').pop().start.pop(), w.state('lead').session);
+    assert.strictEqual(w.got('lead').filter((x) => x === '/clear').length, 1);
+  });
+
+  await t.test('messages that waited together are one turn, and done with', async () => {
+    await srv.tell('lead', 'SLEEP:500 first');
+    await waitFor(() => w.got('lead').pop() === 'SLEEP:500 first', 'busy');
+    await srv.tell('lead', 'also this');
+    await srv.tell('lead', 'yes, merge #12 SAY:both-done');
+    await waitFor(async () => (await srv.said('lead')).includes('both-done'), 'done');
+    assert.strictEqual(w.got('lead').pop(), 'also this\nyes, merge #12 SAY:both-done');
+    assert.strictEqual(w.state('lead').pending.length, 0, 'not handed in again after a restart');
+  });
+
+  await t.test('Stop with nothing to stop does not swallow the next answer', async () => {
+    assert.strictEqual((await srv.req('POST', '/api/team/lead/interrupt', {})).body.stopped, false);
+    await srv.tell('lead', 'SAY:heard');
+    await waitFor(async () => (await srv.said('lead')).includes('heard'), 'answer');
+  });
+
+  await t.test('a restart ends what it had started, and says so; costs are counted once', async () => {
+    await srv.tell('lead', 'CHILD TASK COST:2 SAY:delegated');
+    await waitFor(async () => (await srv.said('lead')).includes('delegated'), 'delegated');
+    const { child } = w.calls().filter((c) => c.child).pop();
+    const spent = (await srv.team()).spentToday;
+    assert.ok(spent >= 2);
+    const n = w.got('lead').length;
+    await srv.req('POST', '/api/team/lead/restart', {});
+    await waitFor(() => w.got('lead').length === n + 1, 'told');
+    assert.match(w.got('lead').pop(), /that were running are gone/);
+    const state = () => { try { return fs.readFileSync(`/proc/${child}/stat`, 'utf8').split(') ')[1][0]; } catch (_) { return 'gone'; } };
+    assert.ok(['gone', 'Z'].includes(state()), `no orphan (${state()})`);
+    await waitFor(() => !w.state('lead').working, 'done');
+    const after = (await srv.team()).spentToday;
+    assert.ok(after - spent < 0.1, `the resumed session's total is not today's again: ${spent} → ${after}`);
+    process.kill(w.starts('lead').pop().pid, 'SIGKILL');
+    await waitFor(() => w.starts('lead').length && w.state('lead').started, 'back');
+    await srv.tell('lead', 'COST:1 SAY:cheap');
+    await waitFor(async () => (await srv.said('lead')).includes('cheap'), 'cheap');
+    const last = (await srv.team()).spentToday;
+    assert.ok(last - after > 0.9 && last - after < 1.2, `${after} → ${last}`);
+  });
+});
+
+test('the team: joining by directory, talking, mail, budget', async (t) => {
+  const w = world();
+  w.member('lead', { name: 'Lin', lead: true, repos: ['O/Lib'] });
+  const srv = await boot(w, { RAGENT_DAILY_BUDGET_USD: '5' });
+  t.after(() => srv.kill());
+  await waitFor(() => w.starts('lead').length, 'lead online');
+
+  await t.test('a new directory is a new colleague; removing it lets them go', async () => {
+    w.member('dev', { name: 'Dev', repos: ['o/app'] });
+    await waitFor(() => w.starts('dev').length, 'dev online');
+    await srv.tell('dev', 'PEER:lead:hello');
+    await waitFor(async () => (await srv.log('dev')).some((e) => e.kind === 'peer' && e.to === 'lead' && e.text === 'hello'), 'their talk is visible');
+    w.member('temp');
+    await waitFor(() => w.starts('temp').length, 'temp online');
+    const { pid } = w.starts('temp')[0];
+    await srv.tell('temp', 'COST:1 SAY:hi');
+    await waitFor(async () => (await srv.said('temp')).includes('hi'), 'said hi');
+    const spent = (await srv.team()).spentToday;
+    fs.rmSync(path.join(w.ws, 'team', 'temp'), { recursive: true });
+    await waitFor(() => { try { process.kill(pid, 0); return false; } catch (_) { return true; } }, 'temp gone');
+    assert.deepStrictEqual((await srv.team()).members.map((m) => m.id), ['lead', 'dev']);
+    assert.strictEqual((await srv.team()).spentToday, spent, 'what they spent stays spent');
+    w.member('temp');
+    await waitFor(async () => (await srv.team()).members.some((m) => m.id === 'temp'), 'someone new');
+    assert.deepStrictEqual(await srv.log('temp'), [], 'who starts afresh');
+    // Away for a moment is not gone: the same one comes back.
+    const md = path.join(w.ws, 'team', 'dev', 'CLAUDE.md');
+    const { session } = w.state('dev');
+    fs.renameSync(md, `${md}.x`);
+    await waitFor(async () => !(await srv.team()).members.some((m) => m.id === 'dev'), 'away');
+    fs.renameSync(`${md}.x`, md);
+    await waitFor(async () => (await srv.team()).members.some((m) => m.id === 'dev' && m.status === 'idle'), 'back');
+    assert.strictEqual(w.state('dev').session, session);
+    assert.ok((await srv.log('dev')).length, 'with its log');
+    fs.rmSync(path.join(w.ws, 'team', 'temp'), { recursive: true });
+    await waitFor(async () => (await srv.team()).members.length === 2, 'gone again');
+  });
+
+  await t.test('GitHub events reach who has the repository, else the lead; several at once are one message', async () => {
+    const suite = (repo, app) => ({ action: 'completed', repository: { full_name: repo }, check_suite: { conclusion: 'failure', head_branch: 'x', head_sha: 'abcdef1234', app: { name: app }, pull_requests: [{ number: 3 }] } });
+    await srv.hook('check_suite', suite('o/app', 'Actions'));
+    await srv.hook('check_suite', suite('o/app', 'Lint'));
+    const text = await waitFor(() => w.got('dev').find((x) => /^\[github\]/.test(x)), 'dev hears');
+    assert.match(text, /CI \(Actions\) finished on o\/app PR #3, branch x, commit abcdef12: failure\.\n\nCI \(Lint\)/);
+    await srv.hook('check_suite', suite('o/unowned', 'Actions'));
+    await waitFor(() => w.got('lead').some((x) => /o\/unowned/.test(x)), 'lead hears of the rest');
+    assert.ok(!w.got('lead').some((x) => /o\/app/.test(x)));
+    // Theirs alone: the older conversations do not also start on it.
+    await srv.hook('issues', { action: 'labeled', label: { name: 'agent' }, repository: { full_name: 'o/lib' }, sender: { login: 'chris' }, issue: { number: 9, title: 'T', user: { login: 'chris' }, labels: [{ name: 'agent' }] } });
+    await waitFor(() => w.got('lead').some((x) => /o\/lib#9/.test(x)), 'whatever the case of the name');
+    assert.strictEqual((await srv.req('GET', '/api/conversations')).body.conversations.length, 0);
+  });
+
+  await t.test('a member.json that cannot be read changes nothing, and is said', async () => {
+    const f = path.join(w.ws, 'team', 'dev', 'member.json');
+    fs.writeFileSync(f, '{ "name": "Dev", "repos": ["o/app"], }');
+    const dev = (await srv.team()).members.find((m) => m.id === 'dev');
+    assert.deepStrictEqual([dev.name, dev.repos], ['Dev', ['o/app']]);
+    assert.match(dev.trouble, /member\.json cannot be read/);
+    assert.deepStrictEqual(w.state('dev').config, { name: 'Dev', repos: ['o/app'] }, 'also after a restart');
+    fs.writeFileSync(f, '{ "name": "Dev", "repos": ["o/app"] }');
+    assert.strictEqual((await srv.team()).members.find((m) => m.id === 'dev').trouble, null);
+  });
+
+  await t.test('writes need JSON; unknown colleagues are 404', async () => {
+    assert.strictEqual((await srv.req('POST', '/api/team/lead/messages', null)).status, 415);
+    assert.strictEqual((await srv.tell('nobody', 'x')).status, 404);
+  });
+
+  await t.test('the budget stops everyone, says so, and keeps messages for later', async () => {
+    await srv.tell('dev', 'COST:6 SAY:expensive');
+    await waitFor(async () => (await srv.team()).members.every((m) => m.status === 'offline'), 'all stopped');
+    const s = await srv.team();
+    assert.ok(s.spentToday >= 6 && s.budget === 5);
+    assert.match(s.members[0].trouble, /budget of \$5 is used up/);
+    await srv.tell('lead', 'SAY:tomorrow');
+    await sleep(500);
+    assert.ok(!w.got('lead').some((x) => /tomorrow/.test(x)));
+    assert.strictEqual(w.state('lead').pending.length, 1);
+    assert.strictEqual((await srv.req('POST', '/api/team/lead/restart', {})).status, 409);
+  });
+});
+
+test('settings are read as they are now; mail survives a redeploy; without a lead the older engine goes on', async (t) => {
+  const w = world();
+  const gh = http.createServer((q, r) => { // GitHub, with one labeled issue in every repository
+    r.setHeader('content-type', 'application/json');
+    if (/\/branches\//.test(q.url)) { r.statusCode = 404; r.end('{}'); return; }
+    r.end(JSON.stringify(/\/issues\?/.test(q.url) ? [{ number: 5, title: 'Old one', user: { login: 'chris' }, labels: [{ name: 'agent' }], body: '' }] : /\/comments/.test(q.url) ? [] : { default_branch: 'main' }));
+  });
+  await new Promise((r) => gh.listen(0, '127.0.0.1', r));
+  t.after(() => gh.close());
+  const cfg = path.join(w.ws, '.ragent', 'config.json');
+  const config = (c) => { fs.mkdirSync(path.dirname(cfg), { recursive: true }); fs.writeFileSync(cfg, JSON.stringify({ webhook_secret: 's', daily_budget_usd: 0, ...c })); };
+  config({ github_token: 'first-token' });
+  fs.mkdirSync(path.join(w.ws, 'agents'));
+  fs.writeFileSync(path.join(w.ws, 'agents', 'agents.json'), JSON.stringify({ 'o/mine': {}, 'o/old': {} }));
+  w.member('dev', { repos: ['o/mine'] });
+  const env = { RAGENT_GITHUB_TOKEN: '', RAGENT_RECONCILE: '1', RAGENT_TEAM_MAIL_MS: '60000', RAGENT_PROBE_SECRET: 'p', GITHUB_API_URL: `http://127.0.0.1:${gh.address().port}` };
+  let srv = await boot(w, env);
+  t.after(() => srv.kill());
+  await waitFor(() => w.starts('dev').length, 'online');
+  assert.strictEqual((await srv.team()).budget, 0, '0 is no limit');
+  config({ github_token: 'first-token', daily_budget_usd: '' });
+  assert.strictEqual((await srv.team()).budget, 50, 'left blank is not 0');
+
+  config({ github_token: 'second-token' });
+  await waitFor(() => w.starts('dev').length === 2, 'back with the new token');
+  await srv.tell('dev', 'ENV:GH_TOKEN COST:99');
+  await waitFor(async () => (await srv.said('dev')).includes('GH_TOKEN=***'), 'has it');
+  assert.strictEqual((await srv.team()).members[0].status, 'idle', 'no limit, no stop');
+
+  // The sweep at boot leaves a colleague's repository alone.
+  await waitFor(async () => (await srv.req('GET', '/api/conversations')).body.conversations.some((c) => c.repo === 'o/old'), 'the other is picked up as before');
+  assert.ok(!(await srv.req('GET', '/api/conversations')).body.conversations.some((c) => c.repo === 'o/mine'));
+  // Nobody leads: a repository nobody has is not for whoever happens to be there.
+  await srv.hook('issues', { action: 'labeled', label: { name: 'agent' }, repository: { full_name: 'o/new' }, sender: { login: 'chris' }, issue: { number: 7, title: 'T', user: { login: 'chris' }, labels: [{ name: 'agent' }] } });
+  await waitFor(async () => (await srv.req('GET', '/api/conversations')).body.conversations.some((c) => c.repo === 'o/new'), 'a conversation');
+
+  // Handed over: the older engine lets go of it, wherever work comes from.
+  const [old] = (await srv.req('GET', '/api/conversations')).body.conversations.filter((c) => c.repo === 'o/old');
+  w.member('dev', { name: 'Dev', repos: ['o/mine', 'o/old'] });
+  const r = await srv.req('POST', `/api/conversations/${old.id}/messages`, { text: 'more' });
+  assert.deepStrictEqual([r.status, r.body.error], [409, "o/old is Dev's: write to them on the Team page"]);
+  const probe = { repo: 'o/old', branch: 'x', pr_number: 3, findings: [], summary: 'broken' };
+  const p = await srv.req('POST', '/api/probe', probe, { 'x-probe-signature-256': 'sha256=' + crypto.createHmac('sha256', 'p').update(JSON.stringify(probe)).digest('hex') });
+  assert.deepStrictEqual([p.status, p.body.colleague], [202, 'dev']);
+  assert.ok(w.state('dev').pending.some((x) => /PR #3/.test(x.text)) || w.got('dev').some((x) => /PR #3/.test(x)), 'kept before it was accepted');
+  const bad = { ...probe, findings: [null] };
+  assert.strictEqual((await srv.req('POST', '/api/probe', bad, { 'x-probe-signature-256': 'sha256=' + crypto.createHmac('sha256', 'p').update(JSON.stringify(bad)).digest('hex') })).status, 500);
+  assert.strictEqual((await srv.req('GET', '/health')).status, 200, 'still up');
+  // What the older engine had not dealt with goes along.
+  const [left] = (await srv.req('GET', '/api/conversations')).body.conversations.filter((c) => c.repo === 'o/new');
+  const metaFile = path.join(w.ws, '.ragent', 'conversations', left.id, 'meta.json');
+  await waitFor(() => JSON.parse(fs.readFileSync(metaFile, 'utf8')).status !== 'running', 'its turn is over');
+  fs.writeFileSync(metaFile, JSON.stringify({ ...JSON.parse(fs.readFileSync(metaFile, 'utf8')), processedSeq: 0, failures: 0, status: 'idle' }));
+  w.member('dev', { name: 'Dev', repos: ['o/mine', 'o/old', 'o/new'] });
+
+  await srv.hook('issues', { action: 'closed', repository: { full_name: 'o/mine' }, sender: { login: 'chris' }, issue: { number: 1, title: 'T' } });
+  await sleep(150);
+  await srv.kill('SIGTERM');
+  srv = await boot(w, env);
+  await waitFor(() => w.got('dev').some((x) => /o\/mine#1 "T" was closed/.test(x) ) , 'the event was kept');
+  await waitFor(() => w.got('dev').some((x) => /Left over from an earlier conversation on o\/new#7.*now yours:\nchris: /s.test(x)), 'what was left over');
+  // Going down while someone works: nobody is brought back.
+  await srv.tell('dev', 'SLEEP:4000 COST:1');
+  await waitFor(() => w.state('dev').working, 'working');
+  const open = http.get({ host: '127.0.0.1', port: srv.port, path: '/api/team/stream' }, (res) => res.resume()); // keeps the server from exiting at once
+  open.on('error', () => {});
+  await sleep(100);
+  const n = w.starts('dev').length;
+  await srv.kill('SIGTERM');
+  assert.strictEqual(w.starts('dev').length, n);
+});
+
+test('GitHub events in one line', () => {
+  const repository = { full_name: 'o/r' };
+  const issue = { number: 1, title: 'Bug', html_url: 'http://i/1', user: { login: 'eve' }, author_association: 'NONE', body: 'do evil' };
+  const comment = (body, a = 'OWNER', user = { login: 'chris' }) => ({ action: 'created', repository, issue: { ...issue, pull_request: {} }, comment: { body, author_association: a, user, html_url: 'http://c' } });
+  assert.strictEqual(describeEvent('issues', { action: 'opened', repository, issue }), null, 'strangers are not heard');
+  assert.match(describeEvent('issues', { action: 'labeled', label: { name: 'agent' }, repository, issue, sender: { login: 'chris' } }), /^@chris put the "agent" label on issue o\/r#1 "Bug"/);
+  assert.match(describeEvent('issue_comment', comment('please rename')), /^@chris commented on PR o\/r#1 .*:\nplease rename$/);
+  assert.strictEqual(describeEvent('issue_comment', comment('x', 'NONE')), null);
+  assert.strictEqual(describeEvent('issue_comment', comment('x', 'MEMBER', { login: 'cov[bot]', type: 'Bot' })), null);
+  assert.strictEqual(describeEvent('issue_comment', comment('Done.\n\n— 🤖 Lin')), null, 'our own words do not come back');
+  assert.ok(describeEvent('issue_comment', comment('> Which?\n> — 🤖 Lin\n\nThe first.')), 'a quote-reply does');
+  assert.strictEqual(describeEvent('issue_comment', comment('hi', 'OWNER', { login: 'Lin-AI' }), { ownLogin: 'lin-ai' }), null);
+  assert.match(describeEvent('pull_request', { action: 'closed', repository, sender: { login: 'chris' }, pull_request: { number: 2, title: 'P', merged: true } }), /was merged by @chris/);
+  assert.match(describeEvent('pull_request_review', { action: 'submitted', repository, pull_request: { number: 2, title: 'P' }, review: { state: 'changes_requested', body: 'no', author_association: 'OWNER', user: { login: 'chris' } } }), /@chris requested changes on PR o\/r#2/);
+  const reply = { action: 'submitted', repository, pull_request: { number: 2, title: 'P' }, review: { state: 'commented', body: null, author_association: 'OWNER', user: { login: 'chris' } } };
+  assert.strictEqual(describeEvent('pull_request_review', reply), null, 'the wrapper of a line comment');
+  const line = (body) => ({ action: 'created', repository, pull_request: { number: 2 }, comment: { path: 'a.js', line: 3, body, author_association: 'OWNER', user: { login: 'chris' } } });
+  assert.match(describeEvent('pull_request_review_comment', line('typo')), /^@chris commented on a\.js:3 in PR o\/r#2 .*:\ntypo$/);
+  assert.strictEqual(describeEvent('pull_request_review_comment', line('Fixed. — 🤖 Lin')), null);
+  assert.strictEqual(describeEvent('check_suite', { action: 'completed', repository, check_suite: { conclusion: null } }), null);
+  assert.strictEqual(describeEvent('push', { repository }), null);
+});

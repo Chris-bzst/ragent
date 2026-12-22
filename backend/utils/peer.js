@@ -6,7 +6,18 @@ const fs = require('fs');
 // Returns [{ pid, pgrp }] from the peer up towards init, [] when the socket
 // or its owner cannot be found, or null when /proc is not available at all.
 
+// The user the peer's socket belongs to, or null.
+function peerUid(socket) {
+  const row = socketRow(socket.remotePort, socket.localPort);
+  return row ? Number(row[7]) : null;
+}
+
 function socketInode(localPort, remotePort) {
+  const row = socketRow(localPort, remotePort);
+  return row ? row[9] : null;
+}
+
+function socketRow(localPort, remotePort) {
   for (const f of ['/proc/net/tcp', '/proc/net/tcp6']) {
     let txt;
     try { txt = fs.readFileSync(f, 'utf8'); } catch (_) { continue; }
@@ -15,7 +26,7 @@ function socketInode(localPort, remotePort) {
       if (cols.length < 10) continue;
       const lp = parseInt(cols[1].split(':')[1], 16);
       const rp = parseInt(cols[2].split(':')[1], 16);
-      if (lp === localPort && rp === remotePort && cols[9] !== '0') return cols[9];
+      if (lp === localPort && rp === remotePort && cols[9] !== '0') return cols;
     }
   }
   return null;
@@ -55,4 +66,4 @@ function peerChain(socket) {
   return chain;
 }
 
-module.exports = { peerChain };
+module.exports = { peerChain, peerUid };

@@ -12,10 +12,11 @@ const SessionStore = require('./utils/session-store');
 const { createAuth, isOriginAllowed, rejectUpgrade } = require('./utils/auth');
 const { ConversationStore } = require('./conversations/store');
 const { DeskPool } = require('./conversations/desks');
-const { peerChain } = require('./utils/peer');
+const { peerChain, peerUid } = require('./utils/peer');
 const { StreamParser } = require('./conversations/stream');
 const { peelTrailingBlocks, parseStatus } = require('./conversations/blocks');
 const { Colleague } = require('./conversations/colleague');
+const { Team } = require('./team/team');
 
 // Agent SDK — lazy-loaded since it's an optional ESM module
 let claudeQuery = null;
@@ -99,6 +100,12 @@ app.get('/health', (req, res) => {
 // that leaves the tree is not caught — notably, an agent can reach the web
 // terminal's tmux server (same user) and run commands from there. The real
 // boundary is running agents as a separate OS user (see the design doc).
+// Agents run as our own user. Root (the operator in `docker exec`) cannot be
+// traced from here, but is no agent. Other users stay refused: a proxy of
+// theirs would speak for whoever is behind it.
+function rootCaller(socket) {
+  return !!process.getuid && process.getuid() !== 0 && peerUid(socket) === 0;
+}
 const agentProcessGroups = new Set(); // pgid of each running `claude -p` (it leads its own group)
 function localRequestRefusal(req) {
   const a = (req.socket && req.socket.remoteAddress) || '';
@@ -106,7 +113,7 @@ function localRequestRefusal(req) {
   if (!agentProcessGroups.size) return null; // no agent is running: nothing to tell apart
   const chain = peerChain(req.socket);
   if (chain === null) return null;           // no /proc (not Linux): cannot tell, as before
-  if (!chain.length) return 'could not identify the calling process while an agent is running; retry';
+  if (!chain.length) return rootCaller(req.socket) ? null : 'could not identify the calling process while an agent is running; retry';
   if (chain.some((p) => agentProcessGroups.has(p.pgrp) || agentProcessGroups.has(p.pid))) return 'not available to agents';
   return null;
 }
@@ -235,8 +242,15 @@ function shortTitle(given, task) {
   return `${(sp > 40 ? cut.slice(0, sp) : cut).replace(/[\s,.;:(\-–—]+$/, '')}…`;
 }
 
+// A repository a colleague has is not worked on here: say whom to ask.
+function refuseOwned(repo) {
+  const m = repo && team.owner(repo);
+  if (m) throw Object.assign(new Error(`${repo} is ${m.config().name}'s: write to them on the Team page`), { status: 409 });
+}
+
 async function startWorker({ repo, task, title }) {
   repo = String(repo || '').trim();
+  refuseOwned(repo);
   task = String(task || '').trim();
   if (!task) throw Object.assign(new Error('a task is required'), { status: 400 });
   if (repo && !/^[\w.-]+\/[\w.-]+$/.test(repo)) throw Object.assign(new Error(`"${repo}" is not owner/repo`), { status: 400 });
@@ -304,6 +318,7 @@ app.post('/api/orch/workers/:ref/messages', orchJson, orchHandle(async (req) => 
   const c = workerOr404(req.params.ref);
   const text = req.body && typeof req.body.text === 'string' ? req.body.text.trim() : '';
   if (!text) return { status: 400, body: { error: 'empty message' } };
+  refuseOwned(c.repo);
   countOrchestratorAction();
   if (c.status === 'closed') conversations.update(c.id, { status: 'idle' }); // more work reopens it
   conversations.appendMessage(c.id, { from: { type: 'agent', login: 'orchestrator' }, channel: 'orchestrator', text });
@@ -355,6 +370,13 @@ app.post(['/api/probe', '/api/dispatch'], express.raw({ type: '*/*', limit: '2mb
   }
 
   try {
+    const member = team.owner(p.repo);
+    if (member) {
+      team.post(member, p.kind === 'implement' ? `Probe (the acceptance agent) asks for issue ${p.repo}#${p.issue_number} to be implemented, starting from the branch ${p.base_branch}: ${p.title || ''}\n${p.body || ''}`
+        : p.kind === 'converse' ? `Probe (the acceptance agent) on ${p.repo}#${p.issue_number}: ${p.request || ''}` : `${p.repo}: ${formatFindings(p)}`);
+      team.handIn(member.id); // on disk before we say it is accepted
+      return res.status(202).json({ accepted: true, status: 'queued', colleague: member.id });
+    }
     const from = { type: 'agent', login: 'probe' };
     let conv;
     if (p.kind === 'implement' || p.kind === 'converse') {
@@ -416,6 +438,11 @@ async function handleGithubEvent(event, pl) {
   const repo = pl.repository && pl.repository.full_name;
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo || '')) return;
   const defaultBranch = (pl.repository && pl.repository.default_branch) || 'main';
+
+  // A repository a colleague has is theirs alone. One nobody has goes to the
+  // lead, unless the conversations below already work on it.
+  const member = team.owner(repo) || (knownRepos().includes(repo) ? null : team.lead());
+  if (member) { team.githubEvent(member, event, pl); return; }
 
   if (event === 'issues') {
     const issue = pl.issue;
@@ -848,7 +875,7 @@ async function checkWakes() {
 async function checkWakesOnce() {
   const now = Date.now();
   for (const c of conversations.list()) {
-    if (!c.wakeAt || c.pinned) continue;
+    if (!c.wakeAt || c.pinned || (c.repo && team.owner(c.repo))) continue;
     if (c.status === 'closed') { conversations.update(c.id, { wakeAt: null, wakeReason: null }); continue; }
     if (Date.parse(c.wakeAt) > now) continue;
     // A conversation that lives only on a PR ends with it (no issue event
@@ -889,9 +916,26 @@ const queuedIds = new Set();
 const runningIds = new Set();
 const activeRepos = new Set();
 
+// A conversation whose repository a colleague has now rests; what it had
+// not dealt with yet goes to them.
+function handedOver(id) {
+  const c = conversations.get(id);
+  const m = c && c.repo && team.owner(c.repo);
+  if (!m) return false;
+  const left = conversations.messages(id, { afterSeq: c.processedSeq }).filter((x) => x.from && x.from.type !== 'colleague' && x.from.type !== 'system');
+  if (left.length) {
+    team.post(m, `Left over from an earlier conversation on ${c.repo}${c.issueNumber || c.prNumber ? `#${c.issueNumber || c.prNumber}` : ''}${c.branch ? ` (branch ${c.branch})` : ''}, now yours:\n${left.map((x) => `${x.from.login || 'someone'}: ${x.text}`).join('\n')}`);
+    team.handIn(m.id);
+  }
+  if (c.lastInboundSeq > c.processedSeq || c.status === 'running') conversations.update(id, { processedSeq: c.lastInboundSeq, status: c.status === 'closed' ? 'closed' : 'idle' });
+  console.error(`[conv] ${id} rests: ${c.repo} is ${m.id}'s now`);
+  return true;
+}
+
 function scheduleConversation(id) {
   // A running conversation re-checks for new messages when its turn ends.
   if (queuedIds.has(id) || runningIds.has(id)) return;
+  if (handedOver(id)) return;
   queuedIds.add(id);
   runQueue.push(id);
   conversations.emit('change', id);
@@ -911,7 +955,7 @@ function pumpConversations() {
   while (i < runQueue.length) {
     const id = runQueue[i];
     const conv = conversations.get(id);
-    if (!conv) { runQueue.splice(i, 1); queuedIds.delete(id); continue; }
+    if (!conv || handedOver(id)) { runQueue.splice(i, 1); queuedIds.delete(id); continue; }
     // The orchestrator only decides and directs, in short turns: it never
     // waits for a worker slot, so the operator always gets an answer.
     const isOrch = conv.kind === 'orchestrator';
@@ -962,6 +1006,10 @@ const AGENT_ENV_KEYS = ['HOME', 'TERM', 'LANG', 'LC_ALL', 'USER',
   // network plumbing the CLI needs in proxied/corporate deployments
   'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'no_proxy',
   'NODE_EXTRA_CA_CERTS'];
+function claudeBinary() {
+  return process.env.RAGENT_CLAUDE_BIN ||
+    (fs.existsSync('/workspace/.local/bin/claude') ? '/workspace/.local/bin/claude' : 'claude');
+}
 function agentEnv() {
   const env = {
     PATH: `/workspace/.local/bin:${process.env.PATH || ''}`,
@@ -995,8 +1043,7 @@ function scrubToken(s) {
 // and .stderr attached) or a 20-minute timeout. extraArgs carries the session
 // flags (--session-id / --resume).
 function runClaudeP(prompt, cwd, extraArgs = [], { onEvent, env } = {}) {
-  const claudeBin = process.env.RAGENT_CLAUDE_BIN ||
-    (fs.existsSync('/workspace/.local/bin/claude') ? '/workspace/.local/bin/claude' : 'claude');
+  const claudeBin = claudeBinary();
   return new Promise((resolve, reject) => {
     // detached: the child leads its own process group, so killTree() below can
     // signal the WHOLE subtree. `claude` spawns its own children (bash tool
@@ -2124,6 +2171,7 @@ async function reconcileSweep() {
   if (!repos.length) return;
 
   for (const repo of repos) {
+    if (team.owner(repo)) continue; // a colleague has it
     try {
       const repoR = await githubGet(`/repos/${repo}`);
       if (!repoR.ok) {
@@ -2270,18 +2318,104 @@ function refuseAgents(req, res, next) {
   if (!ownAddresses().has(a)) return next();
   const chain = peerChain(req.socket);
   if (chain === null) return next(); // no /proc: cannot tell
+  if (!chain.length && rootCaller(req.socket)) return next();
   if (!chain.length || chain.some((p) => agentProcessGroups.has(p.pgrp) || agentProcessGroups.has(p.pid))) {
     console.error(`[web] refused ${req.method} ${req.originalUrl} from ${chain.length ? 'an agent turn' : 'an untraceable local process'}`);
     return res.status(403).json({ error: 'not available to agents' });
   }
   return next();
 }
-app.use(['/api/conversations', '/api/memory', '/api/colleague', '/api/chat'], refuseAgents);
+app.use(['/api/conversations', '/api/memory', '/api/colleague', '/api/chat', '/api/team'], refuseAgents);
 // Writes take JSON only: a cross-site form (which a logged-in browser would
 // send with its basic-auth credentials) cannot be application/json.
-app.use(['/api/conversations', '/api/memory', '/api/colleague', '/api/chat'], (req, res, next) => {
+app.use(['/api/conversations', '/api/memory', '/api/colleague', '/api/chat', '/api/team'], (req, res, next) => {
   if (req.method === 'GET' || req.method === 'HEAD' || req.is('application/json')) return next();
   res.status(415).json({ error: 'send JSON' });
+});
+
+// ── The team (docs/design/team.md) ──────────────────────────────────────
+// Colleagues: Claude Code processes that stay up, each in a home of its own.
+// They get `git` and `gh` logged in with the instance's GitHub token.
+function memberEnv(m) {
+  const { name } = m.config();
+  const env = {
+    ...agentEnv(),
+    GIT_AUTHOR_NAME: name, GIT_COMMITTER_NAME: name,
+    GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'credential.https://github.com.helper', GIT_CONFIG_VALUE_0: '!gh auth git-credential',
+  };
+  if (ghToken()) env.GH_TOKEN = ghToken();
+  return env;
+}
+const team = new Team({
+  home: path.join(WORKSPACE_DIR, 'team'),
+  stateDir: path.join(RAGENT_STATE_DIR, 'team'),
+  budget: () => { // 0: no limit; anything that is not a number: the default
+    const v = process.env.RAGENT_DAILY_BUDGET_USD || fileConfig().daily_budget_usd;
+    const n = v === '' || v === null || v === undefined ? NaN : Number(v);
+    return Number.isFinite(n) && n >= 0 ? n : 50;
+  },
+  github: () => ({ ownLogin: process.env.RAGENT_GITHUB_LOGIN || String(fileConfig().github_login || ''), label: ISSUE_LABEL }),
+  scanMs: Number(process.env.RAGENT_TEAM_SCAN_MS || 5000),
+  mailMs: Number(process.env.RAGENT_TEAM_MAIL_MS || 3000),
+  memberOptions: {
+    bin: claudeBinary(),
+    env: memberEnv, scrub: scrubToken, credentials: ghToken,
+    retryMs: Number(process.env.RAGENT_TEAM_RETRY_MS || 60000),
+    backoffMs: Number(process.env.RAGENT_TEAM_BACKOFF_MS || 2000),
+    // They act for themselves, never as the operator: like every agent they
+    // are kept off the operator's own API.
+    onSpawn: (pid) => agentProcessGroups.add(pid), onExit: (pid) => agentProcessGroups.delete(pid),
+  },
+});
+const teamState = () => ({
+  members: team.list(), spentToday: Math.round(team.spentToday() * 100) / 100, budget: Number(team.budget()) || 0,
+  gone: ['lead', 'caretaker'].filter((k) => !team.get(k)),
+});
+const memberOr404 = (req, res) => {
+  const m = team.get(req.params.id);
+  if (!m) res.status(404).json({ error: 'no such colleague' });
+  return m;
+};
+app.get('/api/team', (req, res) => res.json(teamState()));
+app.get('/api/team/stream', (req, res) => {
+  res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
+  res.write(': connected\n\n');
+  const onChange = (id) => res.write(`event: change\ndata: ${JSON.stringify({ id })}\n\n`);
+  const onActivity = (id, ev) => res.write(`event: activity\ndata: ${JSON.stringify({ id, ev })}\n\n`);
+  team.on('change', onChange);
+  team.on('activity', onActivity);
+  const ping = setInterval(() => res.write(': ping\n\n'), 25000);
+  req.on('close', () => { clearInterval(ping); team.off('change', onChange); team.off('activity', onActivity); });
+});
+app.get('/api/team/:id', (req, res) => {
+  const m = memberOr404(req, res);
+  if (m) res.json({ member: m.summary(), log: m.shown(200), activity: m.activity });
+});
+app.post('/api/team', (req, res) => {
+  try {
+    const { kind, name, language } = req.body || {};
+    team.hire(String(kind || ''), name, { about: colleague.memory(), language: String(language || '') });
+    res.status(201).json(teamState());
+  } catch (e) { res.status(e.status || 500).json({ error: scrubToken(e.message) }); }
+});
+app.post('/api/team/:id/messages', (req, res) => {
+  const m = memberOr404(req, res);
+  if (!m) return;
+  const text = req.body && typeof req.body.text === 'string' ? req.body.text.trim() : '';
+  if (!text) { res.status(400).json({ error: 'empty message' }); return; }
+  team.say(m.id, text);
+  res.status(202).json({ member: m.summary() });
+});
+app.post('/api/team/:id/interrupt', (req, res) => {
+  const m = memberOr404(req, res);
+  if (m) res.json({ stopped: m.interrupt() });
+});
+app.post('/api/team/:id/restart', (req, res) => {
+  const m = memberOr404(req, res);
+  if (!m) return;
+  if (!m.wanted) { res.status(409).json({ error: m.trouble || 'not online' }); return; }
+  m.restart();
+  res.json({ member: m.summary() });
 });
 
 // The colleague's identity and memory of the operator. Only people decide
@@ -2368,6 +2502,7 @@ app.post('/api/conversations/:id/messages', (req, res) => {
   if (!c) return res.status(404).json({ error: 'conversation not found' });
   const text = req.body && typeof req.body.text === 'string' ? req.body.text.trim() : '';
   if (!text) return res.status(400).json({ error: 'empty message' });
+  try { refuseOwned(c.repo); } catch (e) { return res.status(e.status).json({ error: e.message }); }
   if (c.status === 'closed') conversations.update(c.id, { status: 'idle' }); // writing to it reopens it
   conversations.appendMessage(c.id, { from: { type: 'human', login: webAuthor(req) }, channel: 'web', text });
   scheduleConversation(c.id);
@@ -2380,6 +2515,7 @@ app.post('/api/conversations', async (req, res) => {
   if (!text) return res.status(400).json({ error: 'empty message' });
   if (!knownRepos().includes(repo)) return res.status(400).json({ error: `unknown repository "${repo}" (register it in agents.json first)` });
   try {
+    refuseOwned(repo);
     const base = await repoDefaultBranch(repo);
     let conv = conversations.create({ repo, title: text.split('\n')[0].slice(0, 80), web: true, base, depth: 0, origin: null });
     conv = conversations.update(conv.id, { branch: `ragent/web-${conv.id.slice(0, 8)}` });
@@ -2388,7 +2524,7 @@ app.post('/api/conversations', async (req, res) => {
     scheduleConversation(conv.id);
     res.status(201).json({ conversation: webSummary(conversations.get(conv.id)) });
   } catch (e) {
-    res.status(500).json({ error: scrubToken(e.message) });
+    res.status(e.status || 500).json({ error: scrubToken(e.message) });
   }
 });
 
@@ -2830,6 +2966,7 @@ const server = app.listen(PORT, '0.0.0.0', () => {
   console.log(`Health: http://localhost:${PORT}/health`);
   console.log(`Serving static assets from: ${staticRoot}`);
   try { releaseOrphanDesks(); } catch (e) { console.error(`[conv] freeing orphan desks failed: ${e.message}`); }
+  team.start(); // first: what a colleague has is not resumed below
   resumePendingConversations();
   setInterval(() => { checkWakes().catch((e) => console.error(`[wake] ${e.message}`)); }, WAKE_POLL_MS);
   setTimeout(() => {
@@ -2838,6 +2975,7 @@ const server = app.listen(PORT, '0.0.0.0', () => {
 });
 
 process.on('SIGTERM', () => {
+  team.stop();
   server.close(() => process.exit(0));
 });
 
@@ -3140,6 +3278,7 @@ wss.on('connection', (ws, req) => {
 });
 
 process.on('SIGINT', () => {
+  team.stop();
   for (const [clientId, connection] of connections) {
     try {
       if (connection.ptyProcess) connection.ptyProcess.kill();
