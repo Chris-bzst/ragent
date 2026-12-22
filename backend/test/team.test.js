@@ -56,7 +56,7 @@ async function boot(w, extra = {}) {
   });
   await waitFor(async () => (await req('GET', '/health')).status === 200, `server up (${err})`);
   const srv = {
-    req, err: () => err,
+    req, port, err: () => err,
     kill: (sig = 'SIGKILL') => new Promise((r) => { if (proc.exitCode !== null || proc.signalCode) return r(); proc.once('exit', r); proc.kill(sig); setTimeout(() => proc.kill('SIGKILL'), 1500).unref(); return undefined; }),
     team: async () => (await req('GET', '/api/team')).body,
     log: async (id) => (await req('GET', `/api/team/${id}`)).body.log,
@@ -120,7 +120,7 @@ test('a colleague joins, talks, and stays the same one across crashes and restar
     await waitFor(() => w.starts('lead').length === n + 1, 'back');
     assert.deepStrictEqual(w.starts('lead').pop().start.slice(-2), ['--resume', session]);
     await waitFor(async () => (await srv.said('lead')).includes('survived'), 'did it after all');
-    assert.match(w.got('lead').pop(), /^\[ragent\] You were restarted in the middle/);
+    assert.match(w.got('lead').slice(-2)[0], /^\[ragent\] You were restarted in the middle.*handed to you again/s);
   });
 
   await t.test('a redeploy: what was running in the background is reported lost; idle colleagues are not bothered', async () => {
@@ -188,9 +188,42 @@ test('a colleague joins, talks, and stays the same one across crashes and restar
     await waitFor(async () => (await srv.said('lead')).includes('all-done'), 'all done');
     await waitFor(() => !w.state('lead').pending.length, 'nothing left over');
     // One that never works is given up, and said so.
-    await srv.tell('lead', 'FAIL:99 hopeless');
-    await waitFor(async () => (await srv.log('lead')).some((e) => /Given up after 5 tries: FAIL:99 hopeless/.test(e.text)), 'given up', 15000);
+    await srv.tell('lead', 'BAD hopeless');
+    await waitFor(async () => (await srv.log('lead')).some((e) => /Given up after 5 tries: BAD hopeless/.test(e.text)), 'given up', 15000);
     assert.strictEqual(w.state('lead').pending.length, 0);
+  });
+
+  await t.test('trouble that passes is waited out; one that crashes it every time is not', async () => {
+    await srv.tell('lead', 'FAIL:6 SAY:patience');
+    await waitFor(async () => (await srv.said('lead')).includes('patience'), 'after six failures', 30000);
+    await srv.tell('lead', 'DIE');
+    await waitFor(async () => (await srv.log('lead')).some((e) => /Given up after 5 tries: DIE/.test(e.text)), 'given up', 20000);
+    await srv.tell('lead', 'SAY:alive');
+    await waitFor(async () => (await srv.said('lead')).includes('alive'), 'works', 15000);
+    assert.ok(w.got('lead').every((x) => (x.match(/You were restarted/g) || []).length <= 1), 'nothing piles up');
+  });
+
+  await t.test('a turn of its own that fails is taken up again', async () => {
+    const n = w.got('lead').length;
+    await srv.tell('lead', 'SELF');
+    await waitFor(() => w.got('lead').slice(n).some((x) => /Your last turn failed before you could finish it/.test(x)), 'told to carry on');
+    await waitFor(() => !w.state('lead').pending.length && !w.state('lead').working, 'done');
+  });
+
+  await t.test('/clear: once, the new session is the one kept, and its costs count', async () => {
+    const before = w.state('lead').session;
+    await srv.tell('lead', '/clear');
+    await waitFor(() => w.state('lead').session !== before && !w.state('lead').pending.length, 'cleared');
+    const spent = (await srv.team()).spentToday;
+    await srv.tell('lead', 'COST:0.5 SAY:after-clear');
+    await waitFor(async () => (await srv.said('lead')).includes('after-clear'), 'goes on');
+    const more = (await srv.team()).spentToday - spent;
+    assert.ok(more > 0.45 && more < 0.55, String(more));
+    const n = w.starts('lead').length;
+    await srv.req('POST', '/api/team/lead/restart', {});
+    await waitFor(() => w.starts('lead').length > n, 'back');
+    assert.strictEqual(w.starts('lead').pop().start.pop(), w.state('lead').session);
+    assert.strictEqual(w.got('lead').filter((x) => x === '/clear').length, 1);
   });
 
   await t.test('messages that waited together are one turn, and done with', async () => {
@@ -286,6 +319,16 @@ test('the team: joining by directory, talking, mail, budget', async (t) => {
     assert.strictEqual((await srv.req('GET', '/api/conversations')).body.conversations.length, 0);
   });
 
+  await t.test('a member.json that cannot be read changes nothing, and is said', async () => {
+    const f = path.join(w.ws, 'team', 'dev', 'member.json');
+    fs.writeFileSync(f, '{ "name": "Dev", "repos": ["o/app"], }');
+    const dev = (await srv.team()).members.find((m) => m.id === 'dev');
+    assert.deepStrictEqual([dev.name, dev.repos], ['Dev', ['o/app']]);
+    assert.match(dev.trouble, /member\.json cannot be read/);
+    fs.writeFileSync(f, '{ "name": "Dev", "repos": ["o/app"] }');
+    assert.strictEqual((await srv.team()).members.find((m) => m.id === 'dev').trouble, null);
+  });
+
   await t.test('writes need JSON; unknown colleagues are 404', async () => {
     assert.strictEqual((await srv.req('POST', '/api/team/lead/messages', null)).status, 415);
     assert.strictEqual((await srv.tell('nobody', 'x')).status, 404);
@@ -320,7 +363,7 @@ test('settings are read as they are now; mail survives a redeploy; without a lea
   fs.mkdirSync(path.join(w.ws, 'agents'));
   fs.writeFileSync(path.join(w.ws, 'agents', 'agents.json'), JSON.stringify({ 'o/mine': {}, 'o/old': {} }));
   w.member('dev', { repos: ['o/mine'] });
-  const env = { RAGENT_GITHUB_TOKEN: '', RAGENT_RECONCILE: '1', RAGENT_TEAM_MAIL_MS: '60000', GITHUB_API_URL: `http://127.0.0.1:${gh.address().port}` };
+  const env = { RAGENT_GITHUB_TOKEN: '', RAGENT_RECONCILE: '1', RAGENT_TEAM_MAIL_MS: '60000', RAGENT_PROBE_SECRET: 'p', GITHUB_API_URL: `http://127.0.0.1:${gh.address().port}` };
   let srv = await boot(w, env);
   t.after(() => srv.kill());
   await waitFor(() => w.starts('dev').length, 'online');
@@ -341,11 +384,29 @@ test('settings are read as they are now; mail survives a redeploy; without a lea
   await srv.hook('issues', { action: 'labeled', label: { name: 'agent' }, repository: { full_name: 'o/new' }, sender: { login: 'chris' }, issue: { number: 7, title: 'T', user: { login: 'chris' }, labels: [{ name: 'agent' }] } });
   await waitFor(async () => (await srv.req('GET', '/api/conversations')).body.conversations.some((c) => c.repo === 'o/new'), 'a conversation');
 
+  // Handed over: the older engine lets go of it, wherever work comes from.
+  const [old] = (await srv.req('GET', '/api/conversations')).body.conversations.filter((c) => c.repo === 'o/old');
+  w.member('dev', { name: 'Dev', repos: ['o/mine', 'o/old'] });
+  const r = await srv.req('POST', `/api/conversations/${old.id}/messages`, { text: 'more' });
+  assert.deepStrictEqual([r.status, r.body.error], [409, "o/old is Dev's: write to them on the Team page"]);
+  const probe = { repo: 'o/old', branch: 'x', pr_number: 3, findings: [], summary: 'broken' };
+  const p = await srv.req('POST', '/api/probe', probe, { 'x-probe-signature-256': 'sha256=' + crypto.createHmac('sha256', 'p').update(JSON.stringify(probe)).digest('hex') });
+  assert.deepStrictEqual([p.status, p.body.colleague], [202, 'dev']);
+
   await srv.hook('issues', { action: 'closed', repository: { full_name: 'o/mine' }, sender: { login: 'chris' }, issue: { number: 1, title: 'T' } });
   await sleep(150);
   await srv.kill('SIGTERM');
   srv = await boot(w, env);
-  await waitFor(() => w.got('dev').some((x) => /o\/mine#1 "T" was closed/.test(x)), 'the event was kept');
+  await waitFor(() => w.got('dev').some((x) => /o\/mine#1 "T" was closed/.test(x) && /o\/old: Probe .* PR #3/.test(x)), 'the event was kept');
+  // Going down while someone works: nobody is brought back.
+  await srv.tell('dev', 'SLEEP:4000 COST:1');
+  await waitFor(() => w.state('dev').working, 'working');
+  const open = http.get({ host: '127.0.0.1', port: srv.port, path: '/api/team/stream' }, (res) => res.resume()); // keeps the server from exiting at once
+  open.on('error', () => {});
+  await sleep(100);
+  const n = w.starts('dev').length;
+  await srv.kill('SIGTERM');
+  assert.strictEqual(w.starts('dev').length, n);
 });
 
 test('GitHub events in one line', () => {

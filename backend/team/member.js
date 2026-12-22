@@ -12,6 +12,8 @@ const { summarizeTool } = require('../conversations/stream');
 const LOGIN = /not logged in|please run \/login|invalid api key|authentication_error|oauth token (has )?expired|API Error: 401/i;
 const LOGIN_ONLY = /^(not logged in|invalid api key)\s*·\s*please run \/login\.?$/i;
 const TRIES = 5; // how often a message is handed in before giving up on it
+// Trouble that passes by itself: waited out, however long it takes.
+const PASSING = /overloaded|rate.?limit|usage limit|limit reached|API Error: (408|429|5\d\d)|connection|network|timed? ?out|fetch failed|ECONN|ENOTFOUND|EAI_AGAIN/i;
 const LOG_MAX = 2 * 1024 * 1024; // past this, the older part of the log is dropped
 const today = () => new Date().toISOString().slice(0, 10);
 
@@ -78,7 +80,12 @@ class Member extends EventEmitter {
 
   // ── what it is ──────────────────────────────────────────────────────────
   config() {
-    const c = readJson(path.join(this.home, 'member.json'), {}) || {};
+    let c = {};
+    this.badConfig = null;
+    try { c = JSON.parse(fs.readFileSync(path.join(this.home, 'member.json'), 'utf8')) || {}; } catch (e) {
+      if (e.code !== 'ENOENT') { c = this.lastConfig || {}; this.badConfig = `member.json cannot be read (${e.message}); what it said before still counts`; }
+    }
+    this.lastConfig = c;
     return { name: String(c.name || this.id), lead: !!c.lead, paused: !!c.paused, repos: (Array.isArray(c.repos) ? c.repos : []).map(String) };
   }
 
@@ -95,7 +102,7 @@ class Member extends EventEmitter {
   summary() {
     const c = this.config();
     return {
-      id: this.id, ...c, status: this.status(), trouble: this.trouble, waiting: this.state.pending.length,
+      id: this.id, ...c, status: this.status(), trouble: this.trouble || this.badConfig, waiting: this.state.pending.length,
       background: this.tasks, spentToday: Math.round(this.spentToday() * 100) / 100, seq: this.seq,
     };
   }
@@ -218,17 +225,32 @@ class Member extends EventEmitter {
     const lost = this.state.working || this.state.lostTasks;
     this.tasks = [];
     if (this.state.started && lost) {
-      const again = this.state.pending.map((m) => m.text);
-      const text = `[ragent] You were restarted in the middle of your work. Your conversation, memory and reminders are kept; sub-agents and background commands that were running are gone. Check where things stand and carry on.${again.length ? `\n\nNot dealt with yet (you may have seen it):\n\n${again.join('\n\n')}` : ''}`;
-      this.save({ pending: [{ text }], working: false, lostTasks: false });
-    } else this.save({ pending: this.state.pending.map((m) => ({ text: m.text, tries: m.tries || 0 })), working: false, lostTasks: false });
+      const again = this._waiting();
+      const text = `[ragent] You were restarted in the middle of your work. Your conversation, memory and reminders are kept; sub-agents and background commands that were running are gone. Check where things stand and carry on.${again.length ? ' What you had not finished with is handed to you again; you may have seen it.' : ''}`;
+      this.save({ pending: [{ text, notice: true }, ...again], working: false, lostTasks: false });
+    } else this.save({ pending: this._waiting(), working: false, lostTasks: false });
     for (const m of this.state.pending) this._write(m);
     this.emit('change');
+  }
+
+  // What is to be handed in, without what Ragent itself had to say about it.
+  _waiting() {
+    return this.state.pending.filter((m) => !m.notice).map((m) => ({ text: m.text, tries: m.tries || 0 }));
+  }
+
+  // Messages it was at work on when something went wrong: one try more, and
+  // no more after TRIES.
+  _tried(pending) {
+    const all = pending.map((p) => (p.taken ? { ...p, tries: (p.tries || 0) + 1 } : p));
+    for (const p of all) if (p.tries >= TRIES) this.record('notice', `Given up after ${TRIES} tries: ${p.text.slice(0, 200)}`);
+    return all.filter((p) => !(p.tries >= TRIES));
   }
 
   _exited(code, err) {
     this.child = null;
     this.activity = [];
+    // It crashed: perhaps over what it was given.
+    if (this.wanted && !this.stopping) this.save({ pending: this._tried(this.state.pending) });
     if (!this.wanted) { this.emit('change'); return; }
     const said = err.trim();
     // The session it was to resume is gone, or was created just before a crash.
@@ -266,7 +288,11 @@ class Member extends EventEmitter {
 
   // ── what it does and says ───────────────────────────────────────────────
   _event(m) {
-    if (m.type === 'system' && m.subtype === 'init' && !this.state.started) this.save({ started: true });
+    if (m.type === 'system' && m.subtype === 'init') {
+      // `/clear` goes on in a new session, whose costs count from zero.
+      if (m.session_id && m.session_id !== this.state.session) this.save({ session: m.session_id, started: true, ...(this.fresh ? {} : { reported: 0 }) });
+      else if (!this.state.started) this.save({ started: true });
+    }
     if (m.type === 'system' && m.subtype === 'background_tasks_changed') {
       this.tasks = (m.tasks || []).map((t) => String(t.description || t.task_type || 'task').slice(0, 120));
       // Being stopped, it ends its tasks and reports none: they are lost all the same.
@@ -332,9 +358,17 @@ class Member extends EventEmitter {
     const failed = !stopped && (m.is_error || login);
     this.interrupted = false;
     // Dealt with; or, if the turn failed, to be handed in again.
-    let pending = failed ? this.state.pending.map((p) => (p.taken ? { text: p.text, failed: true, tries: (p.tries || 0) + (login ? 0 : 1) } : p)) : this.state.pending.filter((p) => !p.taken);
-    const givenUp = pending.filter((p) => p.tries >= TRIES);
-    pending = pending.filter((p) => !givenUp.includes(p));
+    let pending = this.state.pending;
+    if (failed) {
+      // A turn of its own (a reminder, a sub-agent that finished) had no message.
+      if (!pending.some((p) => p.taken)) pending = [...pending, { text: '[ragent] Your last turn failed before you could finish it. Check where things stand and carry on.', taken: true }];
+      if (!login && !PASSING.test(text)) pending = this._tried(pending);
+      pending = pending.map(({ taken, ...p }) => (taken ? { ...p, failed: true } : p));
+    } else {
+      // Commands like /clear are dealt with by the CLI, which does not hand them back.
+      const command = pending.some((p) => p.taken) ? null : pending.find((p) => /^\/[a-z]/i.test(p.text));
+      pending = pending.filter((p) => !p.taken && p !== command);
+    }
     this.save({ working: false, pending, reported, spend: { day: today(), usd: this.spentToday() + spent } });
     if (stopped) this.record('notice', 'Stopped. It is waiting for you.');
     else if (failed) {
@@ -346,8 +380,8 @@ class Member extends EventEmitter {
           ? 'Claude Code is not logged in here. Open the terminal, run `claude` and log in (or set CLAUDE_API_KEY), then write to me again. What reached me meanwhile is kept.'
           : `This turn failed: ${this.trouble}\nIt is tried again by itself.`);
       }
-      for (const p of givenUp) this.record('notice', `Given up after ${TRIES} tries: ${p.text.slice(0, 200)}`);
-      if (!login) this._retryLater();
+      if (!pending.some((p) => p.failed)) this.errors = 0; // nothing left to wait for
+      else if (!login) this._retryLater();
     } else {
       this.trouble = null;
       this.failures = 0;

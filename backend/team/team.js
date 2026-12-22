@@ -13,7 +13,7 @@ const TEMPLATES = { lead: 'lead.md', caretaker: 'caretaker.md' };
 
 class Team extends EventEmitter {
   // budget(): dollars the whole team may spend a day (0: no limit).
-  constructor({ home, stateDir, budget = () => 0, memberOptions = {}, scanMs = 5000, mailMs = 3000, github = {} }) {
+  constructor({ home, stateDir, budget = () => 0, memberOptions = {}, scanMs = 5000, mailMs = 3000, github = () => ({}) }) {
     super();
     Object.assign(this, { home, stateDir, budget, memberOptions, scanMs, mailMs, github });
     this.members = new Map();
@@ -31,6 +31,7 @@ class Team extends EventEmitter {
   }
 
   stop() {
+    this.closed = true;
     clearInterval(this.timer);
     for (const id of [...this.mail.keys()]) this.handIn(id); // kept for the next start
     for (const m of this.members.values()) m.stop();
@@ -38,6 +39,7 @@ class Team extends EventEmitter {
 
   // Bring online who should be, let go who left, mind the budget.
   scan() {
+    if (this.closed) return; // going down: nobody is brought back
     let ids = [];
     try { ids = fs.readdirSync(this.home).filter((n) => ID.test(n) && fs.existsSync(path.join(this.home, n, 'CLAUDE.md'))); } catch (e) {
       if (e.code !== 'ENOENT') throw e; // cannot look right now: nobody has left
@@ -130,14 +132,17 @@ class Team extends EventEmitter {
   // A webhook for a member. Lines arriving together (CI finishes in several
   // suites) go in together.
   githubEvent(m, event, payload) {
-    const text = describe(event, payload, this.github);
-    if (!text) return false;
+    const text = describe(event, payload, this.github());
+    if (text) this.post(m, text);
+    return !!text;
+  }
+
+  post(m, text) {
     if (!this.mail.has(m.id)) {
       this.mail.set(m.id, []);
       setTimeout(() => this.handIn(m.id), this.mailMs);
     }
     this.mail.get(m.id).push(text);
-    return true;
   }
 
   handIn(id) {

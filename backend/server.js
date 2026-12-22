@@ -242,8 +242,15 @@ function shortTitle(given, task) {
   return `${(sp > 40 ? cut.slice(0, sp) : cut).replace(/[\s,.;:(\-–—]+$/, '')}…`;
 }
 
+// A repository a colleague has is not worked on here: say whom to ask.
+function refuseOwned(repo) {
+  const m = repo && team.owner(repo);
+  if (m) throw Object.assign(new Error(`${repo} is ${m.config().name}'s: write to them on the Team page`), { status: 409 });
+}
+
 async function startWorker({ repo, task, title }) {
   repo = String(repo || '').trim();
+  refuseOwned(repo);
   task = String(task || '').trim();
   if (!task) throw Object.assign(new Error('a task is required'), { status: 400 });
   if (repo && !/^[\w.-]+\/[\w.-]+$/.test(repo)) throw Object.assign(new Error(`"${repo}" is not owner/repo`), { status: 400 });
@@ -311,6 +318,7 @@ app.post('/api/orch/workers/:ref/messages', orchJson, orchHandle(async (req) => 
   const c = workerOr404(req.params.ref);
   const text = req.body && typeof req.body.text === 'string' ? req.body.text.trim() : '';
   if (!text) return { status: 400, body: { error: 'empty message' } };
+  refuseOwned(c.repo);
   countOrchestratorAction();
   if (c.status === 'closed') conversations.update(c.id, { status: 'idle' }); // more work reopens it
   conversations.appendMessage(c.id, { from: { type: 'agent', login: 'orchestrator' }, channel: 'orchestrator', text });
@@ -361,6 +369,12 @@ app.post(['/api/probe', '/api/dispatch'], express.raw({ type: '*/*', limit: '2mb
     return res.status(400).json({ error: 'malformed payload (repo/branch/pr_number)' });
   }
 
+  const member = team.owner(p.repo);
+  if (member) {
+    team.post(member, p.kind === 'implement' ? `Probe (the acceptance agent) asks for issue ${p.repo}#${p.issue_number} to be implemented: ${p.title || ''}`
+      : p.kind === 'converse' ? `Probe (the acceptance agent) on ${p.repo}#${p.issue_number}: ${p.request || ''}` : `${p.repo}: ${formatFindings(p)}`);
+    return res.status(202).json({ accepted: true, status: 'queued', colleague: member.id });
+  }
   try {
     const from = { type: 'agent', login: 'probe' };
     let conv;
@@ -860,7 +874,7 @@ async function checkWakes() {
 async function checkWakesOnce() {
   const now = Date.now();
   for (const c of conversations.list()) {
-    if (!c.wakeAt || c.pinned) continue;
+    if (!c.wakeAt || c.pinned || (c.repo && team.owner(c.repo))) continue;
     if (c.status === 'closed') { conversations.update(c.id, { wakeAt: null, wakeReason: null }); continue; }
     if (Date.parse(c.wakeAt) > now) continue;
     // A conversation that lives only on a PR ends with it (no issue event
@@ -904,6 +918,8 @@ const activeRepos = new Set();
 function scheduleConversation(id) {
   // A running conversation re-checks for new messages when its turn ends.
   if (queuedIds.has(id) || runningIds.has(id)) return;
+  const { repo } = conversations.get(id) || {};
+  if (repo && team.owner(repo)) { console.error(`[conv] ${id} rests: ${repo} is a colleague's now`); return; }
   queuedIds.add(id);
   runQueue.push(id);
   conversations.emit('change', id);
@@ -2322,7 +2338,7 @@ const team = new Team({
     const n = v === '' || v === null || v === undefined ? NaN : Number(v);
     return Number.isFinite(n) && n >= 0 ? n : 50;
   },
-  github: { ownLogin: process.env.RAGENT_GITHUB_LOGIN || String(fileConfig().github_login || ''), label: ISSUE_LABEL },
+  github: () => ({ ownLogin: process.env.RAGENT_GITHUB_LOGIN || String(fileConfig().github_login || ''), label: ISSUE_LABEL }),
   scanMs: Number(process.env.RAGENT_TEAM_SCAN_MS || 5000),
   mailMs: Number(process.env.RAGENT_TEAM_MAIL_MS || 3000),
   memberOptions: {
@@ -2470,6 +2486,7 @@ app.post('/api/conversations/:id/messages', (req, res) => {
   if (!c) return res.status(404).json({ error: 'conversation not found' });
   const text = req.body && typeof req.body.text === 'string' ? req.body.text.trim() : '';
   if (!text) return res.status(400).json({ error: 'empty message' });
+  try { refuseOwned(c.repo); } catch (e) { return res.status(e.status).json({ error: e.message }); }
   if (c.status === 'closed') conversations.update(c.id, { status: 'idle' }); // writing to it reopens it
   conversations.appendMessage(c.id, { from: { type: 'human', login: webAuthor(req) }, channel: 'web', text });
   scheduleConversation(c.id);
@@ -2482,6 +2499,7 @@ app.post('/api/conversations', async (req, res) => {
   if (!text) return res.status(400).json({ error: 'empty message' });
   if (!knownRepos().includes(repo)) return res.status(400).json({ error: `unknown repository "${repo}" (register it in agents.json first)` });
   try {
+    refuseOwned(repo);
     const base = await repoDefaultBranch(repo);
     let conv = conversations.create({ repo, title: text.split('\n')[0].slice(0, 80), web: true, base, depth: 0, origin: null });
     conv = conversations.update(conv.id, { branch: `ragent/web-${conv.id.slice(0, 8)}` });
@@ -2490,7 +2508,7 @@ app.post('/api/conversations', async (req, res) => {
     scheduleConversation(conv.id);
     res.status(201).json({ conversation: webSummary(conversations.get(conv.id)) });
   } catch (e) {
-    res.status(500).json({ error: scrubToken(e.message) });
+    res.status(e.status || 500).json({ error: scrubToken(e.message) });
   }
 });
 
@@ -2932,8 +2950,8 @@ const server = app.listen(PORT, '0.0.0.0', () => {
   console.log(`Health: http://localhost:${PORT}/health`);
   console.log(`Serving static assets from: ${staticRoot}`);
   try { releaseOrphanDesks(); } catch (e) { console.error(`[conv] freeing orphan desks failed: ${e.message}`); }
+  team.start(); // first: what a colleague has is not resumed below
   resumePendingConversations();
-  team.start();
   setInterval(() => { checkWakes().catch((e) => console.error(`[wake] ${e.message}`)); }, WAKE_POLL_MS);
   setTimeout(() => {
     reconcileSweep().catch((e) => console.error('[reconcile] sweep failed:', scrubToken(e.message)));

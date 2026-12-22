@@ -32,6 +32,13 @@
     if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
     return j;
   }
+  // Rebuild a part only when what it shows is different.
+  function put(node, shows, build) {
+    const key = JSON.stringify(shows);
+    if (node.shows === key) return;
+    node.shows = key;
+    node.replaceChildren(...build());
+  }
   const STATUS = { idle: 'online', working: 'working', background: 'working in the background', restarting: 'coming back online', offline: 'offline' };
 
   function hireForm(kind, placeholder, button) {
@@ -60,11 +67,11 @@
     // Do not rebuild a form someone is typing in.
     const typing = $('#people').contains(document.activeElement) && document.activeElement.tagName === 'INPUT';
     if (!typing) {
-      $('#people').replaceChildren(...t.members.map((m) => el('button', { class: `person${m.id === st.here ? ' here' : ''}`, onclick: () => open(m.id) },
+      put($('#people'), [st.here, t.gone, t.members.map((m) => [m.id, m.name, m.lead, m.status])], () => [...t.members.map((m) => el('button', { class: `person${m.id === st.here ? ' here' : ''}`, onclick: () => open(m.id) },
         el('div', { class: 'name' }, el('span', { class: `dot ${m.status}` }), m.name),
         el('div', { class: 'sub' }, `${m.lead ? 'lead · ' : ''}${STATUS[m.status]}`))),
       ...(t.gone.includes('lead') ? [el('div', { class: 'hire' }, el('div', { class: 'why' }, 'The team has no lead: the one you tell what you need.'), hireForm('lead', 'Name a lead', 'Bring in'))] : []),
-      ...(t.gone.includes('caretaker') && !t.gone.includes('lead') ? [el('div', { class: 'hire' }, el('div', { class: 'why' }, 'Someone to look after this place: disk, versions, logins, webhooks, and Ragent itself.'), hireForm('caretaker', 'Name a caretaker', 'Bring in'))] : []));
+      ...(t.gone.includes('caretaker') && !t.gone.includes('lead') ? [el('div', { class: 'hire' }, el('div', { class: 'why' }, 'Someone to look after this place: disk, versions, logins, webhooks, and Ragent itself.'), hireForm('caretaker', 'Name a caretaker', 'Bring in'))] : [])]);
     }
     renderPane();
   }
@@ -96,20 +103,24 @@
       pane.replaceChildren(el('div', { class: 'head' }), el('div', { id: 'log', 'aria-live': 'polite' }),
         el('div', { class: 'compose' }, input, el('button', { class: 'primary', title: 'Ctrl/⌘ + Enter', onclick: send }, 'Send')));
     }
-    const act = (what) => async (ev) => { ev.target.disabled = true; try { await api('POST', `/api/team/${m.id}/${what}`, {}); } catch (e) { alert(e.message); } load(m.id); };
-    pane.querySelector('.head').replaceChildren(el('div', { class: 'who' }, el('strong', {}, m.name), ' ',
-      el('span', { class: 'sub' }, [STATUS[m.status], m.background.length ? `${m.background.length} in the background` : '', m.repos.join(', '), `$${m.spentToday.toFixed(2)} today`].filter(Boolean).join(' · ')),
+    const act = (what) => async (ev) => { ev.target.disabled = true; try { await api('POST', `/api/team/${m.id}/${what}`, {}); } catch (e) { alert(e.message); } ev.target.disabled = false; load(m.id); };
+    const spent = `$${m.spentToday.toFixed(2)} today`;
+    put(pane.querySelector('.head'), [m.name, m.status, m.background.length, m.repos, spent, m.trouble], () => [el('div', { class: 'who' }, el('strong', {}, m.name), ' ',
+      el('span', { class: 'sub' }, [STATUS[m.status], m.background.length ? `${m.background.length} in the background` : '', m.repos.join(', '), spent].filter(Boolean).join(' · ')),
       m.trouble ? el('div', { class: 'trouble' }, m.trouble) : null),
     ...(m.status === 'working' ? [el('button', { onclick: act('interrupt') }, 'Stop')] : []),
-    ...(m.status !== 'offline' ? [el('button', { title: 'Conversation, memory and reminders are kept', onclick: act('restart') }, 'Restart')] : []));
+    ...(m.status !== 'offline' ? [el('button', { title: 'Conversation, memory and reminders are kept', onclick: act('restart') }, 'Restart')] : [])]);
     const log = $('#log');
-    const atEnd = log.scrollHeight - log.scrollTop - log.clientHeight < 80 || !log.childElementCount;
-    log.replaceChildren(...d.log.map(entry));
-    if (!d.log.length) log.append(el('div', { class: 'note' }, 'Nothing said yet.'));
+    const atEnd = log.scrollHeight - log.scrollTop - log.clientHeight < 80 || log.dataset.id !== m.id;
+    if (log.dataset.id !== m.id) { log.dataset.id = m.id; log.last = 0; log.replaceChildren(el('div', { class: 'doing' })); }
+    const now = log.lastElementChild; // what they are doing stays last
+    const fresh = d.log.filter((e) => e.seq > log.last);
+    for (const e of fresh) { now.before(entry(e)); log.last = e.seq; }
     const doing = [];
     if (m.status === 'working' || m.status === 'background') doing.push(...d.activity.slice(-6).map((a) => (a.kind === 'tool' ? el('div', {}, a.sub ? '  ↳ ' : '', el('span', { class: 'tool' }, a.tool), ` ${a.detail}`) : el('div', {}, a.text))));
     doing.push(...m.background.map((b) => el('div', {}, `In the background: ${b}`)));
-    if (doing.length) log.append(el('div', { class: 'doing' }, doing));
+    now.hidden = !doing.length;
+    put(now, [m.status, m.background, d.activity.slice(-6)], () => doing);
     if (atEnd) log.scrollTop = log.scrollHeight;
   }
 
