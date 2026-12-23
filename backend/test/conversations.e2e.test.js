@@ -1398,8 +1398,7 @@ test('PR #13 review regressions', async (t) => {
   await t.test('a pending wake-up survives a failed turn', async () => {
     await webhook(srv.port, 'issues', labeled(201, 'WAKE:1h'));
     await waitFor(() => repliesOn(gh, 201).length === 1, 'reply on #201');
-    const wakeAt = meta(world, convOf(201)).wakeAt;
-    assert.ok(wakeAt);
+    const wakeAt = await waitFor(() => meta(world, convOf(201)).wakeAt, 'the wake-up saved'); // just after the reply is posted
     fs.writeFileSync(path.join(world.home, 'fail-next'), '');
     await webhook(srv.port, 'issue_comment', ragentComment(201, 'this turn fails'));
     await waitFor(() => meta(world, convOf(201)).status === 'failed', 'failed turn');
