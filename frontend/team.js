@@ -41,38 +41,16 @@
   }
   const STATUS = { idle: 'online', working: 'working', background: 'working in the background', restarting: 'coming back online', offline: 'offline' };
 
-  function hireForm(kind, placeholder, button) {
-    const input = el('input', { placeholder, maxlength: 40, 'aria-label': placeholder, required: '' });
-    const go = el('button', { class: 'primary', type: 'submit' }, button);
-    return el('form', { onsubmit: async (e) => {
-      e.preventDefault();
-      go.disabled = true;
-      try { st.team = await api('POST', '/api/team', { kind, name: input.value, language: navigator.language }); st.here = kind; await open(kind); } catch (err) { alert(err.message); go.disabled = false; }
-    } }, input, go);
-  }
-
   function render() {
     const t = st.team;
     if (!t) return;
     $('#spend').textContent = `Today $${t.spentToday.toFixed(2)}${t.budget ? ` of $${t.budget}` : ''}`;
     const main = $('#main');
-    if (!t.members.length) {
-      if ($('.welcome')) return;
-      main.replaceChildren(el('div', { class: 'welcome' }, el('h2', {}, 'Nobody works here yet'),
-        el('p', {}, 'Start with one colleague: the lead. You tell them what you need; they do it, follow it through, and get back to you. They stay online, remember, and can bring in others later.'),
-        hireForm('lead', 'Give them a name', 'Bring them in')));
-      return;
-    }
+    if (!t.members.length) { main.replaceChildren(el('div', { class: 'note', style: 'padding:20px' }, 'Nobody is here (RAGENT_TEAM=0).')); return; }
     if (!$('#people')) main.replaceChildren(el('nav', { id: 'people' }), el('section', { id: 'pane' }));
-    // Do not rebuild a form someone is typing in.
-    const typing = $('#people').contains(document.activeElement) && document.activeElement.tagName === 'INPUT';
-    if (!typing) {
-      put($('#people'), [st.here, t.gone, t.members.map((m) => [m.id, m.name, m.lead, m.status])], () => [...t.members.map((m) => el('button', { class: `person${m.id === st.here ? ' here' : ''}`, onclick: () => open(m.id) },
+      put($('#people'), [st.here, t.members.map((m) => [m.id, m.name, m.lead, m.status])], () => t.members.map((m) => el('button', { class: `person${m.id === st.here ? ' here' : ''}`, onclick: () => open(m.id) },
         el('div', { class: 'name' }, el('span', { class: `dot ${m.status}` }), m.name),
-        el('div', { class: 'sub' }, `${m.lead ? 'lead · ' : ''}${STATUS[m.status]}`))),
-      ...(t.gone.includes('lead') ? [el('div', { class: 'hire' }, el('div', { class: 'why' }, 'The team has no lead: the one you tell what you need.'), hireForm('lead', 'Name a lead', 'Bring in'))] : []),
-      ...(t.gone.includes('caretaker') && !t.gone.includes('lead') ? [el('div', { class: 'hire' }, el('div', { class: 'why' }, 'Someone to look after this place: disk, versions, logins, webhooks, and Ragent itself.'), hireForm('caretaker', 'Name a caretaker', 'Bring in'))] : [])]);
-    }
+        el('div', { class: 'sub' }, `${m.lead ? 'lead · ' : ''}${STATUS[m.status]}`))));
     renderPane();
   }
 
@@ -110,6 +88,7 @@
       m.trouble ? el('div', { class: 'trouble' }, m.trouble) : null),
     ...(m.status === 'working' ? [el('button', { onclick: act('interrupt') }, 'Stop')] : []),
     ...(m.status !== 'offline' ? [el('button', { title: 'Conversation, memory and reminders are kept', onclick: act('restart') }, 'Restart')] : [])]);
+    pane.querySelector('.compose textarea').placeholder = `Write to ${m.name}`; // they may have been given a name
     const log = $('#log');
     const atEnd = log.scrollHeight - log.scrollTop - log.clientHeight < 80 || log.dataset.id !== m.mark;
     if (log.dataset.id !== m.mark) { log.dataset.id = m.mark; // someone else, perhaps under the same id
@@ -117,6 +96,11 @@
     const now = log.lastElementChild; // what they are doing stays last
     const fresh = d.log.filter((e) => e.seq > log.last);
     for (const e of fresh) { now.before(entry(e)); log.last = e.seq; }
+    if (!d.log.length && !log.querySelector('.hello')) {
+      now.before(el('div', { class: 'note hello' }, m.lead
+        ? `This is the lead of your team, here for you. Say what you need, in your own words and language: work on a repository, a question, or a new colleague ("bring in someone to review code"). Give them a name if you like.`
+        : 'Nothing said yet.'));
+    } else if (d.log.length && log.querySelector('.hello')) log.querySelector('.hello').remove();
     const doing = [];
     if (m.status === 'working' || m.status === 'background') doing.push(...d.activity.slice(-6).map((a) => (a.kind === 'tool' ? el('div', {}, a.sub ? '  ↳ ' : '', el('span', { class: 'tool' }, a.tool), ` ${a.detail}`) : el('div', {}, a.text))));
     doing.push(...m.background.map((b) => el('div', {}, `In the background: ${b}`)));

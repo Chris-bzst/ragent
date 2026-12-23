@@ -24,7 +24,7 @@ async function boot(extraEnv) {
   const port = await freePort();
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ragent-test-'));
   const env = {
-    PATH: process.env.PATH, PORT: String(port), HOME: dir, WORKSPACE_DIR: dir,
+    PATH: process.env.PATH, PORT: String(port), RAGENT_TEAM: '0', HOME: dir, WORKSPACE_DIR: dir,
     SESSION_STORE_PATH: path.join(dir, 'sessions'), RAGENT_RECONCILE: '0', SHELL: '/bin/sh',
     ...extraEnv,
   };

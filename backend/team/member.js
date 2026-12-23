@@ -329,7 +329,7 @@ class Member extends EventEmitter {
     for (const part of m.message.content) {
       if (part.type === 'tool_use') {
         const i = part.input || {};
-        if (part.name === 'SendMessage' && !m.parent_tool_use_id) this.record('peer', i.message || i.summary || '', { to: String(i.to || '') });
+        if (part.name === 'SendMessage' && !m.parent_tool_use_id) this.record('peer', i.message || i.summary || '', { to: this.nameOf ? this.nameOf(String(i.to || '')) : String(i.to || '') });
         this._act({ kind: 'tool', tool: part.name, detail: this.scrub(summarizeTool(part.name, i)), sub: !!m.parent_tool_use_id });
       } else if (part.type === 'text' && part.text.trim()) {
         this._act({ kind: 'say', text: this.scrub(part.text.trim().slice(0, 300)), sub: !!m.parent_tool_use_id });

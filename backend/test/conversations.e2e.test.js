@@ -110,7 +110,7 @@ async function bootServer(world, gh, extraEnv = {}, { legacyNames = false } = {}
   const port = await freePort();
   fs.writeFileSync(path.join(world.home, 'server-port'), String(port));
   const env = {
-    PATH: process.env.PATH, PORT: String(port), HOME: world.home, WORKSPACE_DIR: world.ws,
+    PATH: process.env.PATH, PORT: String(port), RAGENT_TEAM: '0', HOME: world.home, WORKSPACE_DIR: world.ws,
     SESSION_STORE_PATH: path.join(world.ws, 'sessions'), RAGENT_RECONCILE: '0',
     GITHUB_WEBHOOK_SECRET: SECRET,
     ...(legacyNames

@@ -57,7 +57,7 @@ async function pump() {
   out({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Bash', input: { command: 'look around' } }] } });
   if (/\bDIE\b/.test(text)) process.exit(1);
   let m;
-  if ((m = text.match(/PEER:(\S+?):(\S+)/))) out({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'SendMessage', input: { to: m[1], message: m[2] } }] } });
+  if ((m = text.match(/PEER:(\S+):(\S+)/))) out({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'SendMessage', input: { to: m[1], message: m[2] } }] } });
   if (/\bCHILD\b/.test(text)) note({ child: require('child_process').spawn('sleep', ['300'], { stdio: 'ignore', detached: true }).pid });
   let failing = false;
   if ((m = text.match(/FAIL:(\d+)/))) failing = Number(m[1]) >= fs.readFileSync(path.join(home, 'live-calls.jsonl'), 'utf8').split('\n').filter((l) => l.includes('"got":') && new RegExp(`${m[0]}\\b`).test(l)).length;

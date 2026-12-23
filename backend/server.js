@@ -2272,6 +2272,9 @@ const staticRoot = staticCandidates.find((candidate) => {
   }
 }) || path.join(__dirname, '../frontend');
 
+// The front door is the team, with the lead first; the terminal is a room of its own.
+app.get('/', (req, res) => res.sendFile(path.join(staticRoot, 'team.html')));
+app.get('/terminal', (req, res) => res.sendFile(path.join(staticRoot, 'index.html')));
 app.use(express.static(staticRoot));
 
 // ==================== Conversations (web view) ====================
@@ -2349,6 +2352,10 @@ function memberEnv(m) {
 const team = new Team({
   home: path.join(WORKSPACE_DIR, 'team'),
   stateDir: path.join(RAGENT_STATE_DIR, 'team'),
+  newLead: () => { // what the operator had already said to the colleague of the older chat goes along
+    const { name } = colleague.identity();
+    return { name: name && name !== 'Ragent' ? name : 'Lead', about: colleague.memory() };
+  },
   budget: () => { // 0: no limit; anything that is not a number: the default
     const v = process.env.RAGENT_DAILY_BUDGET_USD || fileConfig().daily_budget_usd;
     const n = v === '' || v === null || v === undefined ? NaN : Number(v);
@@ -2369,7 +2376,6 @@ const team = new Team({
 });
 const teamState = () => ({
   members: team.list(), spentToday: Math.round(team.spentToday() * 100) / 100, budget: Number(team.budget()) || 0,
-  gone: ['lead', 'caretaker'].filter((k) => !team.get(k)),
 });
 const memberOr404 = (req, res) => {
   const m = team.get(req.params.id);
@@ -2390,13 +2396,6 @@ app.get('/api/team/stream', (req, res) => {
 app.get('/api/team/:id', (req, res) => {
   const m = memberOr404(req, res);
   if (m) res.json({ member: m.summary(), log: m.shown(200), activity: m.activity });
-});
-app.post('/api/team', (req, res) => {
-  try {
-    const { kind, name, language } = req.body || {};
-    team.hire(String(kind || ''), name, { about: colleague.memory(), language: String(language || '') });
-    res.status(201).json(teamState());
-  } catch (e) { res.status(e.status || 500).json({ error: scrubToken(e.message) }); }
 });
 app.post('/api/team/:id/messages', (req, res) => {
   const m = memberOr404(req, res);
@@ -2966,7 +2965,7 @@ const server = app.listen(PORT, '0.0.0.0', () => {
   console.log(`Health: http://localhost:${PORT}/health`);
   console.log(`Serving static assets from: ${staticRoot}`);
   try { releaseOrphanDesks(); } catch (e) { console.error(`[conv] freeing orphan desks failed: ${e.message}`); }
-  team.start(); // first: what a colleague has is not resumed below
+  if (String(process.env.RAGENT_TEAM) !== '0') team.start(); // first: what a colleague has is not resumed below
   resumePendingConversations();
   setInterval(() => { checkWakes().catch((e) => console.error(`[wake] ${e.message}`)); }, WAKE_POLL_MS);
   setTimeout(() => {

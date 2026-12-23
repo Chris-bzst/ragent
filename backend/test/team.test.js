@@ -72,19 +72,25 @@ test('a colleague joins, talks, and stays the same one across crashes and restar
   let srv = await boot(w);
   t.after(() => srv.kill());
 
-  await t.test('hired from the page: a home, a charter with its name, and a first message', async () => {
-    assert.deepStrictEqual((await srv.team()).gone, ['lead', 'caretaker']);
-    assert.strictEqual((await srv.req('POST', '/api/team', { kind: 'lead', name: ' ' })).status, 400);
-    assert.strictEqual((await srv.req('POST', '/api/team', { kind: '../x', name: 'A' })).status, 400);
-    assert.strictEqual((await srv.req('POST', '/api/team', { kind: 'lead', name: '小林', language: 'zh-CN' })).status, 201);
-    const md = fs.readFileSync(path.join(w.ws, 'team', 'lead', 'CLAUDE.md'), 'utf8');
-    assert.match(md, /^# You are 小林\n/);
-    assert.ok(!md.includes('{{'));
-    await waitFor(() => /You have just joined.*browser is set to zh-CN/.test(w.got('lead')[0]), 'first message');
-    assert.strictEqual((await srv.req('POST', '/api/team', { kind: 'lead', name: 'B' })).status, 409);
+  await t.test('the lead is there from the start, quietly, and is the front door', async () => {
+    await waitFor(() => w.starts('lead').length, 'online');
     const [m] = (await srv.team()).members;
-    assert.deepStrictEqual([m.name, m.lead], ['小林', true]);
+    assert.deepStrictEqual([m.id, m.name, m.lead], ['lead', 'Lead', true]);
+    const md = fs.readFileSync(path.join(w.ws, 'team', 'lead', 'CLAUDE.md'), 'utf8');
+    assert.match(md, /^# You are Lead\n/);
+    assert.ok(!md.includes('{{'));
+    assert.ok(fs.existsSync(md.match(/copy `(\S+caretaker\.md)`/)[1]), 'the ready charter is where it says');
     assert.strictEqual(w.starts('lead')[0].cwd, path.join(w.ws, 'team', 'lead'));
+    await sleep(300);
+    assert.deepStrictEqual(w.got('lead'), [], 'costs nothing until it is needed');
+    const page = (url) => new Promise((r) => http.get({ host: '127.0.0.1', port: srv.port, path: url }, (res) => { let b = ''; res.on('data', (c) => (b += c)); res.on('end', () => r(b)); }));
+    assert.match(await page('/'), /team\.js/);
+    assert.match(await page('/terminal'), /xterm/);
+    // It takes the name it is given (its own file, its own edit).
+    fs.writeFileSync(path.join(w.ws, 'team', 'lead', 'member.json'), JSON.stringify({ name: '小林', lead: true, repos: [] }));
+    assert.strictEqual((await srv.team()).members[0].name, '小林');
+    await srv.req('POST', '/api/team/lead/restart', {});
+    await waitFor(() => w.starts('lead').length === 2, 'back');
   });
 
   await t.test('says what it says, whole characters and no token; [silent] is not shown', async () => {
@@ -294,7 +300,9 @@ test('the team: joining by directory, talking, mail, budget', async (t) => {
     w.member('dev', { name: 'Dev', repos: ['o/app'] });
     await waitFor(() => w.starts('dev').length, 'dev online');
     await srv.tell('dev', 'PEER:lead:hello');
-    await waitFor(async () => (await srv.log('dev')).some((e) => e.kind === 'peer' && e.to === 'lead' && e.text === 'hello'), 'their talk is visible');
+    await waitFor(async () => (await srv.log('dev')).some((e) => e.kind === 'peer' && e.to === 'Lin' && e.text === 'hello'), 'their talk is visible');
+    await srv.tell('dev', `PEER:uds:/tmp/cc-socks/${w.starts('lead').pop().pid}.sock:by-socket`);
+    await waitFor(async () => (await srv.log('dev')).some((e) => e.kind === 'peer' && e.to === 'Lin' && e.text === 'by-socket'), 'by name, not by socket');
     w.member('temp');
     await waitFor(() => w.starts('temp').length, 'temp online');
     const { pid } = w.starts('temp')[0];
@@ -366,7 +374,7 @@ test('the team: joining by directory, talking, mail, budget', async (t) => {
   });
 });
 
-test('settings are read as they are now; mail survives a redeploy; without a lead the older engine goes on', async (t) => {
+test('settings are read as they are now; mail survives a redeploy; the older engine keeps what it has until it is handed over', async (t) => {
   const w = world();
   const gh = http.createServer((q, r) => { // GitHub, with one labeled issue in every repository
     r.setHeader('content-type', 'application/json');
@@ -380,7 +388,7 @@ test('settings are read as they are now; mail survives a redeploy; without a lea
   config({ github_token: 'first-token' });
   fs.mkdirSync(path.join(w.ws, 'agents'));
   fs.writeFileSync(path.join(w.ws, 'agents', 'agents.json'), JSON.stringify({ 'o/mine': {}, 'o/old': {} }));
-  w.member('dev', { repos: ['o/mine'] });
+  w.member('dev', { name: 'Dev', lead: true, repos: ['o/mine'] });
   const env = { RAGENT_GITHUB_TOKEN: '', RAGENT_RECONCILE: '1', RAGENT_TEAM_MAIL_MS: '60000', RAGENT_PROBE_SECRET: 'p', GITHUB_API_URL: `http://127.0.0.1:${gh.address().port}` };
   let srv = await boot(w, env);
   t.after(() => srv.kill());
@@ -398,13 +406,13 @@ test('settings are read as they are now; mail survives a redeploy; without a lea
   // The sweep at boot leaves a colleague's repository alone.
   await waitFor(async () => (await srv.req('GET', '/api/conversations')).body.conversations.some((c) => c.repo === 'o/old'), 'the other is picked up as before');
   assert.ok(!(await srv.req('GET', '/api/conversations')).body.conversations.some((c) => c.repo === 'o/mine'));
-  // Nobody leads: a repository nobody has is not for whoever happens to be there.
-  await srv.hook('issues', { action: 'labeled', label: { name: 'agent' }, repository: { full_name: 'o/new' }, sender: { login: 'chris' }, issue: { number: 7, title: 'T', user: { login: 'chris' }, labels: [{ name: 'agent' }] } });
-  await waitFor(async () => (await srv.req('GET', '/api/conversations')).body.conversations.some((c) => c.repo === 'o/new'), 'a conversation');
-
   // Handed over: the older engine lets go of it, wherever work comes from.
   const [old] = (await srv.req('GET', '/api/conversations')).body.conversations.filter((c) => c.repo === 'o/old');
-  w.member('dev', { name: 'Dev', repos: ['o/mine', 'o/old'] });
+  // What the older engine had not dealt with goes along.
+  const metaFile = path.join(w.ws, '.ragent', 'conversations', old.id, 'meta.json');
+  await waitFor(() => JSON.parse(fs.readFileSync(metaFile, 'utf8')).status !== 'running', 'its turn is over');
+  fs.writeFileSync(metaFile, JSON.stringify({ ...JSON.parse(fs.readFileSync(metaFile, 'utf8')), processedSeq: 0, failures: 0, status: 'idle' }));
+  w.member('dev', { name: 'Dev', lead: true, repos: ['o/mine', 'o/old'] });
   const r = await srv.req('POST', `/api/conversations/${old.id}/messages`, { text: 'more' });
   assert.deepStrictEqual([r.status, r.body.error], [409, "o/old is Dev's: write to them on the Team page"]);
   const probe = { repo: 'o/old', branch: 'x', pr_number: 3, findings: [], summary: 'broken' };
@@ -414,19 +422,13 @@ test('settings are read as they are now; mail survives a redeploy; without a lea
   const bad = { ...probe, findings: [null] };
   assert.strictEqual((await srv.req('POST', '/api/probe', bad, { 'x-probe-signature-256': 'sha256=' + crypto.createHmac('sha256', 'p').update(JSON.stringify(bad)).digest('hex') })).status, 500);
   assert.strictEqual((await srv.req('GET', '/health')).status, 200, 'still up');
-  // What the older engine had not dealt with goes along.
-  const [left] = (await srv.req('GET', '/api/conversations')).body.conversations.filter((c) => c.repo === 'o/new');
-  const metaFile = path.join(w.ws, '.ragent', 'conversations', left.id, 'meta.json');
-  await waitFor(() => JSON.parse(fs.readFileSync(metaFile, 'utf8')).status !== 'running', 'its turn is over');
-  fs.writeFileSync(metaFile, JSON.stringify({ ...JSON.parse(fs.readFileSync(metaFile, 'utf8')), processedSeq: 0, failures: 0, status: 'idle' }));
-  w.member('dev', { name: 'Dev', repos: ['o/mine', 'o/old', 'o/new'] });
 
   await srv.hook('issues', { action: 'closed', repository: { full_name: 'o/mine' }, sender: { login: 'chris' }, issue: { number: 1, title: 'T' } });
   await sleep(150);
   await srv.kill('SIGTERM');
   srv = await boot(w, env);
   await waitFor(() => w.got('dev').some((x) => /o\/mine#1 "T" was closed/.test(x) ) , 'the event was kept');
-  await waitFor(() => w.got('dev').some((x) => /Left over from an earlier conversation on o\/new#7.*now yours:\nchris: /s.test(x)), 'what was left over');
+  await waitFor(() => w.got('dev').some((x) => /Left over from an earlier conversation on o\/old#5.*now yours:\nchris: /s.test(x)), 'what was left over');
   // Going down while someone works: nobody is brought back.
   await srv.tell('dev', 'SLEEP:4000 COST:1');
   await waitFor(() => w.state('dev').working, 'working');

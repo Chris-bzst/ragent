@@ -9,13 +9,13 @@ const { describe } = require('./github');
 
 const today = () => new Date().toISOString().slice(0, 10);
 const ID = /^[a-z0-9][a-z0-9-]{0,30}$/;
-const TEMPLATES = { lead: 'lead.md', caretaker: 'caretaker.md' };
 
 class Team extends EventEmitter {
   // budget(): dollars the whole team may spend a day (0: no limit).
-  constructor({ home, stateDir, budget = () => 0, memberOptions = {}, scanMs = 5000, mailMs = 3000, github = () => ({}) }) {
+  // newLead(): { name, about } for a lead who is just starting.
+  constructor({ home, stateDir, budget = () => 0, memberOptions = {}, scanMs = 5000, mailMs = 3000, github = () => ({}), newLead = () => ({}) }) {
     super();
-    Object.assign(this, { home, stateDir, budget, memberOptions, scanMs, mailMs, github });
+    Object.assign(this, { home, stateDir, budget, memberOptions, scanMs, mailMs, github, newLead });
     this.members = new Map();
     this.mail = new Map(); // id → GitHub lines collected for a moment
     this.setMaxListeners(0);
@@ -40,6 +40,21 @@ class Team extends EventEmitter {
   // Bring online who should be, let go who left, mind the budget.
   scan() {
     if (this.closed) return; // going down: nobody is brought back
+    this._meet();
+    this.ensureLead();
+    const over = this.overBudget();
+    for (const m of this.members.values()) {
+      const why = over ? `Today's budget of $${this.budget()} is used up; the team goes on tomorrow (UTC), or when RAGENT_DAILY_BUDGET_USD is raised.`
+        : m.config().paused ? 'Paused (member.json).' : null;
+      if (why && m.wanted) { m.stop(why); if (over) m.record('notice', why); } else if (why) m.trouble = why;
+      else if (!m.wanted) { m.trouble = null; m.start(); }
+      // A new GitHub token reaches it with its next start: when it has nothing to lose.
+      else if (m.status() === 'idle' && !m.state.pending.length && m.usedCredentials !== m.credentials()) m.restart();
+    }
+  }
+
+  // Who is here, by their directories.
+  _meet() {
     let ids = [];
     try { ids = fs.readdirSync(this.home).filter((n) => ID.test(n) && fs.existsSync(path.join(this.home, n, 'CLAUDE.md'))); } catch (e) {
       if (e.code !== 'ENOENT') throw e; // cannot look right now: nobody has left
@@ -55,18 +70,14 @@ class Team extends EventEmitter {
       const m = new Member({ id, home: path.join(this.home, id), stateDir: path.join(this.stateDir, id), ...this.memberOptions });
       m.on('change', () => this.emit('change', id));
       m.on('activity', (ev) => this.emit('activity', id, ev));
+      m.nameOf = (to) => {
+        const pid = Number((String(to).match(/^uds:.*\/(\d+)\.sock$/) || [])[1]);
+        const other = [...this.members.values()].find((x) => x.id === to || (pid && x.child && x.child.pid === pid));
+        return other ? other.config().name : to;
+      };
       m.on('spent', (usd) => { this.addSpend(usd); this.scan(); });
       this.members.set(id, m);
       this.emit('change', id);
-    }
-    const over = this.overBudget();
-    for (const m of this.members.values()) {
-      const why = over ? `Today's budget of $${this.budget()} is used up; the team goes on tomorrow (UTC), or when RAGENT_DAILY_BUDGET_USD is raised.`
-        : m.config().paused ? 'Paused (member.json).' : null;
-      if (why && m.wanted) { m.stop(why); if (over) m.record('notice', why); } else if (why) m.trouble = why;
-      else if (!m.wanted) { m.trouble = null; m.start(); }
-      // A new GitHub token reaches it with its next start: when it has nothing to lose.
-      else if (m.status() === 'idle' && !m.state.pending.length && m.usedCredentials !== m.credentials()) m.restart();
     }
   }
 
@@ -94,24 +105,20 @@ class Team extends EventEmitter {
     return [...this.members.values()].find((m) => m.config().lead) || null;
   }
 
-  // ── joining ─────────────────────────────────────────────────────────────
-  hire(kind, name, { about = '', language = '' } = {}) {
-    const fail = (msg, status) => { throw Object.assign(new Error(msg), { status }); };
-    if (!Object.hasOwn(TEMPLATES, kind)) fail('unknown kind of colleague', 400);
-    const dir = path.join(this.home, kind);
-    if (fs.existsSync(path.join(dir, 'CLAUDE.md'))) fail('already here', 409);
-    const n = String(name || '').replace(/\s+/g, ' ').trim().slice(0, 40);
-    if (!n) fail('a name is needed', 400);
-    const text = fs.readFileSync(path.join(__dirname, 'templates', TEMPLATES[kind]), 'utf8')
-      .replace(/\{\{name\}\}/g, () => n).replace('{{about}}', () => String(about).trim() || '(nothing yet: write here what you learn)');
+  // The lead is there from the start, and again if their directory is removed
+  // (starting over). Everyone else is brought in by them.
+  ensureLead() {
+    const dir = path.join(this.home, 'lead');
+    if (this.lead() || fs.existsSync(dir)) return;
+    const { name = 'Lead', about = '' } = this.newLead();
+    const templates = path.join(__dirname, 'templates');
+    const text = fs.readFileSync(path.join(templates, 'lead.md'), 'utf8')
+      .replace(/\{\{name\}\}/g, () => name).replace('{{templates}}', () => templates)
+      .replace('{{about}}', () => String(about).trim() || '(nothing yet: write here what you learn)');
     fs.mkdirSync(dir, { recursive: true });
-    writeJson(path.join(dir, 'member.json'), { name: n, lead: kind === 'lead', repos: [] });
+    writeJson(path.join(dir, 'member.json'), { name, lead: true, repos: [] });
     fs.writeFileSync(path.join(dir, 'CLAUDE.md'), text);
-    this.scan();
-    const m = this.get(kind);
-    m.deliver('[ragent] You have just joined. Read your CLAUDE.md, look around briefly, do what it says to set up first, then introduce yourself to the operator in a few sentences.' +
-      (/^[a-zA-Z-]{2,20}$/.test(language) ? ` Their browser is set to ${language}: write to them in that language.` : ''));
-    return m;
+    this._meet();
   }
 
   // ── mail ────────────────────────────────────────────────────────────────
