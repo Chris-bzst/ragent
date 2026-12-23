@@ -17,6 +17,7 @@ const { StreamParser } = require('./conversations/stream');
 const { peelTrailingBlocks, parseStatus } = require('./conversations/blocks');
 const { Colleague } = require('./conversations/colleague');
 const { Team } = require('./team/team');
+const { Login } = require('./team/login');
 
 // Agent SDK — lazy-loaded since it's an optional ESM module
 let claudeQuery = null;
@@ -1002,7 +1003,7 @@ function resumePendingConversations() {
 // repo) plus a prompt contract, not a runtime gate. If a repo ever goes
 // public, switch to per-repo tokens in the registry instead.
 const AGENT_ENV_KEYS = ['HOME', 'TERM', 'LANG', 'LC_ALL', 'USER',
-  'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL',
+  'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL', 'CLAUDE_CODE_OAUTH_TOKEN',
   // network plumbing the CLI needs in proxied/corporate deployments
   'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'no_proxy',
   'NODE_EXTRA_CA_CERTS'];
@@ -2328,10 +2329,10 @@ function refuseAgents(req, res, next) {
   }
   return next();
 }
-app.use(['/api/conversations', '/api/memory', '/api/colleague', '/api/chat', '/api/team'], refuseAgents);
+app.use(['/api/conversations', '/api/memory', '/api/colleague', '/api/chat', '/api/team', '/api/login'], refuseAgents);
 // Writes take JSON only: a cross-site form (which a logged-in browser would
 // send with its basic-auth credentials) cannot be application/json.
-app.use(['/api/conversations', '/api/memory', '/api/colleague', '/api/chat', '/api/team'], (req, res, next) => {
+app.use(['/api/conversations', '/api/memory', '/api/colleague', '/api/chat', '/api/team', '/api/login'], (req, res, next) => {
   if (req.method === 'GET' || req.method === 'HEAD' || req.is('application/json')) return next();
   res.status(415).json({ error: 'send JSON' });
 });
@@ -2349,10 +2350,12 @@ function memberEnv(m) {
   if (ghToken()) env.GH_TOKEN = ghToken();
   return env;
 }
+const login = new Login({ bin: claudeBinary(), env: agentEnv, checkMs: Number(process.env.RAGENT_LOGIN_CHECK_MS || 30000) });
 const team = new Team({
+  login,
   home: path.join(WORKSPACE_DIR, 'team'),
   stateDir: path.join(RAGENT_STATE_DIR, 'team'),
-  newLead: () => { // what the operator had already said to the colleague of the older chat goes along
+  newcomer: () => { // what the operator had already said to the colleague of the older chat goes along
     const { name } = colleague.identity();
     return { name: name && name !== 'Ragent' ? name : 'Lead', about: colleague.memory() };
   },
@@ -2375,6 +2378,7 @@ const team = new Team({
   },
 });
 const teamState = () => ({
+  login: login.state(),
   members: team.list(), spentToday: Math.round(team.spentToday() * 100) / 100, budget: Number(team.budget()) || 0,
 });
 const memberOr404 = (req, res) => {
@@ -2390,8 +2394,14 @@ app.get('/api/team/stream', (req, res) => {
   const onActivity = (id, ev) => res.write(`event: activity\ndata: ${JSON.stringify({ id, ev })}\n\n`);
   team.on('change', onChange);
   team.on('activity', onActivity);
+  login.on('change', onChange);
   const ping = setInterval(() => res.write(': ping\n\n'), 25000);
-  req.on('close', () => { clearInterval(ping); team.off('change', onChange); team.off('activity', onActivity); });
+  req.on('close', () => { clearInterval(ping); team.off('change', onChange); team.off('activity', onActivity); login.off('change', onChange); });
+});
+// Logging Claude Code in from the page: { } starts and gives a link, { code } finishes.
+app.post('/api/login', async (req, res) => {
+  const code = req.body && typeof req.body.code === 'string' ? req.body.code.trim() : '';
+  res.json(code ? await login.code(code) : await login.begin());
 });
 app.get('/api/team/:id', (req, res) => {
   const m = memberOr404(req, res);
@@ -2965,7 +2975,7 @@ const server = app.listen(PORT, '0.0.0.0', () => {
   console.log(`Health: http://localhost:${PORT}/health`);
   console.log(`Serving static assets from: ${staticRoot}`);
   try { releaseOrphanDesks(); } catch (e) { console.error(`[conv] freeing orphan desks failed: ${e.message}`); }
-  if (String(process.env.RAGENT_TEAM) !== '0') team.start(); // first: what a colleague has is not resumed below
+  if (String(process.env.RAGENT_TEAM) !== '0') { login.start(); team.start(); } // first: what a colleague has is not resumed below
   resumePendingConversations();
   setInterval(() => { checkWakes().catch((e) => console.error(`[wake] ${e.message}`)); }, WAKE_POLL_MS);
   setTimeout(() => {
@@ -2975,6 +2985,7 @@ const server = app.listen(PORT, '0.0.0.0', () => {
 
 process.on('SIGTERM', () => {
   team.stop();
+  login.stop();
   server.close(() => process.exit(0));
 });
 
@@ -3278,6 +3289,7 @@ wss.on('connection', (ws, req) => {
 
 process.on('SIGINT', () => {
   team.stop();
+  login.stop();
   for (const [clientId, connection] of connections) {
     try {
       if (connection.ptyProcess) connection.ptyProcess.kill();

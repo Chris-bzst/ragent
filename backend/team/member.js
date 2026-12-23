@@ -379,9 +379,10 @@ class Member extends EventEmitter {
       const was = this.trouble;
       this.needsLogin = login;
       this.trouble = login ? 'Claude Code is not logged in' : this.scrub(text || m.subtype || 'error').slice(0, 300);
+      if (login) this.emit('loggedout');
       if (this.trouble !== was) {
         this.record('notice', login
-          ? 'Claude Code is not logged in here. Open the terminal, run `claude` and log in (or set CLAUDE_API_KEY), then write to me again. What reached me meanwhile is kept.'
+          ? 'Claude is not logged in here, so I cannot work yet. Log in at the top of this page. What reached me meanwhile is kept, and I carry on by myself.'
           : `This turn failed: ${this.trouble}\nIt is tried again by itself.`);
       }
       if (!pending.some((p) => p.failed)) this.errors = 0; // nothing left to wait for

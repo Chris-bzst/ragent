@@ -42,7 +42,8 @@ EOF
 
     echo "Claude Code ready with API Key authentication"
 else
-    echo "No API Key provided - run 'claude' in the terminal and log in via OAuth"
+    [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ] && unset CLAUDE_CODE_OAUTH_TOKEN
+    echo "No API Key provided - unless there is a CLAUDE_CODE_OAUTH_TOKEN, log in on the web page"
 fi
 
 # Create user workspace directory

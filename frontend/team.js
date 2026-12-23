@@ -41,10 +41,32 @@
   }
   const STATUS = { idle: 'online', working: 'working', background: 'working in the background', restarting: 'coming back online', offline: 'offline' };
 
+  // Not logged in: nobody here can think yet. The link opens at Anthropic;
+  // the code from there comes back here.
+  function loginBar(l) {
+    const say = async (body, btn) => {
+      btn.disabled = true;
+      try { st.team.login = await api('POST', '/api/login', body); } catch (e) { alert(e.message); }
+      btn.disabled = false;
+      render();
+    };
+    if (!l.url) {
+      const go = el('button', { class: 'primary', onclick: () => say({}, go) }, 'Log in to Claude');
+      return [el('span', {}, 'Your colleagues are here, but Claude is not logged in, so they cannot work yet.'), go, l.error ? el('span', { class: 'trouble' }, l.error) : ''];
+    }
+    const input = el('input', { placeholder: 'Paste the code here', 'aria-label': 'Code', autocomplete: 'off' });
+    const go = el('button', { class: 'primary', type: 'submit' }, 'Done');
+    return [el('span', {}, '1. ', el('a', { href: l.url, target: '_blank', rel: 'noopener' }, 'Sign in with your Claude account'), ' and copy the code you get. 2. '),
+      el('form', { onsubmit: (e) => { e.preventDefault(); if (input.value.trim()) say({ code: input.value }, go); } }, input, go), l.error ? el('span', { class: 'trouble' }, l.error) : ''];
+  }
+
   function render() {
     const t = st.team;
     if (!t) return;
     $('#spend').textContent = `Today $${t.spentToday.toFixed(2)}${t.budget ? ` of $${t.budget}` : ''}`;
+    const bar = $('#login');
+    bar.hidden = t.login.loggedIn !== false;
+    if (!bar.hidden) put(bar, t.login, () => loginBar(t.login));
     const main = $('#main');
     if (!t.members.length) { main.replaceChildren(el('div', { class: 'note', style: 'padding:20px' }, 'Nobody is here (RAGENT_TEAM=0).')); return; }
     if (!$('#people')) main.replaceChildren(el('nav', { id: 'people' }), el('section', { id: 'pane' }));

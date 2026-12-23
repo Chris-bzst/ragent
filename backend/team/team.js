@@ -12,10 +12,12 @@ const ID = /^[a-z0-9][a-z0-9-]{0,30}$/;
 
 class Team extends EventEmitter {
   // budget(): dollars the whole team may spend a day (0: no limit).
-  // newLead(): { name, about } for a lead who is just starting.
-  constructor({ home, stateDir, budget = () => 0, memberOptions = {}, scanMs = 5000, mailMs = 3000, github = () => ({}), newLead = () => ({}) }) {
+  // newcomer(): { name, about } for a lead who is just starting.
+  constructor({ home, stateDir, budget = () => 0, memberOptions = {}, scanMs = 5000, mailMs = 3000, github = () => ({}), newcomer = () => ({}), login = null }) {
     super();
-    Object.assign(this, { home, stateDir, budget, memberOptions, scanMs, mailMs, github, newLead });
+    Object.assign(this, { home, stateDir, budget, memberOptions, scanMs, mailMs, github, newcomer, login });
+    // Logged in: everyone who had to wait carries on.
+    if (login) login.on('in', () => { for (const m of this.members.values()) if (m.needsLogin && m.wanted) m.restart(); });
     this.members = new Map();
     this.mail = new Map(); // id → GitHub lines collected for a moment
     this.setMaxListeners(0);
@@ -41,7 +43,7 @@ class Team extends EventEmitter {
   scan() {
     if (this.closed) return; // going down: nobody is brought back
     this._meet();
-    this.ensureLead();
+    this.ensure();
     const over = this.overBudget();
     for (const m of this.members.values()) {
       const why = over ? `Today's budget of $${this.budget()} is used up; the team goes on tomorrow (UTC), or when RAGENT_DAILY_BUDGET_USD is raised.`
@@ -75,6 +77,7 @@ class Team extends EventEmitter {
         const other = [...this.members.values()].find((x) => x.id === to || (pid && x.child && x.child.pid === pid));
         return other ? other.config().name : to;
       };
+      m.on('loggedout', () => { if (this.login) this.login.out(); });
       m.on('spent', (usd) => { this.addSpend(usd); this.scan(); });
       this.members.set(id, m);
       this.emit('change', id);
@@ -105,20 +108,32 @@ class Team extends EventEmitter {
     return [...this.members.values()].find((m) => m.config().lead) || null;
   }
 
-  // The lead is there from the start, and again if their directory is removed
-  // (starting over). Everyone else is brought in by them.
-  ensureLead() {
-    const dir = path.join(this.home, 'lead');
-    if (this.lead() || fs.existsSync(dir)) return;
-    const { name = 'Lead', about = '' } = this.newLead();
-    const templates = path.join(__dirname, 'templates');
-    const text = fs.readFileSync(path.join(templates, 'lead.md'), 'utf8')
-      .replace(/\{\{name\}\}/g, () => name).replace('{{templates}}', () => templates)
+  // Two are there from the start: the lead, and the caretaker who belongs to
+  // the place. The lead brings in everyone else. If the lead's directory is
+  // removed there is a new one (starting over); a caretaker who was let go
+  // stays away.
+  ensure() {
+    if (!this.lead()) this._settle('lead', { lead: true, name: 'Lead', ...this.newcomer() });
+    const once = path.join(this.stateDir, 'founded');
+    if (fs.existsSync(once)) return;
+    const { about } = this.newcomer();
+    if (this._settle('caretaker', { name: 'Caretaker', about })) {
+      this.get('caretaker').deliver('[ragent] You have just started here. Read your CLAUDE.md, look around briefly and do what it says to set up first. If all is well, finish with [silent].');
+    }
+    try { fs.mkdirSync(this.stateDir, { recursive: true }); fs.writeFileSync(once, ''); } catch (e) { console.error(`[team] ${e.message}`); }
+  }
+
+  _settle(id, { name, about = '', lead = false }) {
+    const dir = path.join(this.home, id);
+    if (fs.existsSync(dir)) return false;
+    const text = fs.readFileSync(path.join(__dirname, 'templates', `${id}.md`), 'utf8')
+      .replace(/\{\{name\}\}/g, () => name).replace(/\{\{workspace\}\}/g, () => path.dirname(this.home))
       .replace('{{about}}', () => String(about).trim() || '(nothing yet: write here what you learn)');
     fs.mkdirSync(dir, { recursive: true });
-    writeJson(path.join(dir, 'member.json'), { name, lead: true, repos: [] });
+    writeJson(path.join(dir, 'member.json'), { name, ...(lead ? { lead } : {}), repos: [] });
     fs.writeFileSync(path.join(dir, 'CLAUDE.md'), text);
     this._meet();
+    return true;
   }
 
   // ── mail ────────────────────────────────────────────────────────────────

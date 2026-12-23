@@ -11,7 +11,7 @@
 //   /clear       (alone) goes on in a new session, and is not handed back
 // Like the real one: messages that were waiting come as one, joined by newlines; a
 // session's cost goes on after a resume (not after a hard kill); on SIGTERM it ends its tasks first.
-// $HOME/live-logged-out: answer as a CLI that is not logged in.
+// $HOME/live-logged-out: answer as a CLI that is not logged in; `auth login` with the code good#code removes it.
 // $HOME/live-die: crash at start with this file's text on stderr.
 const fs = require('fs');
 const path = require('path');
@@ -20,6 +20,21 @@ const home = process.env.HOME;
 const arg = (n) => { const i = args.indexOf(n); return i >= 0 ? args[i + 1] : null; };
 const note = (o) => fs.appendFileSync(path.join(home, 'live-calls.jsonl'), JSON.stringify({ name: arg('--name'), pid: process.pid, cwd: process.cwd(), ...o }) + '\n');
 const out = (o) => process.stdout.write(JSON.stringify(o) + '\n');
+if (args[0] === 'auth') {
+  const outFile = path.join(home, 'live-logged-out');
+  if (args[1] === 'status') { const l = !fs.existsSync(outFile); out({ loggedIn: l }); process.exit(l ? 0 : 1); }
+  process.stdout.write('Opening browser to sign in…\n');
+  process.stdout.write("If the browser didn't open, visit:\nhttps://claude.ai/oauth/authorize?x=1&state=2\nPaste code here if prompted > ");
+  process.stdin.setEncoding('utf8');
+  process.stdin.on('data', (d) => {
+    const c = d.trim();
+    if (!c.includes('#')) { process.stderr.write("That doesn't look like the full code.\n"); return; }
+    if (c !== 'good#code') { process.stderr.write("Couldn't log in: That code wasn't accepted.\n"); process.exit(1); }
+    fs.rmSync(outFile, { force: true });
+    process.stdout.write('Login successful.\n'); process.exit(0);
+  });
+  return;
+}
 note({ start: args });
 const dieFile = path.join(home, 'live-die');
 if (fs.existsSync(dieFile)) { process.stderr.write(fs.readFileSync(dieFile, 'utf8')); process.exit(1); }

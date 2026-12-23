@@ -30,6 +30,7 @@ function world() {
   w.got = (id) => w.calls().filter((c) => c.name === id && c.got).map((c) => c.got);
   w.starts = (id) => w.calls().filter((c) => c.name === id && c.start);
   w.state = (id) => JSON.parse(fs.readFileSync(path.join(w.ws, '.ragent', 'team', id, 'state.json'), 'utf8'));
+  w.founded = () => { fs.mkdirSync(path.join(w.ws, '.ragent', 'team'), { recursive: true }); fs.writeFileSync(path.join(w.ws, '.ragent', 'team', 'founded'), ''); }; // no caretaker
   w.member = (id, cfg = {}) => {
     const d = path.join(w.ws, 'team', id);
     fs.mkdirSync(d, { recursive: true });
@@ -44,7 +45,7 @@ async function boot(w, extra = {}) {
     stdio: ['ignore', 'ignore', 'pipe'],
     env: { PATH: process.env.PATH, HOME: w.home, PORT: String(port), WORKSPACE_DIR: w.ws, SESSION_STORE_PATH: path.join(w.ws, 'sessions'), RAGENT_RECONCILE: '0',
       RAGENT_CLAUDE_BIN: STUB, GITHUB_WEBHOOK_SECRET: 's', RAGENT_GITHUB_TOKEN: 'tok-123456', GITHUB_API_URL: 'http://127.0.0.1:9',
-      RAGENT_TEAM_SCAN_MS: '150', RAGENT_TEAM_MAIL_MS: '150', RAGENT_TEAM_BACKOFF_MS: '100', RAGENT_TEAM_RETRY_MS: '200', ...extra },
+      RAGENT_TEAM_SCAN_MS: '150', RAGENT_TEAM_MAIL_MS: '150', RAGENT_TEAM_BACKOFF_MS: '100', RAGENT_TEAM_RETRY_MS: '200', RAGENT_LOGIN_CHECK_MS: '300', ...extra },
   });
   let err = ''; proc.stderr.on('data', (d) => { err += d; });
   const req = (method, url, body, headers = {}) => new Promise((resolve, reject) => {
@@ -72,14 +73,21 @@ test('a colleague joins, talks, and stays the same one across crashes and restar
   let srv = await boot(w);
   t.after(() => srv.kill());
 
-  await t.test('the lead is there from the start, quietly, and is the front door', async () => {
-    await waitFor(() => w.starts('lead').length, 'online');
+  await t.test('the lead and the caretaker are there from the start; the lead quietly, and is the front door', async () => {
+    await waitFor(() => w.starts('lead').length && w.starts('caretaker').length, 'online');
+    await waitFor(() => /You have just started here/.test(w.got('caretaker')[0]), 'the caretaker sets up');
+    const care = fs.readFileSync(path.join(w.ws, 'team', 'caretaker', 'CLAUDE.md'), 'utf8');
+    assert.ok(!care.includes('{{') && care.includes(path.join(w.ws, '.ragent', 'team')), 'told where things are here');
+    // Let go, the caretaker stays away.
+    fs.rmSync(path.join(w.ws, 'team', 'caretaker'), { recursive: true });
+    await waitFor(async () => (await srv.team()).members.length === 1, 'gone');
+    await sleep(400);
     const [m] = (await srv.team()).members;
+    assert.strictEqual((await srv.team()).members.length, 1);
     assert.deepStrictEqual([m.id, m.name, m.lead], ['lead', 'Lead', true]);
     const md = fs.readFileSync(path.join(w.ws, 'team', 'lead', 'CLAUDE.md'), 'utf8');
     assert.match(md, /^# You are Lead\n/);
     assert.ok(!md.includes('{{'));
-    assert.ok(fs.existsSync(md.match(/copy `(\S+caretaker\.md)`/)[1]), 'the ready charter is where it says');
     assert.strictEqual(w.starts('lead')[0].cwd, path.join(w.ws, 'team', 'lead'));
     await sleep(300);
     assert.deepStrictEqual(w.got('lead'), [], 'costs nothing until it is needed');
@@ -164,13 +172,20 @@ test('a colleague joins, talks, and stays the same one across crashes and restar
     await waitFor(async () => (await srv.said('lead')).includes('fresh'), 'works');
   });
 
-  await t.test('not logged in: said plainly; after a login a fresh process gets what was missed', async () => {
+  await t.test('not logged in: said plainly; logging in on the page, and what was missed is done without asking again', async () => {
     fs.writeFileSync(path.join(w.home, 'live-logged-out'), '');
     await srv.tell('lead', 'SAY:missed');
     await waitFor(async () => (await srv.log('lead')).some((e) => e.kind === 'notice' && /not logged in here/.test(e.text)), 'notice');
     const n = w.starts('lead').length;
-    fs.rmSync(path.join(w.home, 'live-logged-out'));
-    await srv.tell('lead', 'back');
+    const l = (await srv.team()).login;
+    assert.deepStrictEqual([l.loggedIn, l.url], [false, null]);
+    const begun = (await srv.req('POST', '/api/login', {})).body;
+    assert.strictEqual(begun.url, 'https://claude.ai/oauth/authorize?x=1&state=2');
+    assert.match((await srv.req('POST', '/api/login', { code: 'half' })).body.error, /full code/);
+    assert.match((await srv.req('POST', '/api/login', { code: 'bad#code' })).body.error, /wasn't accepted/);
+    assert.match((await srv.req('POST', '/api/login', { code: 'good#code' })).body.error, /./, 'that sign-in is over');
+    await srv.req('POST', '/api/login', {});
+    assert.deepStrictEqual((await srv.req('POST', '/api/login', { code: ' good#code\n' })).body, { loggedIn: true, url: null, error: null });
     await waitFor(async () => (await srv.said('lead')).includes('missed'), 'the missed one is done');
     assert.strictEqual(w.starts('lead').length, n + 1);
     // Only a login problem is one.
@@ -218,9 +233,8 @@ test('a colleague joins, talks, and stays the same one across crashes and restar
     await waitFor(() => w.got('lead').length > n && !w.state('lead').working, 'told, but not heard');
     await srv.tell('lead', '/workspace/app crashes SAY:looked');
     await waitFor(() => w.state('lead').pending.some((p) => p.failed && /crashes/.test(p.text)), 'not heard either');
-    fs.rmSync(path.join(w.home, 'live-logged-out'));
     n = w.got('lead').length;
-    await srv.tell('lead', 'logged in');
+    fs.rmSync(path.join(w.home, 'live-logged-out')); // in the terminal: noticed by itself
     await waitFor(async () => (await srv.said('lead')).includes('looked'), 'the message with a path');
     assert.ok(w.got('lead').slice(n).some((x) => /You were restarted/.test(x)), 'and the restart');
     await waitFor(() => !w.state('lead').pending.length && !w.state('lead').working, 'done');
@@ -292,6 +306,7 @@ test('a colleague joins, talks, and stays the same one across crashes and restar
 test('the team: joining by directory, talking, mail, budget', async (t) => {
   const w = world();
   w.member('lead', { name: 'Lin', lead: true, repos: ['O/Lib'] });
+  w.founded();
   const srv = await boot(w, { RAGENT_DAILY_BUDGET_USD: '5' });
   t.after(() => srv.kill());
   await waitFor(() => w.starts('lead').length, 'lead online');
@@ -389,6 +404,7 @@ test('settings are read as they are now; mail survives a redeploy; the older eng
   fs.mkdirSync(path.join(w.ws, 'agents'));
   fs.writeFileSync(path.join(w.ws, 'agents', 'agents.json'), JSON.stringify({ 'o/mine': {}, 'o/old': {} }));
   w.member('dev', { name: 'Dev', lead: true, repos: ['o/mine'] });
+  w.founded();
   const env = { RAGENT_GITHUB_TOKEN: '', RAGENT_RECONCILE: '1', RAGENT_TEAM_MAIL_MS: '60000', RAGENT_PROBE_SECRET: 'p', GITHUB_API_URL: `http://127.0.0.1:${gh.address().port}` };
   let srv = await boot(w, env);
   t.after(() => srv.kill());
