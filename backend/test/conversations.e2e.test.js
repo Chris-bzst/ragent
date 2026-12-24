@@ -1356,6 +1356,17 @@ test('colleague and memory: review regressions', async (t) => {
   });
 });
 
+test('PR #18 review regressions: a worker that finds the login refused goes on with the API key', async (t) => {
+  const gh = await mockGithub();
+  const world = makeWorld();
+  fs.writeFileSync(path.join(world.home, 'needs-key'), '');
+  const srv = await bootServer(world, gh, { CLAUDE_API_KEY: 'sk-operator-key' });
+  t.after(async () => { await srv.kill(); gh.server.close(); });
+  await webhook(srv.port, 'issues', labeled(300, 'hello'));
+  await waitFor(() => repliesOn(gh, 300).length === 1, 'reply on #300');
+  assert.doesNotMatch(repliesOn(gh, 300)[0].body || String(repliesOn(gh, 300)[0]), /failed/i);
+});
+
 test('PR #13 review regressions', async (t) => {
   const gh = await mockGithub();
   const world = makeWorld();

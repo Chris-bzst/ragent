@@ -180,7 +180,7 @@ test('a colleague joins, talks, and stays the same one across crashes and restar
     assert.match((await srv.req('POST', '/api/login', { code: 'bad#code' })).body.error, /wasn't accepted/);
     assert.match((await srv.req('POST', '/api/login', { code: 'good#code' })).body.error, /./, 'that sign-in is over');
     await srv.req('POST', '/api/login', {});
-    assert.deepStrictEqual((await srv.req('POST', '/api/login', { code: ' good#code\n' })).body, { loggedIn: true, url: null, error: null });
+    assert.deepStrictEqual((await srv.req('POST', '/api/login', { code: ' good#code\n' })).body, { loggedIn: true, url: null, error: null, account: 'login' });
     await waitFor(async () => (await srv.said('lead')).includes('missed'), 'the missed one is done');
     assert.strictEqual(w.starts('lead').length, n + 1);
     // Only a login problem is one.
@@ -541,6 +541,39 @@ test('a token given at deployment that is dead: the login on the page takes its 
   await waitFor(async () => (await srv.said('dev')).includes('CLAUDE_CODE_OAUTH_TOKEN=***'), 'not shown');
 });
 
+test('an older answer about the login does not undo a new one; the lead leaves the key at once', async (t) => {
+  const w = world();
+  fs.writeFileSync(path.join(w.home, 'live-logged-out'), '');
+  const srv = await boot(w, { CLAUDE_API_KEY: 'sk-operator-key' });
+  t.after(() => srv.kill());
+  await waitFor(() => w.starts('lead').length, 'online');
+  await srv.tell('lead', 'TASK SAY:building');
+  await waitFor(async () => (await srv.team()).members[0].status === 'background', 'something runs in the background');
+  const begun = (await srv.req('POST', '/api/login', {})).body;
+  assert.strictEqual(begun.account, 'key', 'the page can go on showing the login');
+  const half = (await srv.req('POST', '/api/login', { code: 'half' })).body;
+  assert.deepStrictEqual([half.account, /full code/.test(half.error), !!half.url], ['key', true, true]);
+  fs.writeFileSync(path.join(w.home, 'live-slow-status'), '1200'); // it looks before, and answers after
+  await sleep(500);
+  assert.strictEqual((await srv.req('POST', '/api/login', { code: 'good#code' })).body.account, 'login');
+  await waitFor(() => w.starts('lead').pop().key === null, 'off the key');
+  for (let i = 0; i < 15; i++) { assert.strictEqual((await srv.team()).login.loggedIn, true); await sleep(100); }
+});
+
+test('a lead who lost their charter keeps their name and repositories', async (t) => {
+  const w = world();
+  w.member('lead', { name: 'Lin', lead: true, repos: ['o/app'] });
+  const srv = await boot(w);
+  t.after(() => srv.kill());
+  await waitFor(() => w.starts('lead').length, 'online');
+  fs.rmSync(path.join(w.ws, 'team', 'lead', 'CLAUDE.md'));
+  await waitFor(() => fs.existsSync(path.join(w.ws, 'team', 'lead', 'CLAUDE.md')), 'a charter again');
+  await waitFor(async () => (await srv.team()).members.length === 1, 'back');
+  const [m] = (await srv.team()).members;
+  assert.deepStrictEqual([m.name, m.lead, m.repos], ['Lin', true, ['o/app']]);
+  assert.match(fs.readFileSync(path.join(w.ws, 'team', 'lead', 'CLAUDE.md'), 'utf8'), /^# You are Lin\n/);
+});
+
 test('a key that is the account and is refused: said as it is', async (t) => {
   const w = world();
   const srv = await boot(w, { CLAUDE_API_KEY: 'sk-bad', RAGENT_USE_API_KEY: '1' });
@@ -585,9 +618,13 @@ test('a lead whose making was cut off is finished; a place that cannot be writte
 test('without the team: the terminal is the front door, and the older engine answers on the key', async (t) => {
   const w = world();
   fs.writeFileSync(path.join(w.home, 'live-logged-out'), '');
-  const srv = await boot(w, { RAGENT_TEAM: '0', CLAUDE_API_KEY: 'sk-operator-key' });
+  const srv = await boot(w, { RAGENT_TEAM: '0', CLAUDE_API_KEY: 'sk-operator-key', FRONTEND_DIR: path.relative(process.cwd(), path.join(__dirname, '..', '..', 'frontend')) });
   t.after(() => srv.kill());
   await waitFor(async () => (await srv.team()).login.account === 'key', 'known');
+  await srv.req('POST', '/api/login', {});
+  await srv.req('POST', '/api/login', { code: 'good#code' });
+  await sleep(500);
+  assert.strictEqual(w.starts('lead').length, 0, 'a login does not bring the team in');
   const page = await new Promise((r) => http.get({ host: '127.0.0.1', port: srv.port, path: '/' }, (res) => { let b = ''; res.on('data', (c) => (b += c)); res.on('end', () => r(b)); }));
   assert.match(page, /xterm/);
   assert.deepStrictEqual((await srv.team()).members, []);

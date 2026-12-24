@@ -1035,6 +1035,13 @@ function claudeAccount() {
   if (login.loggedIn !== false) return login.usesToken() ? 'token' : 'login'; // or not known: the CLI will say
   return fallbackKey() ? 'key' : 'none';
 }
+// The server's own environment, for the terminal and the SDK chat: without a
+// token that was refused, which Claude Code would prefer to a login.
+function ownEnv() {
+  const env = { ...process.env };
+  if (!login.usesToken()) delete env.CLAUDE_CODE_OAUTH_TOKEN;
+  return env;
+}
 // Among the colleagues, only the lead answers on the key.
 const memberAccount = (m) => (claudeAccount() === 'key' && !m.config().lead ? 'none' : claudeAccount());
 
@@ -1114,11 +1121,11 @@ function runClaudeP(prompt, cwd, extraArgs = [], { onEvent, env } = {}) {
       // What the CLI itself said (its errors, plain-text lines), as opposed
       // to the stream-json transcript, which holds every tool's output.
       e.cliSaid = `${err}\n${parser.errorResult || ''}\n${parser.raw.split('\n').filter((l) => !l.trim().startsWith('{')).join('\n')}`;
-      if (LOGIN.test(e.cliSaid)) {
-        login.out(used);
+      if (!LOGIN.test(e.cliSaid)) return reject(e);
+      return login.out(used).then(() => {
         e.otherWay = !['none', used].includes(claudeAccount()); // the API key, say
-      }
-      reject(e);
+        reject(e);
+      });
     });
     child.stdin.on('error', () => {}); // ignore EPIPE if the child exits early
     child.stdin.write(prompt); child.stdin.end();
@@ -1567,13 +1574,13 @@ function releaseOrphanDesks() {
 // sessions. buildPrompt(conv, fresh) is asked again when the session has to
 // start over (a fresh session gets the whole history). Live activity goes
 // to the conversation. Returns { conv, out }.
-async function runSession(id, dir, buildPrompt, { env } = {}) {
+async function runSession(id, dir, buildPrompt, { env = agentEnv } = {}) {
   let conv = conversations.get(id);
   conversations.resetActivity(id);
   const sessionArgs = (isFresh) => (sessionFlagsUnsupported ? []
     : isFresh ? ['--session-id', conv.sessionId] : ['--resume', conv.sessionId]);
   const callClaude = async (isFresh) => runClaudeP(await buildPrompt(conv, isFresh), dir, sessionArgs(isFresh), {
-    env,
+    env: env(), // as it is now: the account may have changed
     onEvent: (ev) => conversations.appendActivity(id, {
       ...ev, ...(ev.detail ? { detail: scrubToken(ev.detail) } : {}), ...(ev.text ? { text: scrubToken(ev.text) } : {}),
     }),
@@ -1584,6 +1591,11 @@ async function runSession(id, dir, buildPrompt, { env } = {}) {
     try { return { conv: conversations.get(id), out: await callClaude(isFresh) }; } catch (e) {
       const said = e.cliSaid !== undefined ? e.cliSaid : `${e.stdout || ''}\n${e.stderr || ''}`;
       if (attempt >= 3) throw e;
+      if (e.otherWay) {
+        console.error(`[conv] ${id}: Claude is not logged in, going on with ${claudeAccount() === 'key' ? 'the API key' : 'another login'}`);
+        if (isFresh) conv = conversations.update(id, { sessionId: crypto.randomUUID() }); // that id may be taken now
+        continue;
+      }
       if (!streamJsonUnsupported && /unknown option/i.test(said) && /--(output-format|verbose)\b/.test(said)) {
         streamJsonUnsupported = true;
         console.error('[conv] this Claude Code CLI does not support --output-format stream-json: no live activity until it is updated (`claude update`)');
@@ -1893,7 +1905,7 @@ async function runOrchestratorTurn(id) {
   console.error(`[orch] turn ${conv.turns + 1}${interrupted ? ' (after interruption)' : ''}`);
   try {
     let out;
-    ({ conv, out } = await runSession(id, ORCH_DIR, (c, fresh) => orchestratorPrompt(c, { seqAtStart, fresh }), { env: orchestratorEnv() }));
+    ({ conv, out } = await runSession(id, ORCH_DIR, (c, fresh) => orchestratorPrompt(c, { seqAtStart, fresh }), { env: orchestratorEnv }));
     const peeled = peelTrailingBlocks(out);
     const footer = [];
     for (const b of peeled.blocks) {
@@ -1909,7 +1921,7 @@ async function runOrchestratorTurn(id) {
     conversations.update(id, { status: 'idle', processedSeq: seqAtStart, turns: conv.turns + 1, lastTurnAt: turnStartedAt, lastError: null, failures: 0 });
   } catch (e) {
     const said = `${e.cliSaid || ''}\n${e.message}`;
-    const notLoggedIn = !e.otherWay && /not logged in|\/login\b|invalid api key|authenticat|unauthori[sz]ed|\b401\b|oauth token/i.test(said);
+    const notLoggedIn = /not logged in|\/login\b|invalid api key|authenticat|unauthori[sz]ed|\b401\b|oauth token/i.test(said);
     // What this turn was given stays unprocessed: the next turn (on the next
     // message, a retry, or a restart) gets it again — workers' results too.
     const latest = conversations.get(id) || conv;
@@ -2310,8 +2322,8 @@ const staticRoot = staticCandidates.find((candidate) => {
 
 // The front door is the team, with the lead first; the terminal is a room of its own.
 const TEAM_ON = String(process.env.RAGENT_TEAM) !== '0';
-app.get('/', (req, res) => res.sendFile(path.join(staticRoot, TEAM_ON ? 'team.html' : 'index.html')));
-app.get('/terminal', (req, res) => res.sendFile(path.join(staticRoot, 'index.html')));
+app.get('/', (req, res) => res.sendFile(TEAM_ON ? 'team.html' : 'index.html', { root: path.resolve(staticRoot) }));
+app.get('/terminal', (req, res) => res.sendFile('index.html', { root: path.resolve(staticRoot) }));
 app.use(express.static(staticRoot));
 
 // ==================== Conversations (web view) ====================
@@ -2418,8 +2430,9 @@ const team = new Team({
     onSpawn: (pid) => agentProcessGroups.add(pid), onExit: (pid) => agentProcessGroups.delete(pid),
   },
 });
+const loginState = () => ({ ...login.state(), account: claudeAccount() });
 const teamState = () => ({
-  login: { ...login.state(), account: claudeAccount() },
+  login: loginState(),
   members: team.list(), spentToday: Math.round(team.spentToday() * 100) / 100, budget: Number(team.budget()) || 0,
 });
 const memberOr404 = (req, res) => {
@@ -2442,7 +2455,8 @@ app.get('/api/team/stream', (req, res) => {
 // Logging Claude Code in from the page: { } starts and gives a link, { code } finishes.
 app.post('/api/login', async (req, res) => {
   const code = req.body && typeof req.body.code === 'string' ? req.body.code.trim() : '';
-  res.json(code ? await login.code(code) : await login.begin());
+  const { error } = code ? await login.code(code) : await login.begin();
+  res.json({ ...loginState(), error });
 });
 app.get('/api/team/:id', (req, res) => {
   const m = memberOr404(req, res);
@@ -3081,7 +3095,7 @@ async function handleChatMessage(ws, clientId, msg) {
       ...(isRoot ? {} : { permissionMode: 'bypassPermissions' }),
       allowedTools: ['Read', 'Write', 'Edit', 'Bash', 'Glob', 'Grep', 'Agent', 'TodoRead', 'TodoWrite', 'WebFetch', 'WebSearch', 'NotebookEdit'],
       maxTurns: 30,
-      ...(claudeAccount() === 'key' ? { env: { ...process.env, ANTHROPIC_API_KEY: fallbackKey() } } : {}),
+      env: { ...ownEnv(), ...(claudeAccount() === 'key' ? { ANTHROPIC_API_KEY: fallbackKey() } : {}) },
     };
 
     // Resume existing session using the SDK's session ID
@@ -3227,7 +3241,7 @@ wss.on('connection', (ws, req) => {
       rows: 24,
       cwd: cwd,
       env: {
-        ...process.env,
+        ...ownEnv(),
         TERM: 'xterm-256color',
         LANG: process.env.LANG || 'C.UTF-8',
         LC_ALL: process.env.LC_ALL || 'C.UTF-8',

@@ -10,6 +10,7 @@ class Login extends EventEmitter {
   constructor({ bin, env = () => process.env, checkMs = 30000, token = () => '' }) {
     super();
     Object.assign(this, { bin, env, checkMs, token });
+    this.news = 0;         // what was learned otherwise: an answer of `status` from before it is old
     this.tokenGood = true; // until it is refused, or someone logs in on the page
     this.refused = null;   // the saved login that was refused, though `status` still counts it
     this.loggedIn = null; // not known (yet, or to an older CLI)
@@ -50,11 +51,12 @@ class Login extends EventEmitter {
 
   // `status` only looks at what is stored, not whether it still works.
   check() {
+    const { news } = this;
     const token = this.usesToken();
     const saved = this._saved();
     return new Promise((done) => {
       execFile(this.bin, ['auth', 'status'], { env: this.env(), timeout: 15000 }, (err, out) => {
-        if (token !== this.usesToken()) { done(this.check()); return; } // that was about the token
+        if (news !== this.news) { done(this.check()); return; }
         const refused = !token && this.refused !== null && saved === this.refused;
         let now = null;
         try { now = !!JSON.parse(out).loggedIn; } catch (_) { // an older CLI: a new login shows in the file
@@ -67,14 +69,16 @@ class Login extends EventEmitter {
   }
 
   // Someone running on `used` was told it is not logged in: that counts,
-  // whatever `status` says.
-  out(used) {
+  // whatever `status` says. Resolves when it is known whether there is another.
+  async out(used) {
     if (used === 'token') {
       if (!this.tokenGood) return;
+      this.news++;
       this.tokenGood = false;
       this._set(false);
-      this.check(); // there may be a saved login as well
+      await this.check(); // there may be a saved login as well
     } else if (used === 'login' && this.loggedIn !== false) {
+      this.news++;
       this.refused = this._saved();
       this._set(false);
     }
@@ -84,6 +88,7 @@ class Login extends EventEmitter {
   ok(used) {
     if (used === 'token' ? !this.tokenGood : !['login', 'none'].includes(used)) return;
     if (this.loggedIn === false && this.refused === null) return; // logged out since
+    if (this.loggedIn !== true) this.news++;
     this.refused = null;
     this._set(true);
   }
@@ -114,6 +119,7 @@ class Login extends EventEmitter {
         this.url = null;
         clearTimeout(this.limit);
         if (code === 0) { // the newest login is the one to use
+          this.news++;
           this.error = null;
           this.refused = null;
           this.tokenGood = false;

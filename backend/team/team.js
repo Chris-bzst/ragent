@@ -19,7 +19,7 @@ class Team extends EventEmitter {
     super();
     Object.assign(this, { home, stateDir, budget, memberOptions, scanMs, mailMs, github, newcomer, login });
     // Logged in: everyone who had to wait carries on.
-    if (login) login.on('in', () => { for (const m of this.members.values()) if (m.needsLogin && m.wanted) m.restart(); this.scan(); });
+    if (login) login.on('in', () => { if (!this.timer) return; for (const m of this.members.values()) if (m.needsLogin && m.wanted) m.restart(); this.scan(); });
     this.members = new Map();
     this.mail = new Map(); // id → GitHub lines collected for a moment
     this.setMaxListeners(0);
@@ -73,7 +73,8 @@ class Team extends EventEmitter {
       else if (!m.wanted) { m.trouble = null; m.start(); }
       // A new GitHub token, or a login instead of the API key, reaches it with
       // its next start: when it has nothing to lose.
-      else if (m.status() === 'idle' && !m.state.pending.length && (m.usedCredentials !== m.credentials() || m.usedAccount !== m.account(m))) m.restart();
+      // The operator's key is left alone at once, whatever runs in the background.
+      else if ((m.status() === 'idle' || (m.status() === 'background' && m.usedAccount === 'key' && m.account(m) !== 'key')) && !m.state.pending.length && (m.usedCredentials !== m.credentials() || m.usedAccount !== m.account(m))) m.restart();
       else if (m.state.settling && m.child && !m.needsLogin && this._loggedIn(m)) { m.save({ settling: false }); m.deliver(SETTLE); }
     }
   }
@@ -142,17 +143,22 @@ class Team extends EventEmitter {
     const dir = path.join(this.home, 'lead');
     const charter = path.join(dir, 'CLAUDE.md');
     if (this.lead() || fs.existsSync(charter)) return;
-    const { name = 'Lead', about = '' } = this.newcomer();
+    // Someone who only lost their charter keeps their name and repositories.
+    const file = path.join(dir, 'member.json');
+    const making = `${charter}.new`; // left behind if this is cut off
+    const known = fs.existsSync(file) && !fs.existsSync(making);
+    const { name = 'Lead', about = '' } = { ...this.newcomer(), ...(known ? { name: String((readJson(file, null) || {}).name || 'Lead') } : {}) };
     const templates = path.join(__dirname, 'templates');
     const text = fs.readFileSync(path.join(templates, 'lead.md'), 'utf8')
       .replace(/\{\{name\}\}/g, () => name).replace('{{templates}}', () => templates)
       .replace('{{about}}', () => String(about).trim() || '(nothing yet: write here what you learn)');
     fs.mkdirSync(dir, { recursive: true });
-    writeJson(path.join(dir, 'member.json'), { name, lead: true, repos: [] });
-    fs.writeFileSync(`${charter}.new`, text); // whole or not at all: it is what makes them exist
-    fs.renameSync(`${charter}.new`, charter);
+    const draft = known ? `${charter}.again` : making; // whole or not at all: the charter is what makes them exist
+    fs.writeFileSync(draft, text);
+    if (!known) writeJson(file, { name, lead: true, repos: [] });
+    fs.renameSync(draft, charter);
     this._meet();
-    this.get('lead').save({ settling: true });
+    if (!known) this.get('lead').save({ settling: true });
   }
 
   // For certain: the lead's first act costs something.
