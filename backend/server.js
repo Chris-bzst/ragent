@@ -5,7 +5,7 @@ const pty = require('node-pty');
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
-const { execSync, execFileSync, exec, spawn } = require('child_process');
+const { execSync, execFileSync, execFile, exec, spawn } = require('child_process');
 const { createProxyMiddleware } = require('http-proxy-middleware');
 const { detectOpenPorts, isValidPort, isBlockedPort } = require('./utils/port-detection');
 const SessionStore = require('./utils/session-store');
@@ -1083,6 +1083,7 @@ function scrubToken(s) {
 function runClaudeP(prompt, cwd, extraArgs = [], { onEvent, env } = {}) {
   const claudeBin = claudeBinary();
   const used = claudeAccount();
+  const start = Date.now();
   return new Promise((resolve, reject) => {
     // detached: the child leads its own process group, so killTree() below can
     // signal the WHOLE subtree. `claude` spawns its own children (bash tool
@@ -1122,8 +1123,9 @@ function runClaudeP(prompt, cwd, extraArgs = [], { onEvent, env } = {}) {
       // to the stream-json transcript, which holds every tool's output.
       e.cliSaid = `${err}\n${parser.errorResult || ''}\n${parser.raw.split('\n').filter((l) => !l.trim().startsWith('{')).join('\n')}`;
       if (!LOGIN.test(e.cliSaid)) return reject(e);
-      return login.out(used).then(() => {
-        e.otherWay = !['none', used].includes(claudeAccount()); // the API key, say
+      return login.out(used, start).then(() => {
+        const now = claudeAccount();
+        e.otherWay = !['none', used].includes(now) || (now === 'login' && start < login.since); // the API key, say, or a newer login
         reject(e);
       });
     });
@@ -1927,7 +1929,7 @@ async function runOrchestratorTurn(id) {
     const latest = conversations.get(id) || conv;
     const retry = !notLoggedIn && (latest.failures || 0) < ORCH_MAX_RETRIES;
     const reason = notLoggedIn
-      ? 'Claude Code is not logged in on this instance. Log in on the start page, or open the terminal and run `claude` (then `/login`). Then send any message: I pick up everything from where this stopped.'
+      ? 'Claude Code is not logged in on this instance. ' + (TEAM_ON ? 'Log in on the start page, or open' : 'Open') + ' the terminal and run `claude` (then `/login`). Then send any message: I pick up everything from where this stopped.'
       : `I could not process that: ${scrubToken(e.message).slice(0, 300)}. ${retry ? 'Trying again shortly.' : 'Send any message to try again.'}`;
     console.error(`[orch] turn failed: ${scrubToken(e.message)}${e.stderr ? ' | stderr: ' + scrubToken(String(e.stderr).slice(-300)) : ''}`);
     // Shown in the chat (not an inbound message: it must not start another
@@ -2401,7 +2403,7 @@ function memberEnv(m) {
 }
 // Asked without the key, which would count as being logged in.
 const loginEnv = () => { const env = agentEnv(); delete env.ANTHROPIC_API_KEY; delete env.ANTHROPIC_AUTH_TOKEN; return env; };
-const login = new Login({ bin: claudeBinary(), env: loginEnv, token: () => process.env.CLAUDE_CODE_OAUTH_TOKEN || '', checkMs: Number(process.env.RAGENT_LOGIN_CHECK_MS || 30000) });
+const login = new Login({ bin: claudeBinary(), env: loginEnv, token: () => process.env.CLAUDE_CODE_OAUTH_TOKEN || '', memo: path.join(RAGENT_STATE_DIR, 'claude-token-refused'), checkMs: Number(process.env.RAGENT_LOGIN_CHECK_MS || 30000) });
 const team = new Team({
   login,
   home: path.join(WORKSPACE_DIR, 'team'),
@@ -2421,8 +2423,9 @@ const team = new Team({
   memberOptions: {
     bin: claudeBinary(),
     env: memberEnv, credentials: ghToken, account: memberAccount,
+    stale: (m) => m.usedAccount === 'login' && login.loggedIn === true && m.upSince < login.since, // there is a newer login
     scrub: scrubToken,
-    told: (m) => (memberAccount(m) !== 'key' ? '' : 'Claude is not logged in here yet, so you are running on an API key that belongs to the operator, the person who writes to you here (say "your key" to them). It costs them money and is only there so that you can answer. In your first reply, ask them to log in first: the button "Log in to Claude" at the top of this page. Until then answer briefly; do not start work, sub-agents, reminders or colleagues, unless the operator says to go ahead on the key anyway. Once they have logged in you switch over by yourself.'),
+    told: (m) => (memberAccount(m) !== 'key' ? '' : 'Claude is not logged in here yet, so you are running on an API key that belongs to the operator, the person who writes to you here (say "your key" to them). It costs them money and is only there so that you can answer. In your first reply, ask them to log in first: the button "Log in to Claude" at the top of this page. Until then answer briefly; do not start work, sub-agents, reminders or colleagues, unless the operator says to go ahead on the key anyway (news from GitHub is kept for you until the login). Once they have logged in you switch over by yourself.'),
     retryMs: Number(process.env.RAGENT_TEAM_RETRY_MS || 60000),
     backoffMs: Number(process.env.RAGENT_TEAM_BACKOFF_MS || 2000),
     // They act for themselves, never as the operator: like every agent they
@@ -2671,6 +2674,15 @@ app.post('/api/paste-image', (req, res) => {
 
 const TMUX_SESSION = process.env.TMUX_SESSION_NAME || 'claude-workspace';
 const tmuxEnv = { ...process.env, TMPDIR: '/tmp', TMUX: '' };
+// New windows get their environment from the tmux server: a token that was
+// refused must not be in it.
+function cleanTmux() {
+  if (!process.env.TMUX_SESSION_NAME || !process.env.CLAUDE_CODE_OAUTH_TOKEN || login.usesToken()) return;
+  delete tmuxEnv.CLAUDE_CODE_OAUTH_TOKEN;
+  for (const where of [['-g'], ['-t', TMUX_SESSION]]) execFile('tmux', ['set-environment', ...where, '-u', 'CLAUDE_CODE_OAUTH_TOKEN'], { env: tmuxEnv }, () => {});
+}
+login.on('change', cleanTmux);
+login.on('in', cleanTmux);
 
 app.get('/api/tmux/windows', (req, res) => {
   if (!process.env.TMUX_SESSION_NAME) {
@@ -3033,6 +3045,7 @@ const server = app.listen(PORT, '0.0.0.0', () => {
   try { releaseOrphanDesks(); } catch (e) { console.error(`[conv] freeing orphan desks failed: ${e.message}`); }
   login.start().then(() => { // which account to use has to be known first
     if (team.closed) return; // going down already
+    cleanTmux();
     if (TEAM_ON) team.start();
     resumePendingConversations();
   }).catch((e) => console.error(`[boot] ${e.stack}`));
@@ -3083,9 +3096,12 @@ async function handleChatMessage(ws, clientId, msg) {
 
   const abortController = new AbortController();
   activeChatAborts.set(sessionId, { abortController, clientId });
+  let used = null;
+  const start = Date.now();
 
   try {
     const query = await getClaudeQuery();
+    used = claudeAccount();
 
     const isRoot = process.getuid && process.getuid() === 0;
     const options = {
@@ -3108,6 +3124,11 @@ async function handleChatMessage(ws, clientId, msg) {
 
     for await (const event of conversation) {
       if (ws.readyState !== WebSocket.OPEN) break;
+
+      if (event.type === 'result') {
+        if (event.is_error && LOGIN.test(String(event.result || ''))) login.out(used, start);
+        else if (!event.is_error) login.ok(used);
+      }
 
       // Capture SDK session ID from the first message that carries it
       if (event.session_id && !meta.sdkSessionId) {
@@ -3139,6 +3160,7 @@ async function handleChatMessage(ws, clientId, msg) {
         ws.send(JSON.stringify({ type: 'chat_end', sessionId, aborted: true }));
       }
     } else {
+      if (used && LOGIN.test(error.message)) login.out(used, start);
       console.error(`Chat error for session ${sessionId}:`, error.message);
       if (ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({ type: 'chat_error', sessionId, error: error.message }));

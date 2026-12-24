@@ -41,10 +41,10 @@ function endMarked(mark) {
 
 class Member extends EventEmitter {
   // home: the colleague's own directory; stateDir: what Ragent keeps about it.
-  constructor({ id, home, stateDir, bin = 'claude', env = () => process.env, onSpawn, onExit, scrub = (s) => s, backoffMs = 2000, retryMs = 60000, credentials = () => '', account = () => 'login', told = () => '' }) {
+  constructor({ id, home, stateDir, bin = 'claude', env = () => process.env, onSpawn, onExit, scrub = (s) => s, backoffMs = 2000, retryMs = 60000, credentials = () => '', account = () => 'login', told = () => '', stale = () => false }) {
     super();
     this.scrub = (s) => { const t = scrub(String(s)); return this.usedCredentials ? t.split(this.usedCredentials).join('***') : t; };
-    Object.assign(this, { id, home, stateDir, bin, envOf: env, onSpawn, onExit, backoffMs, retryMs, credentials, account, told });
+    Object.assign(this, { id, home, stateDir, bin, envOf: env, onSpawn, onExit, backoffMs, retryMs, credentials, account, told, stale });
     this.stateFile = path.join(stateDir, 'state.json');
     this._recognize();
     this.logFile = path.join(stateDir, 'log.jsonl');
@@ -124,6 +124,7 @@ class Member extends EventEmitter {
 
   record(kind, text, extra = {}) {
     const e = { seq: ++this.seq, ts: new Date().toISOString(), kind, text: this.scrub(text).slice(0, 20000), ...extra };
+    if (this.gone) return e; // what is there now is someone else's
     // A full disk must not take the server (and the terminal to fix it) down.
     try {
       fs.mkdirSync(this.stateDir, { recursive: true });
@@ -141,6 +142,7 @@ class Member extends EventEmitter {
 
   save(patch = {}) {
     Object.assign(this.state, patch);
+    if (this.gone) return;
     try { writeJson(this.stateFile, this.state); } catch (err) { console.error(`[team] ${this.id}: could not save its state: ${err.message}`); }
     this.emit('change');
   }
@@ -386,7 +388,7 @@ class Member extends EventEmitter {
         this.emit('loggedout', this.usedAccount);
         const now = this.account(this);
         // There is another way in (the lead has the API key): on with that.
-        if (now !== this.usedAccount && now !== 'none') { this.trouble = null; this.restart(); if (spent) this.emit('spent', spent); return; }
+        if ((now !== this.usedAccount && now !== 'none') || this.stale(this)) { this.trouble = null; this.restart(); if (spent) this.emit('spent', spent); return; }
       }
       if (this.trouble !== was) {
         this.record('notice', login && this.usedAccount === 'account'

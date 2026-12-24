@@ -1,17 +1,21 @@
 // Is Claude Code logged in here, and logging it in from the web page:
 // `claude auth login` gives a link and takes the code the person gets there.
 const { spawn, execFile } = require('child_process');
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const { EventEmitter } = require('events');
 
 class Login extends EventEmitter {
   // token(): one given at deployment (CLAUDE_CODE_OAUTH_TOKEN), if any.
-  constructor({ bin, env = () => process.env, checkMs = 30000, token = () => '' }) {
+  // memo: a file to remember in which token was refused or replaced.
+  constructor({ bin, env = () => process.env, checkMs = 30000, token = () => '', memo = null }) {
     super();
-    Object.assign(this, { bin, env, checkMs, token });
+    Object.assign(this, { bin, env, checkMs, token, memo });
     this.news = 0;         // what was learned otherwise: an answer of `status` from before it is old
-    this.tokenGood = true; // until it is refused, or someone logs in on the page
+    this.since = 0;        // when the newest login was made: a refusal of a process older than that is not about it
+    this.badToken = null;  // the one that was refused, or replaced by a login on the page
+    try { if (memo) this.badToken = fs.readFileSync(memo, 'utf8').trim(); } catch (_) { /* none */ }
     this.refused = null;   // the saved login that was refused, though `status` still counts it
     this.loggedIn = null; // not known (yet, or to an older CLI)
     this.url = null;      // where to go, while a login is under way
@@ -35,14 +39,24 @@ class Login extends EventEmitter {
   }
 
   usesToken() {
-    return this.tokenGood && !!this.token();
+    return !!this.token() && this._hash() !== this.badToken;
+  }
+
+  _hash() {
+    return crypto.createHash('sha256').update(this.token()).digest('hex');
+  }
+
+  _dropToken() {
+    if (!this.usesToken()) return;
+    this.badToken = this._hash();
+    try { if (this.memo) { fs.mkdirSync(path.dirname(this.memo), { recursive: true }); fs.writeFileSync(this.memo, `${this.badToken}\n`); } } catch (e) { console.error(`[login] ${e.message}`); }
   }
 
   _set(loggedIn) {
     const was = this.loggedIn;
     this.loggedIn = loggedIn;
     if (was !== loggedIn) this.emit('change');
-    if (was === false && loggedIn) this.emit('in');
+    if (was === false && loggedIn) { this.since = Date.now(); this.emit('in'); }
   }
 
   _saved() {
@@ -68,16 +82,16 @@ class Login extends EventEmitter {
     });
   }
 
-  // Someone running on `used` was told it is not logged in: that counts,
+  // Someone running on `used`, up since `start`, was told it is not logged in: that counts,
   // whatever `status` says. Resolves when it is known whether there is another.
-  async out(used) {
+  async out(used, start = Infinity) {
     if (used === 'token') {
-      if (!this.tokenGood) return;
+      if (!this.usesToken()) return;
       this.news++;
-      this.tokenGood = false;
+      this._dropToken();
       this._set(false);
       await this.check(); // there may be a saved login as well
-    } else if (used === 'login' && this.loggedIn !== false) {
+    } else if (used === 'login' && this.loggedIn !== false && start >= this.since) {
       this.news++;
       this.refused = this._saved();
       this._set(false);
@@ -86,7 +100,7 @@ class Login extends EventEmitter {
 
   // Someone running on `used` got an answer: it works (again).
   ok(used) {
-    if (used === 'token' ? !this.tokenGood : !['login', 'none'].includes(used)) return;
+    if (used === 'token' ? !this.usesToken() : !['login', 'none'].includes(used)) return;
     if (this.loggedIn === false && this.refused === null) return; // logged out since
     if (this.loggedIn !== true) this.news++;
     this.refused = null;
@@ -111,7 +125,7 @@ class Login extends EventEmitter {
       child.stdout.setEncoding('utf8');
       child.stderr.setEncoding('utf8');
       child.stdout.on('data', heard);
-      child.stderr.on('data', (d) => { heard(d); if (this.child === child && d.trim()) { this.error = d.trim().slice(0, 400); this.emit('answer'); } });
+      child.stderr.on('data', (d) => { heard(d); if (this.child === child && d.trim()) { this.error = d.trim().slice(0, 400); setTimeout(() => this.emit('answer'), 700).unref(); } }); // it may be about to give up: then that is the answer
       child.stdin.on('error', () => {});
       const over = (code) => {
         if (this.child !== child) { done(this.state()); return; }
@@ -122,10 +136,10 @@ class Login extends EventEmitter {
           this.news++;
           this.error = null;
           this.refused = null;
-          this.tokenGood = false;
+          this._dropToken();
           const was = this.loggedIn;
           this._set(true);
-          if (was !== false) this.emit('in');
+          if (was !== false) { this.since = Date.now(); this.emit('in'); }
         } else if (!this.error) this.error = 'It did not work. Try again, or run `claude` in the terminal.';
         this.emit('change');
         this.emit('answer');
