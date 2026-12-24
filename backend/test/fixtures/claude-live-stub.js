@@ -22,7 +22,7 @@ const note = (o) => fs.appendFileSync(path.join(home, 'live-calls.jsonl'), JSON.
 const out = (o) => process.stdout.write(JSON.stringify(o) + '\n');
 if (args[0] === 'auth') {
   const outFile = path.join(home, 'live-logged-out');
-  if (args[1] === 'status') { const l = !fs.existsSync(outFile); out({ loggedIn: l }); process.exit(l ? 0 : 1); }
+  if (args[1] === 'status') { const l = !fs.existsSync(outFile) || !!process.env.ANTHROPIC_API_KEY; out({ loggedIn: l }); process.exit(l ? 0 : 1); }
   process.stdout.write('Opening browser to sign in…\n');
   process.stdout.write("If the browser didn't open, visit:\nhttps://claude.ai/oauth/authorize?x=1&state=2\nPaste code here if prompted > ");
   process.stdin.setEncoding('utf8');
@@ -35,7 +35,7 @@ if (args[0] === 'auth') {
   });
   return;
 }
-note({ start: args });
+note({ start: args, key: process.env.ANTHROPIC_API_KEY || null });
 const dieFile = path.join(home, 'live-die');
 if (fs.existsSync(dieFile)) { process.stderr.write(fs.readFileSync(dieFile, 'utf8')); process.exit(1); }
 const sessions = path.join(home, 'live-sessions');
@@ -88,7 +88,7 @@ async function pump() {
   let result = 'ok';
   if ((m = text.match(/SAY:(\S+)/))) result = m[1].replace(/~/g, ' ');
   if ((m = text.match(/ENV:(\w+)/))) result = `${m[1]}=${process.env[m[1]] || ''}`;
-  const loggedOut = fs.existsSync(path.join(home, 'live-logged-out'));
+  const loggedOut = fs.existsSync(path.join(home, 'live-logged-out')) && !process.env.ANTHROPIC_API_KEY;
   if (loggedOut) result = 'Not logged in · Please run /login';
   if (failing) out({ type: 'result', subtype: 'success', is_error: true, result: /\bBAD\b/.test(text) ? 'API Error: 400 invalid request' : 'API Error: 529 overloaded', total_cost_usd: total });
   else if (current.stop) out({ type: 'result', subtype: 'error_during_execution', is_error: true, total_cost_usd: total });

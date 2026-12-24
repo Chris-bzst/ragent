@@ -17,7 +17,7 @@ class Team extends EventEmitter {
     super();
     Object.assign(this, { home, stateDir, budget, memberOptions, scanMs, mailMs, github, newcomer, login });
     // Logged in: everyone who had to wait carries on.
-    if (login) login.on('in', () => { for (const m of this.members.values()) if (m.needsLogin && m.wanted) m.restart(); });
+    if (login) login.on('in', () => { for (const m of this.members.values()) if (m.needsLogin && m.wanted) m.restart(); this.scan(); });
     this.members = new Map();
     this.mail = new Map(); // id → GitHub lines collected for a moment
     this.setMaxListeners(0);
@@ -50,8 +50,10 @@ class Team extends EventEmitter {
         : m.config().paused ? 'Paused (member.json).' : null;
       if (why && m.wanted) { m.stop(why); if (over) m.record('notice', why); } else if (why) m.trouble = why;
       else if (!m.wanted) { m.trouble = null; m.start(); }
-      // A new GitHub token reaches it with its next start: when it has nothing to lose.
-      else if (m.status() === 'idle' && !m.state.pending.length && m.usedCredentials !== m.credentials()) m.restart();
+      // A new GitHub token, or a login instead of the API key, reaches it with
+      // its next start: when it has nothing to lose.
+      else if (m.status() === 'idle' && !m.state.pending.length && (m.usedCredentials !== m.credentials() || m.usedAccount !== m.account(m))) m.restart();
+      else if (m.state.settling && m.child && m.usedAccount !== 'key' && m.usedAccount !== 'none' && m.usedAccount === m.account(m)) this._settleIn(m);
     }
   }
 
@@ -108,32 +110,27 @@ class Team extends EventEmitter {
     return [...this.members.values()].find((m) => m.config().lead) || null;
   }
 
-  // Two are there from the start: the lead, and the caretaker who belongs to
-  // the place. The lead brings in everyone else. If the lead's directory is
-  // removed there is a new one (starting over); a caretaker who was let go
-  // stays away.
+  // The lead is there from the start, and again if their directory is removed
+  // (starting over). Everyone else is brought in by them.
   ensure() {
-    if (!this.lead()) this._settle('lead', { lead: true, name: 'Lead', ...this.newcomer() });
-    const once = path.join(this.stateDir, 'founded');
-    if (fs.existsSync(once)) return;
-    const { about } = this.newcomer();
-    if (this._settle('caretaker', { name: 'Caretaker', about })) {
-      this.get('caretaker').deliver('[ragent] You have just started here. Read your CLAUDE.md, look around briefly and do what it says to set up first. If all is well, finish with [silent].');
-    }
-    try { fs.mkdirSync(this.stateDir, { recursive: true }); fs.writeFileSync(once, ''); } catch (e) { console.error(`[team] ${e.message}`); }
-  }
-
-  _settle(id, { name, about = '', lead = false }) {
-    const dir = path.join(this.home, id);
-    if (fs.existsSync(dir)) return false;
-    const text = fs.readFileSync(path.join(__dirname, 'templates', `${id}.md`), 'utf8')
-      .replace(/\{\{name\}\}/g, () => name).replace(/\{\{workspace\}\}/g, () => path.dirname(this.home))
+    const dir = path.join(this.home, 'lead');
+    if (this.lead() || fs.existsSync(dir)) return;
+    const { name = 'Lead', about = '' } = this.newcomer();
+    const templates = path.join(__dirname, 'templates');
+    const text = fs.readFileSync(path.join(templates, 'lead.md'), 'utf8')
+      .replace(/\{\{name\}\}/g, () => name).replace('{{templates}}', () => templates)
       .replace('{{about}}', () => String(about).trim() || '(nothing yet: write here what you learn)');
     fs.mkdirSync(dir, { recursive: true });
-    writeJson(path.join(dir, 'member.json'), { name, ...(lead ? { lead } : {}), repos: [] });
+    writeJson(path.join(dir, 'member.json'), { name, lead: true, repos: [] });
     fs.writeFileSync(path.join(dir, 'CLAUDE.md'), text);
     this._meet();
-    return true;
+    this.get('lead').save({ settling: true });
+  }
+
+  // Once, when Claude is logged in: the lead gets the place going.
+  _settleIn(m) {
+    m.save({ settling: false });
+    m.deliver('[ragent] You have just started here, and Claude is logged in. Get settled: read your CLAUDE.md, and if there is no caretaker yet, bring one in now (the operator has agreed to this one: the place needs it). Then finish with [silent], unless there is something the operator must know.');
   }
 
   // ── mail ────────────────────────────────────────────────────────────────

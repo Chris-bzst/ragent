@@ -1011,6 +1011,25 @@ function claudeBinary() {
   return process.env.RAGENT_CLAUDE_BIN ||
     (fs.existsSync('/workspace/.local/bin/claude') ? '/workspace/.local/bin/claude' : 'claude');
 }
+// Which account Claude is used with. A login always comes first; the
+// operator's API key only fills in while there is none, so that it is not
+// spent for nothing. (Claude Code itself prefers a key it is given.)
+//   account  the key is the account (RAGENT_USE_API_KEY=1, or an endpoint of one's own)
+//   login    a subscription, logged in on the page or by CLAUDE_CODE_OAUTH_TOKEN
+//   key      not logged in: CLAUDE_API_KEY meanwhile
+//   none     not logged in, and no key
+function fallbackKey() {
+  const k = process.env.CLAUDE_API_KEY || '';
+  return k === 'your_claude_api_key_here' ? '' : k;
+}
+function claudeAccount() {
+  if (process.env.ANTHROPIC_AUTH_TOKEN || process.env.ANTHROPIC_API_KEY) return 'account';
+  if (login.loggedIn !== false) return 'login'; // or not known: the CLI will say
+  return fallbackKey() ? 'key' : 'none';
+}
+// Among the colleagues, only the lead answers on the key.
+const memberAccount = (m) => (claudeAccount() === 'key' && !m.config().lead ? 'none' : claudeAccount());
+
 function agentEnv() {
   const env = {
     PATH: `/workspace/.local/bin:${process.env.PATH || ''}`,
@@ -1021,6 +1040,7 @@ function agentEnv() {
     GIT_COMMITTER_NAME: GIT_AUTHOR_NAME, GIT_COMMITTER_EMAIL: GIT_AUTHOR_EMAIL,
   };
   for (const k of AGENT_ENV_KEYS) if (process.env[k]) env[k] = process.env[k];
+  if (claudeAccount() === 'key') env.ANTHROPIC_API_KEY = fallbackKey();
   return env;
 }
 
@@ -2348,9 +2368,12 @@ function memberEnv(m) {
     GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'credential.https://github.com.helper', GIT_CONFIG_VALUE_0: '!gh auth git-credential',
   };
   if (ghToken()) env.GH_TOKEN = ghToken();
+  if (memberAccount(m) === 'none') delete env.ANTHROPIC_API_KEY;
   return env;
 }
-const login = new Login({ bin: claudeBinary(), env: agentEnv, checkMs: Number(process.env.RAGENT_LOGIN_CHECK_MS || 30000) });
+// Asked without the key, which would count as being logged in.
+const loginEnv = () => { const env = agentEnv(); delete env.ANTHROPIC_API_KEY; delete env.ANTHROPIC_AUTH_TOKEN; return env; };
+const login = new Login({ bin: claudeBinary(), env: loginEnv, checkMs: Number(process.env.RAGENT_LOGIN_CHECK_MS || 30000) });
 const team = new Team({
   login,
   home: path.join(WORKSPACE_DIR, 'team'),
@@ -2369,7 +2392,9 @@ const team = new Team({
   mailMs: Number(process.env.RAGENT_TEAM_MAIL_MS || 3000),
   memberOptions: {
     bin: claudeBinary(),
-    env: memberEnv, scrub: scrubToken, credentials: ghToken,
+    env: memberEnv, credentials: ghToken, account: memberAccount,
+    scrub: (s) => (fallbackKey() ? scrubToken(s).split(fallbackKey()).join('***') : scrubToken(s)),
+    told: (m) => (memberAccount(m) !== 'key' ? '' : 'Claude is not logged in here yet, so you are running on an API key that belongs to the operator, the person who writes to you here (say "your key" to them). It costs them money and is only there so that you can answer. In your first reply, ask them to log in first: the button "Log in to Claude" at the top of this page. Until then answer briefly; do not start work, sub-agents, reminders or colleagues, unless the operator says to go ahead on the key anyway. Once they have logged in you switch over by yourself.'),
     retryMs: Number(process.env.RAGENT_TEAM_RETRY_MS || 60000),
     backoffMs: Number(process.env.RAGENT_TEAM_BACKOFF_MS || 2000),
     // They act for themselves, never as the operator: like every agent they
@@ -2378,7 +2403,7 @@ const team = new Team({
   },
 });
 const teamState = () => ({
-  login: login.state(),
+  login: { ...login.state(), account: claudeAccount() },
   members: team.list(), spentToday: Math.round(team.spentToday() * 100) / 100, budget: Number(team.budget()) || 0,
 });
 const memberOr404 = (req, res) => {
@@ -2975,8 +3000,13 @@ const server = app.listen(PORT, '0.0.0.0', () => {
   console.log(`Health: http://localhost:${PORT}/health`);
   console.log(`Serving static assets from: ${staticRoot}`);
   try { releaseOrphanDesks(); } catch (e) { console.error(`[conv] freeing orphan desks failed: ${e.message}`); }
-  if (String(process.env.RAGENT_TEAM) !== '0') { login.start(); team.start(); } // first: what a colleague has is not resumed below
-  resumePendingConversations();
+  if (String(process.env.RAGENT_TEAM) === '0') resumePendingConversations();
+  else {
+    login.start().then(() => { // which account to use has to be known first
+      team.start(); // before the rest: what a colleague has is not resumed
+      resumePendingConversations();
+    });
+  }
   setInterval(() => { checkWakes().catch((e) => console.error(`[wake] ${e.message}`)); }, WAKE_POLL_MS);
   setTimeout(() => {
     reconcileSweep().catch((e) => console.error('[reconcile] sweep failed:', scrubToken(e.message)));

@@ -41,10 +41,10 @@ function endMarked(mark) {
 
 class Member extends EventEmitter {
   // home: the colleague's own directory; stateDir: what Ragent keeps about it.
-  constructor({ id, home, stateDir, bin = 'claude', env = () => process.env, onSpawn, onExit, scrub = (s) => s, backoffMs = 2000, retryMs = 60000, credentials = () => '' }) {
+  constructor({ id, home, stateDir, bin = 'claude', env = () => process.env, onSpawn, onExit, scrub = (s) => s, backoffMs = 2000, retryMs = 60000, credentials = () => '', account = () => 'login', told = () => '' }) {
     super();
     this.scrub = (s) => { const t = scrub(String(s)); return this.usedCredentials ? t.split(this.usedCredentials).join('***') : t; };
-    Object.assign(this, { id, home, stateDir, bin, envOf: env, onSpawn, onExit, backoffMs, retryMs, credentials });
+    Object.assign(this, { id, home, stateDir, bin, envOf: env, onSpawn, onExit, backoffMs, retryMs, credentials, account, told });
     this.stateFile = path.join(stateDir, 'state.json');
     this._recognize();
     this.logFile = path.join(stateDir, 'log.jsonl');
@@ -185,8 +185,11 @@ class Member extends EventEmitter {
     this.interrupted = false;
     if (!this.state.session) this.save({ session: crypto.randomUUID(), started: false, reported: 0 });
     this.usedCredentials = this.credentials();
+    this.usedAccount = this.account(this);
+    const told = this.told(this);
     const args = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--replay-user-messages',
-      '--dangerously-skip-permissions', '--name', this.id, this.state.started ? '--resume' : '--session-id', this.state.session];
+      '--dangerously-skip-permissions', '--name', this.id, this.state.started ? '--resume' : '--session-id', this.state.session,
+      ...(told ? ['--append-system-prompt', told] : [])];
     const nonce = crypto.randomUUID();
     const child = spawn(this.bin, args, { cwd: this.home, env: { ...this.envOf(this), RAGENT_MEMBER: nonce }, detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
     this.child = child;
@@ -379,7 +382,11 @@ class Member extends EventEmitter {
       const was = this.trouble;
       this.needsLogin = login;
       this.trouble = login ? 'Claude Code is not logged in' : this.scrub(text || m.subtype || 'error').slice(0, 300);
-      if (login) this.emit('loggedout');
+      if (login) {
+        this.emit('loggedout');
+        // There is another way in (the lead has the API key): on with that.
+        if (this.account(this) !== this.usedAccount) { this.trouble = null; this.restart(); if (spent) this.emit('spent', spent); return; }
+      }
       if (this.trouble !== was) {
         this.record('notice', login
           ? 'Claude is not logged in here, so I cannot work yet. Log in at the top of this page. What reached me meanwhile is kept, and I carry on by myself.'

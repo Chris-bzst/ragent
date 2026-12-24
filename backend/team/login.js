@@ -18,9 +18,9 @@ class Login extends EventEmitter {
 
   // Look now, and again while logged out (it may be done in the terminal).
   start() {
-    this.check();
     this.timer = setInterval(() => { if (this.loggedIn === false) this.check(); }, this.checkMs);
     this.timer.unref();
+    return this.check();
   }
 
   stop() {

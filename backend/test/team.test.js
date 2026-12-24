@@ -30,7 +30,6 @@ function world() {
   w.got = (id) => w.calls().filter((c) => c.name === id && c.got).map((c) => c.got);
   w.starts = (id) => w.calls().filter((c) => c.name === id && c.start);
   w.state = (id) => JSON.parse(fs.readFileSync(path.join(w.ws, '.ragent', 'team', id, 'state.json'), 'utf8'));
-  w.founded = () => { fs.mkdirSync(path.join(w.ws, '.ragent', 'team'), { recursive: true }); fs.writeFileSync(path.join(w.ws, '.ragent', 'team', 'founded'), ''); }; // no caretaker
   w.member = (id, cfg = {}) => {
     const d = path.join(w.ws, 'team', id);
     fs.mkdirSync(d, { recursive: true });
@@ -73,24 +72,18 @@ test('a colleague joins, talks, and stays the same one across crashes and restar
   let srv = await boot(w);
   t.after(() => srv.kill());
 
-  await t.test('the lead and the caretaker are there from the start; the lead quietly, and is the front door', async () => {
-    await waitFor(() => w.starts('lead').length && w.starts('caretaker').length, 'online');
-    await waitFor(() => /You have just started here/.test(w.got('caretaker')[0]), 'the caretaker sets up');
-    const care = fs.readFileSync(path.join(w.ws, 'team', 'caretaker', 'CLAUDE.md'), 'utf8');
-    assert.ok(!care.includes('{{') && care.includes(path.join(w.ws, '.ragent', 'team')), 'told where things are here');
-    // Let go, the caretaker stays away.
-    fs.rmSync(path.join(w.ws, 'team', 'caretaker'), { recursive: true });
-    await waitFor(async () => (await srv.team()).members.length === 1, 'gone');
-    await sleep(400);
-    const [m] = (await srv.team()).members;
-    assert.strictEqual((await srv.team()).members.length, 1);
+  await t.test('the lead is there from the start, alone, and gets the place going once', async () => {
+    await waitFor(() => /You have just started here, and Claude is logged in.*bring one in now/.test(w.got('lead')[0]), 'settles in');
+    const { members } = await srv.team();
+    assert.strictEqual(members.length, 1);
+    const [m] = members;
     assert.deepStrictEqual([m.id, m.name, m.lead], ['lead', 'Lead', true]);
     const md = fs.readFileSync(path.join(w.ws, 'team', 'lead', 'CLAUDE.md'), 'utf8');
     assert.match(md, /^# You are Lead\n/);
     assert.ok(!md.includes('{{'));
     assert.strictEqual(w.starts('lead')[0].cwd, path.join(w.ws, 'team', 'lead'));
-    await sleep(300);
-    assert.deepStrictEqual(w.got('lead'), [], 'costs nothing until it is needed');
+    const charter = md.match(/copy `(\S+caretaker\.md)`/)[1];
+    assert.ok(fs.readFileSync(charter, 'utf8').includes('{{workspace}}'), 'the ready charter is where it says');
     const page = (url) => new Promise((r) => http.get({ host: '127.0.0.1', port: srv.port, path: url }, (res) => { let b = ''; res.on('data', (c) => (b += c)); res.on('end', () => r(b)); }));
     assert.match(await page('/'), /team\.js/);
     assert.match(await page('/terminal'), /xterm/);
@@ -99,6 +92,8 @@ test('a colleague joins, talks, and stays the same one across crashes and restar
     assert.strictEqual((await srv.team()).members[0].name, '小林');
     await srv.req('POST', '/api/team/lead/restart', {});
     await waitFor(() => w.starts('lead').length === 2, 'back');
+    await sleep(300);
+    assert.strictEqual(w.got('lead').length, 1, 'once');
   });
 
   await t.test('says what it says, whole characters and no token; [silent] is not shown', async () => {
@@ -306,7 +301,6 @@ test('a colleague joins, talks, and stays the same one across crashes and restar
 test('the team: joining by directory, talking, mail, budget', async (t) => {
   const w = world();
   w.member('lead', { name: 'Lin', lead: true, repos: ['O/Lib'] });
-  w.founded();
   const srv = await boot(w, { RAGENT_DAILY_BUDGET_USD: '5' });
   t.after(() => srv.kill());
   await waitFor(() => w.starts('lead').length, 'lead online');
@@ -404,7 +398,6 @@ test('settings are read as they are now; mail survives a redeploy; the older eng
   fs.mkdirSync(path.join(w.ws, 'agents'));
   fs.writeFileSync(path.join(w.ws, 'agents', 'agents.json'), JSON.stringify({ 'o/mine': {}, 'o/old': {} }));
   w.member('dev', { name: 'Dev', lead: true, repos: ['o/mine'] });
-  w.founded();
   const env = { RAGENT_GITHUB_TOKEN: '', RAGENT_RECONCILE: '1', RAGENT_TEAM_MAIL_MS: '60000', RAGENT_PROBE_SECRET: 'p', GITHUB_API_URL: `http://127.0.0.1:${gh.address().port}` };
   let srv = await boot(w, env);
   t.after(() => srv.kill());
@@ -454,6 +447,48 @@ test('settings are read as they are now; mail survives a redeploy; the older eng
   const n = w.starts('dev').length;
   await srv.kill('SIGTERM');
   assert.strictEqual(w.starts('dev').length, n);
+});
+
+test('a login comes first; the API key only lets the lead answer until then', async (t) => {
+  const w = world();
+  fs.writeFileSync(path.join(w.home, 'live-logged-out'), '');
+  w.member('dev', { name: 'Dev' });
+  const srv = await boot(w, { CLAUDE_API_KEY: 'sk-operator-key' });
+  t.after(() => srv.kill());
+  await waitFor(() => w.starts('lead').length && w.starts('dev').length, 'online');
+  assert.deepStrictEqual([(await srv.team()).login.account, w.starts('lead')[0].key, w.starts('dev')[0].key], ['key', 'sk-operator-key', null]);
+  assert.match(w.starts('lead')[0].start.join(' '), /--append-system-prompt Claude is not logged in here yet.*ask them to log in first/);
+  await srv.tell('lead', 'ENV:ANTHROPIC_API_KEY');
+  await waitFor(async () => (await srv.said('lead')).includes('ANTHROPIC_API_KEY=***'), 'the lead answers; the key is not shown');
+  await srv.tell('dev', 'SAY:my~turn');
+  await waitFor(async () => (await srv.log('dev')).some((e) => /not logged in/.test(e.text)), 'the others wait');
+  assert.ok(!w.got('lead').some((x) => /just started/.test(x)), 'nothing is set up on the key');
+
+  await srv.req('POST', '/api/login', {});
+  assert.strictEqual((await srv.req('POST', '/api/login', { code: 'good#code' })).body.loggedIn, true);
+  await waitFor(async () => (await srv.said('dev')).includes('my turn'), 'now they work');
+  await waitFor(() => w.got('lead').some((x) => /just started/.test(x)), 'and the lead sets up');
+  const last = w.starts('lead').pop();
+  assert.strictEqual(last.key, null, 'off the key');
+  assert.ok(!last.start.includes('--append-system-prompt'));
+  assert.strictEqual((await srv.team()).login.account, 'login');
+
+  // The login expires in the middle: the lead goes on, on the key, without losing a word.
+  fs.writeFileSync(path.join(w.home, 'live-logged-out'), '');
+  await srv.tell('lead', 'SAY:still~with~you');
+  await waitFor(async () => (await srv.said('lead')).includes('still with you'), 'answers');
+  assert.strictEqual(w.starts('lead').pop().key, 'sk-operator-key');
+  assert.ok(!(await srv.log('lead')).some((e) => e.kind === 'notice'));
+});
+
+test('the API key as the account, when asked for', async (t) => {
+  const w = world();
+  fs.writeFileSync(path.join(w.home, 'live-logged-out'), '');
+  w.member('dev', { name: 'Dev' });
+  const srv = await boot(w, { ANTHROPIC_API_KEY: 'sk-main' }); // what the entrypoint does for RAGENT_USE_API_KEY=1
+  t.after(() => srv.kill());
+  await waitFor(() => w.got('lead').some((x) => /just started/.test(x)), 'sets up');
+  assert.deepStrictEqual([(await srv.team()).login.account, w.starts('dev')[0].key], ['account', 'sk-main']);
 });
 
 test('GitHub events in one line', () => {

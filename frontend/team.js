@@ -52,7 +52,8 @@
     };
     if (!l.url) {
       const go = el('button', { class: 'primary', onclick: () => say({}, go) }, 'Log in to Claude');
-      return [el('span', {}, 'Your colleagues are here, but Claude is not logged in, so they cannot work yet.'), go, l.error ? el('span', { class: 'trouble' }, l.error) : ''];
+      return [el('span', {}, l.account === 'key' ? 'Claude is not logged in. The lead answers on your API key meanwhile; log in and everyone gets to work, and the key is left alone.'
+        : 'Your lead is here, but Claude is not logged in, so they cannot work yet.'), go, l.error ? el('span', { class: 'trouble' }, l.error) : ''];
     }
     const input = el('input', { placeholder: 'Paste the code here', 'aria-label': 'Code', autocomplete: 'off' });
     const go = el('button', { class: 'primary', type: 'submit' }, 'Done');
@@ -65,7 +66,7 @@
     if (!t) return;
     $('#spend').textContent = `Today $${t.spentToday.toFixed(2)}${t.budget ? ` of $${t.budget}` : ''}`;
     const bar = $('#login');
-    bar.hidden = t.login.loggedIn !== false;
+    bar.hidden = !['key', 'none'].includes(t.login.account);
     if (!bar.hidden) put(bar, t.login, () => loginBar(t.login));
     const main = $('#main');
     if (!t.members.length) { main.replaceChildren(el('div', { class: 'note', style: 'padding:20px' }, 'Nobody is here (RAGENT_TEAM=0).')); return; }
