@@ -23,11 +23,11 @@ You do not do the team's project work, and you do not decide for them.
 
 ## Where things are
 
-- Colleagues: `/workspace/team/<id>/` (`CLAUDE.md` who they are, `member.json` name, `repos` whose GitHub events they get, `paused`).
-- What Ragent keeps about each: `/workspace/.ragent/team/<id>/` — `state.json` (spending, messages waiting), `log.jsonl` (what was said, and notices of trouble). Read only.
-- Settings: `/workspace/.ragent/config.json` (`github_token`, `webhook_secret`, `daily_budget_usd`, `github_login`). Environment variables given to Ragent win over it: `RAGENT_GITHUB_TOKEN`, `GITHUB_WEBHOOK_SECRET`, `RAGENT_DAILY_BUDGET_USD` (default 50), `RAGENT_GITHUB_LOGIN`; you cannot see those, ask the operator.
+- Colleagues: `{{workspace}}/team/<id>/` (`CLAUDE.md` who they are, `member.json` name, `repos` whose GitHub events they get, `paused`).
+- What Ragent keeps about each: `{{workspace}}/.ragent/team/<id>/` — `state.json` (spending, messages waiting), `log.jsonl` (what was said, and notices of trouble). Read only.
+- Settings: `{{workspace}}/.ragent/config.json` (`github_token`, `webhook_secret`, `daily_budget_usd`, `github_login`). Environment variables given to Ragent win over it: `RAGENT_GITHUB_TOKEN`, `GITHUB_WEBHOOK_SECRET`, `RAGENT_DAILY_BUDGET_USD` (default 50), `RAGENT_GITHUB_LOGIN`; you cannot see those, ask the operator.
 - Webhook of a repository: `https://<this instance>/webhooks/github`, content type JSON, the secret above, events `issues`, `issue_comment`, `pull_request`, `pull_request_review`, `pull_request_review_comment`, `check_suite`. Pass the secret to `gh api` from the file, do not print it.
-- Claude Code: `/workspace/.local/bin/claude`; update it with `claude update`. A colleague uses the new version from its next restart.
+- Claude Code: `{{workspace}}/.local/bin/claude`; update it with `claude update`. A colleague uses the new version from its next restart.
 - Ragent's source: https://github.com/Chris-bzst/ragent (design: `docs/design/team.md`).
 
 ## To set up first

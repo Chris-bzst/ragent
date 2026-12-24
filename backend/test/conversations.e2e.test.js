@@ -110,7 +110,7 @@ async function bootServer(world, gh, extraEnv = {}, { legacyNames = false } = {}
   const port = await freePort();
   fs.writeFileSync(path.join(world.home, 'server-port'), String(port));
   const env = {
-    PATH: process.env.PATH, PORT: String(port), HOME: world.home, WORKSPACE_DIR: world.ws,
+    PATH: process.env.PATH, PORT: String(port), RAGENT_TEAM: '0', HOME: world.home, WORKSPACE_DIR: world.ws,
     SESSION_STORE_PATH: path.join(world.ws, 'sessions'), RAGENT_RECONCILE: '0',
     GITHUB_WEBHOOK_SECRET: SECRET,
     ...(legacyNames
@@ -1356,6 +1356,17 @@ test('colleague and memory: review regressions', async (t) => {
   });
 });
 
+test('PR #18 review regressions: a worker that finds the login refused goes on with the API key', async (t) => {
+  const gh = await mockGithub();
+  const world = makeWorld();
+  fs.writeFileSync(path.join(world.home, 'needs-key'), '');
+  const srv = await bootServer(world, gh, { CLAUDE_API_KEY: 'sk-operator-key' });
+  t.after(async () => { await srv.kill(); gh.server.close(); });
+  await webhook(srv.port, 'issues', labeled(300, 'hello'));
+  await waitFor(() => repliesOn(gh, 300).length === 1, 'reply on #300');
+  assert.doesNotMatch(repliesOn(gh, 300)[0].body || String(repliesOn(gh, 300)[0]), /failed/i);
+});
+
 test('PR #13 review regressions', async (t) => {
   const gh = await mockGithub();
   const world = makeWorld();
@@ -1398,8 +1409,7 @@ test('PR #13 review regressions', async (t) => {
   await t.test('a pending wake-up survives a failed turn', async () => {
     await webhook(srv.port, 'issues', labeled(201, 'WAKE:1h'));
     await waitFor(() => repliesOn(gh, 201).length === 1, 'reply on #201');
-    const wakeAt = meta(world, convOf(201)).wakeAt;
-    assert.ok(wakeAt);
+    const wakeAt = await waitFor(() => meta(world, convOf(201)).wakeAt, 'the wake-up saved'); // just after the reply is posted
     fs.writeFileSync(path.join(world.home, 'fail-next'), '');
     await webhook(srv.port, 'issue_comment', ragentComment(201, 'this turn fails'));
     await waitFor(() => meta(world, convOf(201)).status === 'failed', 'failed turn');

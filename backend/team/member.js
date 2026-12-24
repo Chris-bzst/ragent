@@ -41,10 +41,10 @@ function endMarked(mark) {
 
 class Member extends EventEmitter {
   // home: the colleague's own directory; stateDir: what Ragent keeps about it.
-  constructor({ id, home, stateDir, bin = 'claude', env = () => process.env, onSpawn, onExit, scrub = (s) => s, backoffMs = 2000, retryMs = 60000, credentials = () => '' }) {
+  constructor({ id, home, stateDir, bin = 'claude', env = () => process.env, onSpawn, onExit, scrub = (s) => s, backoffMs = 2000, retryMs = 60000, credentials = () => '', account = () => 'login', told = () => '', stale = () => false }) {
     super();
     this.scrub = (s) => { const t = scrub(String(s)); return this.usedCredentials ? t.split(this.usedCredentials).join('***') : t; };
-    Object.assign(this, { id, home, stateDir, bin, envOf: env, onSpawn, onExit, backoffMs, retryMs, credentials });
+    Object.assign(this, { id, home, stateDir, bin, envOf: env, onSpawn, onExit, backoffMs, retryMs, credentials, account, told, stale });
     this.stateFile = path.join(stateDir, 'state.json');
     this._recognize();
     this.logFile = path.join(stateDir, 'log.jsonl');
@@ -124,6 +124,7 @@ class Member extends EventEmitter {
 
   record(kind, text, extra = {}) {
     const e = { seq: ++this.seq, ts: new Date().toISOString(), kind, text: this.scrub(text).slice(0, 20000), ...extra };
+    if (this.gone) return e; // what is there now is someone else's
     // A full disk must not take the server (and the terminal to fix it) down.
     try {
       fs.mkdirSync(this.stateDir, { recursive: true });
@@ -141,6 +142,7 @@ class Member extends EventEmitter {
 
   save(patch = {}) {
     Object.assign(this.state, patch);
+    if (this.gone) return;
     try { writeJson(this.stateFile, this.state); } catch (err) { console.error(`[team] ${this.id}: could not save its state: ${err.message}`); }
     this.emit('change');
   }
@@ -185,8 +187,11 @@ class Member extends EventEmitter {
     this.interrupted = false;
     if (!this.state.session) this.save({ session: crypto.randomUUID(), started: false, reported: 0 });
     this.usedCredentials = this.credentials();
+    this.usedAccount = this.account(this);
+    const told = this.told(this);
     const args = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--replay-user-messages',
-      '--dangerously-skip-permissions', '--name', this.id, this.state.started ? '--resume' : '--session-id', this.state.session];
+      '--dangerously-skip-permissions', '--name', this.id, this.state.started ? '--resume' : '--session-id', this.state.session,
+      ...(told ? ['--append-system-prompt', told] : [])];
     const nonce = crypto.randomUUID();
     const child = spawn(this.bin, args, { cwd: this.home, env: { ...this.envOf(this), RAGENT_MEMBER: nonce }, detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
     this.child = child;
@@ -329,7 +334,7 @@ class Member extends EventEmitter {
     for (const part of m.message.content) {
       if (part.type === 'tool_use') {
         const i = part.input || {};
-        if (part.name === 'SendMessage' && !m.parent_tool_use_id) this.record('peer', i.message || i.summary || '', { to: String(i.to || '') });
+        if (part.name === 'SendMessage' && !m.parent_tool_use_id) this.record('peer', i.message || i.summary || '', { to: this.nameOf ? this.nameOf(String(i.to || '')) : String(i.to || '') });
         this._act({ kind: 'tool', tool: part.name, detail: this.scrub(summarizeTool(part.name, i)), sub: !!m.parent_tool_use_id });
       } else if (part.type === 'text' && part.text.trim()) {
         this._act({ kind: 'say', text: this.scrub(part.text.trim().slice(0, 300)), sub: !!m.parent_tool_use_id });
@@ -378,10 +383,17 @@ class Member extends EventEmitter {
     else if (failed) {
       const was = this.trouble;
       this.needsLogin = login;
-      this.trouble = login ? 'Claude Code is not logged in' : this.scrub(text || m.subtype || 'error').slice(0, 300);
+      this.trouble = login ? (this.usedAccount === 'account' ? 'The API key was refused' : 'Claude Code is not logged in') : this.scrub(text || m.subtype || 'error').slice(0, 300);
+      if (login) {
+        this.emit('loggedout', this.usedAccount);
+        const now = this.account(this);
+        // There is another way in (the lead has the API key): on with that.
+        if ((now !== this.usedAccount && now !== 'none') || this.stale(this)) { this.trouble = null; this.restart(); if (spent) this.emit('spent', spent); return; }
+      }
       if (this.trouble !== was) {
-        this.record('notice', login
-          ? 'Claude Code is not logged in here. Open the terminal, run `claude` and log in (or set CLAUDE_API_KEY), then write to me again. What reached me meanwhile is kept.'
+        this.record('notice', login && this.usedAccount === 'account'
+          ? 'The API key (or endpoint) this place uses for Claude was refused. Correct CLAUDE_API_KEY or CLAUDE_BASE_URL where Ragent is deployed, and restart it. What reached me meanwhile is kept.'
+          : login ? 'Claude is not logged in here, so I cannot work yet. Log in at the top of this page. What reached me meanwhile is kept, and I carry on by myself.'
           : `This turn failed: ${this.trouble}\nIt is tried again by itself.`);
       }
       if (!pending.some((p) => p.failed)) this.errors = 0; // nothing left to wait for
@@ -390,6 +402,7 @@ class Member extends EventEmitter {
       this.trouble = null;
       this.failures = 0;
       this.errors = 0;
+      if (spent) this.emit('answered', this.usedAccount);
       if (text) this.record('said', text.replace(/^\[silent\]\s*/i, ''), /^\[silent\]/i.test(text) ? { silent: true } : {});
       this._retry(); // it works again: what had failed goes in now
     }
@@ -413,4 +426,4 @@ class Member extends EventEmitter {
   }
 }
 
-module.exports = { Member, readJson, writeJson };
+module.exports = { LOGIN, LOGIN_ONLY, Member, readJson, writeJson };

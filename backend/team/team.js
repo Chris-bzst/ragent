@@ -9,13 +9,20 @@ const { describe } = require('./github');
 
 const today = () => new Date().toISOString().slice(0, 10);
 const ID = /^[a-z0-9][a-z0-9-]{0,30}$/;
-const TEMPLATES = { lead: 'lead.md', caretaker: 'caretaker.md' };
+
+// Once, when Claude is logged in: the lead gets the place going.
+const settle = (start) => `[ragent] ${start} Get settled: read your CLAUDE.md, and if there is no caretaker yet (id caretaker, who looks after this place: disk, versions, logins, webhooks, Ragent itself), bring one in now; the operator has agreed to this one. Their charter is ready: copy ${path.join(__dirname, 'templates', 'caretaker.md')} and fill in what is in double braces (name: pick one, in the operator's language if you know it; workspace: the full path of the directory two levels above yours). Then finish with [silent], unless there is something the operator must know.`;
+const SETTLE = { new: settle('You have just started here, and Claude is logged in.'), old: settle('Something new: this place should have a caretaker, and you bring them in.') };
+const isSettle = (p) => Object.values(SETTLE).includes(p.text);
 
 class Team extends EventEmitter {
   // budget(): dollars the whole team may spend a day (0: no limit).
-  constructor({ home, stateDir, budget = () => 0, memberOptions = {}, scanMs = 5000, mailMs = 3000, github = () => ({}) }) {
+  // newcomer(): { name, about } for a lead who is just starting.
+  constructor({ home, stateDir, budget = () => 0, memberOptions = {}, scanMs = 5000, mailMs = 3000, github = () => ({}), newcomer = () => ({}), login = null }) {
     super();
-    Object.assign(this, { home, stateDir, budget, memberOptions, scanMs, mailMs, github });
+    Object.assign(this, { home, stateDir, budget, memberOptions, scanMs, mailMs, github, newcomer, login });
+    // Logged in: everyone who had to wait carries on.
+    if (login) login.on('in', () => { if (!this.timer) return; for (const m of this.members.values()) if (m.needsLogin && m.wanted) m.restart(); this.scan(); });
     this.members = new Map();
     this.mail = new Map(); // id → GitHub lines collected for a moment
     this.setMaxListeners(0);
@@ -24,9 +31,16 @@ class Team extends EventEmitter {
     this.spend = readJson(this.spendFile, null) || { day: today(), usd: 0 };
   }
 
+  // Who works here is known from here on, and what is sent to them is kept;
+  // they come online with start().
+  open() {
+    this._try(() => { this._meet(); this.ensure(); });
+  }
+
   start() {
+    if (this.closed) return;
     this.scan();
-    this.timer = setInterval(() => { try { this.scan(); } catch (e) { console.error(`[team] ${e.stack}`); } }, this.scanMs);
+    this.timer = setInterval(() => this.scan(), this.scanMs);
     this.timer.unref();
   }
 
@@ -39,13 +53,47 @@ class Team extends EventEmitter {
 
   // Bring online who should be, let go who left, mind the budget.
   scan() {
+    this._try(() => this._scan());
+  }
+
+  // A full disk, say, must not take the server (and the terminal to fix it) down.
+  _try(f) {
+    try { f(); this.problem = null; } catch (e) {
+      if (this.problem !== e.message) console.error(`[team] ${e.stack}`);
+      this.problem = e.message;
+    }
+  }
+
+  _scan() {
     if (this.closed) return; // going down: nobody is brought back
+    this._meet();
+    this._try(() => this.ensure()); // those who are here come online all the same
+    const over = this.overBudget();
+    for (const m of this.members.values()) {
+      const why = over ? `Today's budget of $${this.budget()} is used up; the team goes on tomorrow (UTC), or when RAGENT_DAILY_BUDGET_USD is raised.`
+        : m.config().paused ? 'Paused (member.json).' : null;
+      if (why && m.wanted) { m.stop(why); if (over) m.record('notice', why); } else if (why) m.trouble = why;
+      else if (!m.wanted) { m.trouble = null; m.start(); }
+      // A new GitHub token, or a login instead of the API key, reaches it with
+      // its next start: when it has nothing to lose.
+      // The operator's key is left alone at once: whatever runs in the
+      // background, and whatever could not be done on it.
+      else if (m.child && !m.state.working && m.usedAccount === 'key' && m.account(m) !== 'key') m.restart();
+      else if (m.status() === 'idle' && !m.state.pending.length && (m.usedCredentials !== m.credentials() || m.usedAccount !== m.account(m))) m.restart();
+      else if (m.state.settling && m.child && !m.needsLogin && this._loggedIn(m)) { const kind = m.state.settling; m.save({ settling: false }); m.deliver(SETTLE[kind] || SETTLE.new); }
+      if (m.state.held && m.state.held.length && m.account(m) !== 'key') { const { held } = m.state; m.save({ held: [] }); m.deliver(held.join('\n\n')); }
+    }
+  }
+
+  // Who is here, by their directories.
+  _meet() {
     let ids = [];
     try { ids = fs.readdirSync(this.home).filter((n) => ID.test(n) && fs.existsSync(path.join(this.home, n, 'CLAUDE.md'))); } catch (e) {
       if (e.code !== 'ENOENT') throw e; // cannot look right now: nobody has left
     }
     for (const [id, m] of this.members) {
       if (ids.includes(id) && m.sameHome()) continue;
+      m.gone = true;
       m.stop();
       this.members.delete(id);
       this.emit('change', id);
@@ -55,18 +103,20 @@ class Team extends EventEmitter {
       const m = new Member({ id, home: path.join(this.home, id), stateDir: path.join(this.stateDir, id), ...this.memberOptions });
       m.on('change', () => this.emit('change', id));
       m.on('activity', (ev) => this.emit('activity', id, ev));
+      m.nameOf = (to) => {
+        const pid = Number((String(to).match(/^uds:.*\/(\d+)\.sock$/) || [])[1]);
+        const other = [...this.members.values()].find((x) => x.id === to || (pid && x.child && x.child.pid === pid));
+        return other ? other.config().name : to;
+      };
+      m.on('answered', (used) => { if (this.login) this.login.ok(used); });
+      m.on('loggedout', (used) => {
+        if (this.login) this.login.out(used, m.upSince);
+        // Settling in has to wait for the login: it is not for the operator's key.
+        if (['key', 'none'].includes(m.account(m)) && m.state.pending.some(isSettle)) m.save({ settling: m.state.pending.some((p) => p.text === SETTLE.old) ? 'old' : 'new', pending: m.state.pending.filter((p) => !isSettle(p)) });
+      });
       m.on('spent', (usd) => { this.addSpend(usd); this.scan(); });
       this.members.set(id, m);
       this.emit('change', id);
-    }
-    const over = this.overBudget();
-    for (const m of this.members.values()) {
-      const why = over ? `Today's budget of $${this.budget()} is used up; the team goes on tomorrow (UTC), or when RAGENT_DAILY_BUDGET_USD is raised.`
-        : m.config().paused ? 'Paused (member.json).' : null;
-      if (why && m.wanted) { m.stop(why); if (over) m.record('notice', why); } else if (why) m.trouble = why;
-      else if (!m.wanted) { m.trouble = null; m.start(); }
-      // A new GitHub token reaches it with its next start: when it has nothing to lose.
-      else if (m.status() === 'idle' && !m.state.pending.length && m.usedCredentials !== m.credentials()) m.restart();
     }
   }
 
@@ -94,24 +144,40 @@ class Team extends EventEmitter {
     return [...this.members.values()].find((m) => m.config().lead) || null;
   }
 
-  // ── joining ─────────────────────────────────────────────────────────────
-  hire(kind, name, { about = '', language = '' } = {}) {
-    const fail = (msg, status) => { throw Object.assign(new Error(msg), { status }); };
-    if (!Object.hasOwn(TEMPLATES, kind)) fail('unknown kind of colleague', 400);
-    const dir = path.join(this.home, kind);
-    if (fs.existsSync(path.join(dir, 'CLAUDE.md'))) fail('already here', 409);
-    const n = String(name || '').replace(/\s+/g, ' ').trim().slice(0, 40);
-    if (!n) fail('a name is needed', 400);
-    const text = fs.readFileSync(path.join(__dirname, 'templates', TEMPLATES[kind]), 'utf8')
-      .replace(/\{\{name\}\}/g, () => n).replace('{{about}}', () => String(about).trim() || '(nothing yet: write here what you learn)');
+  // The lead is there from the start, and again if their directory is removed
+  // (starting over). Everyone else is brought in by them.
+  ensure() {
+    const dir = path.join(this.home, 'lead');
+    const charter = path.join(dir, 'CLAUDE.md');
+    const lead = this.lead();
+    if (lead && lead.state.settling === undefined) { // from before leads did this
+      let had = [];
+      try { had = [...fs.readdirSync(this.home), ...fs.readdirSync(this.stateDir)]; } catch (_) { /* nobody yet */ }
+      lead.save({ settling: had.some((n) => n.startsWith('caretaker')) ? false : 'old' });
+    }
+    if (lead || fs.existsSync(charter)) return;
+    // Someone who only lost their charter keeps their name and repositories.
+    const file = path.join(dir, 'member.json');
+    const making = `${charter}.new`; // left behind if this is cut off
+    const known = fs.existsSync(file) && !fs.existsSync(making);
+    const { name = 'Lead', about = '' } = { ...this.newcomer(), ...(known ? { name: String((readJson(file, null) || {}).name || 'Lead') } : {}) };
+    const templates = path.join(__dirname, 'templates');
+    const text = fs.readFileSync(path.join(templates, 'lead.md'), 'utf8')
+      .replace(/\{\{name\}\}/g, () => name).replace('{{templates}}', () => templates)
+      .replace('{{about}}', () => String(about).trim() || '(nothing yet: write here what you learn)');
     fs.mkdirSync(dir, { recursive: true });
-    writeJson(path.join(dir, 'member.json'), { name: n, lead: kind === 'lead', repos: [] });
-    fs.writeFileSync(path.join(dir, 'CLAUDE.md'), text);
-    this.scan();
-    const m = this.get(kind);
-    m.deliver('[ragent] You have just joined. Read your CLAUDE.md, look around briefly, do what it says to set up first, then introduce yourself to the operator in a few sentences.' +
-      (/^[a-zA-Z-]{2,20}$/.test(language) ? ` Their browser is set to ${language}: write to them in that language.` : ''));
-    return m;
+    const draft = known ? `${charter}.again` : making; // whole or not at all: the charter is what makes them exist
+    fs.writeFileSync(draft, text);
+    if (!known) writeJson(file, { name, lead: true, repos: [] });
+    fs.renameSync(draft, charter);
+    this._meet();
+    if (!known) this.get('lead').save({ settling: 'new' });
+  }
+
+  // For certain: the lead's first act costs something.
+  _loggedIn(m) {
+    if (m.usedAccount !== m.account(m)) return false;
+    return m.usedAccount === 'account' || (['login', 'token'].includes(m.usedAccount) && (!this.login || this.login.loggedIn === true));
   }
 
   // ── mail ────────────────────────────────────────────────────────────────
@@ -152,7 +218,10 @@ class Team extends EventEmitter {
     const m = this.get(id);
     if (!m || !lines || !lines.length) return;
     m.record('github', lines.join('\n\n'));
-    m.deliver(`[github]\n${lines.join('\n\n')}`);
+    const text = `[github]\n${lines.join('\n\n')}`;
+    // The operator's key is for answering them: this waits for the login.
+    if (m.account(m) === 'key') m.save({ held: [...(m.state.held || []), text] });
+    else m.deliver(text);
   }
 }
 

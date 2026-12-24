@@ -30,6 +30,7 @@
 //   ORCH_LS  ORCH_LOG  ORCH_STOP                ragent worker ls | log | stop <worker>
 //   ORCH_SILENT          reply with [silent]
 //   a "[worker …]" result is relayed ("relay: …"), unless $HOME/orch-quiet exists
+//   ($HOME/needs-key: any agent without an API key fails like a CLI that is not logged in)
 //   ($HOME/logged-out: fail like a CLI that is not logged in; $HOME/orch-fail-once: fail once)
 //   CALL_ORCH            (any agent) GET /api/orch/workers with its own token; report the status
 // With --output-format stream-json (and no PLAIN_OUTPUT) it speaks that
@@ -37,6 +38,10 @@
 // Sessions: --session-id creates $HOME/stub-sessions/<id>; --resume fails
 // like the real CLI when that file is missing (or, with $HOME/too-long, as
 // a session past the context limit).
+if (process.argv[2] === 'auth') { // `claude auth status`: counted as logged in, whatever a turn says
+  process.stdout.write('{"loggedIn":true}\n');
+  process.exit(0);
+}
 const fs = require('fs');
 const path = require('path');
 const { execFileSync } = require('child_process');
@@ -153,7 +158,7 @@ process.stdin.on('end', async () => {
     process.stderr.write('stub: overloaded, try again\n');
     process.exit(1);
   }
-  if (orch && fs.existsSync(path.join(home, 'logged-out'))) {
+  if ((orch && fs.existsSync(path.join(home, 'logged-out'))) || (fs.existsSync(path.join(home, 'needs-key')) && !process.env.ANTHROPIC_API_KEY)) {
     // Like the real CLI without credentials.
     process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', is_error: true, result: 'Invalid API key · Please run /login' }) + '\n');
     process.exit(1);

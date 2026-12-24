@@ -10,8 +10,18 @@ cat >> /etc/bash.bashrc << 'EOF'
 export PATH="/workspace/.local/bin:$PATH"
 EOF
 
-# Check if API Key is provided
-if [ ! -z "$CLAUDE_API_KEY" ]; then
+# A login (on the web page) always comes first. The key is made the account of
+# everything only when asked for, or with an endpoint of one's own, where there
+# is nothing to log in to; otherwise the server uses it while nobody is logged
+# in. (Claude Code would prefer the key even when logged in.)
+[ "$CLAUDE_API_KEY" = "your_claude_api_key_here" ] && unset CLAUDE_API_KEY
+KEY_IS_ACCOUNT=""
+if [ ! -z "$CLAUDE_API_KEY" ] && { [ "$RAGENT_USE_API_KEY" = "1" ] || [ ! -z "$CLAUDE_BASE_URL" ]; }; then
+    KEY_IS_ACCOUNT=1
+fi
+[ -z "$CLAUDE_CODE_OAUTH_TOKEN" ] && unset CLAUDE_CODE_OAUTH_TOKEN
+
+if [ ! -z "$KEY_IS_ACCOUNT" ]; then
     echo "API Key provided, setting up authentication..."
 
     export ANTHROPIC_AUTH_TOKEN="$CLAUDE_API_KEY"
@@ -42,7 +52,8 @@ EOF
 
     echo "Claude Code ready with API Key authentication"
 else
-    echo "No API Key provided - run 'claude' in the terminal and log in via OAuth"
+    rm -f /etc/profile.d/claude-env.sh
+    echo "Claude Code is used with a login: on the web page, or CLAUDE_CODE_OAUTH_TOKEN"
 fi
 
 # Create user workspace directory
@@ -65,7 +76,7 @@ fi
 
 # Create Claude CLI settings (always enable bypass permissions)
 mkdir -p /workspace/.claude
-if [ ! -z "$CLAUDE_API_KEY" ]; then
+if [ ! -z "$KEY_IS_ACCOUNT" ]; then
     cat > /workspace/.claude/settings.json << EOF
 {
   "permissions": {
