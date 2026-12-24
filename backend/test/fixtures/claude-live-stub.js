@@ -11,6 +11,8 @@
 //   /clear       (alone) goes on in a new session, and is not handed back
 // Like the real one: messages that were waiting come as one, joined by newlines; a
 // session's cost goes on after a resume (not after a hard kill); on SIGTERM it ends its tasks first.
+// $HOME/live-revoked: the same, but `auth status` still says logged in (a login that was revoked).
+// $HOME/live-slow-status: `auth status` takes that many ms. A CLAUDE_CODE_OAUTH_TOKEN of dead… is refused.
 // $HOME/live-logged-out: answer as a CLI that is not logged in; `auth login` with the code good#code removes it.
 // $HOME/live-die: crash at start with this file's text on stderr.
 const fs = require('fs');
@@ -22,7 +24,10 @@ const note = (o) => fs.appendFileSync(path.join(home, 'live-calls.jsonl'), JSON.
 const out = (o) => process.stdout.write(JSON.stringify(o) + '\n');
 if (args[0] === 'auth') {
   const outFile = path.join(home, 'live-logged-out');
-  if (args[1] === 'status') { const l = !fs.existsSync(outFile) || !!process.env.ANTHROPIC_API_KEY; out({ loggedIn: l }); process.exit(l ? 0 : 1); }
+  if (args[1] === 'status') {
+    const slow = path.join(home, 'live-slow-status');
+    if (fs.existsSync(slow)) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(fs.readFileSync(slow, 'utf8')));
+    const l = !fs.existsSync(outFile) || !!process.env.ANTHROPIC_API_KEY || !!process.env.CLAUDE_CODE_OAUTH_TOKEN; out({ loggedIn: l }); process.exit(l ? 0 : 1); }
   process.stdout.write('Opening browser to sign in…\n');
   process.stdout.write("If the browser didn't open, visit:\nhttps://claude.ai/oauth/authorize?x=1&state=2\nPaste code here if prompted > ");
   process.stdin.setEncoding('utf8');
@@ -31,6 +36,9 @@ if (args[0] === 'auth') {
     if (!c.includes('#')) { process.stderr.write("That doesn't look like the full code.\n"); return; }
     if (c !== 'good#code') { process.stderr.write("Couldn't log in: That code wasn't accepted.\n"); process.exit(1); }
     fs.rmSync(outFile, { force: true });
+    fs.rmSync(path.join(home, 'live-revoked'), { force: true });
+    fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+    fs.writeFileSync(path.join(home, '.claude', '.credentials.json'), `new ${Date.now()}`);
     process.stdout.write('Login successful.\n'); process.exit(0);
   });
   return;
@@ -88,7 +96,9 @@ async function pump() {
   let result = 'ok';
   if ((m = text.match(/SAY:(\S+)/))) result = m[1].replace(/~/g, ' ');
   if ((m = text.match(/ENV:(\w+)/))) result = `${m[1]}=${process.env[m[1]] || ''}`;
-  const loggedOut = fs.existsSync(path.join(home, 'live-logged-out')) && !process.env.ANTHROPIC_API_KEY;
+  const token = process.env.CLAUDE_CODE_OAUTH_TOKEN;
+  const badKey = process.env.ANTHROPIC_API_KEY === 'sk-bad';
+  const loggedOut = badKey || (!process.env.ANTHROPIC_API_KEY && (token ? token.startsWith('dead') : fs.existsSync(path.join(home, 'live-logged-out')) || fs.existsSync(path.join(home, 'live-revoked'))));
   if (loggedOut) result = 'Not logged in · Please run /login';
   if (failing) out({ type: 'result', subtype: 'success', is_error: true, result: /\bBAD\b/.test(text) ? 'API Error: 400 invalid request' : 'API Error: 529 overloaded', total_cost_usd: total });
   else if (current.stop) out({ type: 'result', subtype: 'error_during_execution', is_error: true, total_cost_usd: total });

@@ -10,6 +10,8 @@ const { describe } = require('./github');
 const today = () => new Date().toISOString().slice(0, 10);
 const ID = /^[a-z0-9][a-z0-9-]{0,30}$/;
 
+const SETTLE = '[ragent] You have just started here, and Claude is logged in. Get settled: read your CLAUDE.md, and if there is no caretaker yet, bring one in now (the operator has agreed to this one: the place needs it). Then finish with [silent], unless there is something the operator must know.';
+
 class Team extends EventEmitter {
   // budget(): dollars the whole team may spend a day (0: no limit).
   // newcomer(): { name, about } for a lead who is just starting.
@@ -26,9 +28,16 @@ class Team extends EventEmitter {
     this.spend = readJson(this.spendFile, null) || { day: today(), usd: 0 };
   }
 
+  // Who works here is known from here on, and what is sent to them is kept;
+  // they come online with start().
+  open() {
+    this._try(() => { this._meet(); this.ensure(); });
+  }
+
   start() {
+    if (this.closed) return;
     this.scan();
-    this.timer = setInterval(() => { try { this.scan(); } catch (e) { console.error(`[team] ${e.stack}`); } }, this.scanMs);
+    this.timer = setInterval(() => this.scan(), this.scanMs);
     this.timer.unref();
   }
 
@@ -41,9 +50,21 @@ class Team extends EventEmitter {
 
   // Bring online who should be, let go who left, mind the budget.
   scan() {
+    this._try(() => this._scan());
+  }
+
+  // A full disk, say, must not take the server (and the terminal to fix it) down.
+  _try(f) {
+    try { f(); this.problem = null; } catch (e) {
+      if (this.problem !== e.message) console.error(`[team] ${e.stack}`);
+      this.problem = e.message;
+    }
+  }
+
+  _scan() {
     if (this.closed) return; // going down: nobody is brought back
     this._meet();
-    this.ensure();
+    this._try(() => this.ensure()); // those who are here come online all the same
     const over = this.overBudget();
     for (const m of this.members.values()) {
       const why = over ? `Today's budget of $${this.budget()} is used up; the team goes on tomorrow (UTC), or when RAGENT_DAILY_BUDGET_USD is raised.`
@@ -53,7 +74,7 @@ class Team extends EventEmitter {
       // A new GitHub token, or a login instead of the API key, reaches it with
       // its next start: when it has nothing to lose.
       else if (m.status() === 'idle' && !m.state.pending.length && (m.usedCredentials !== m.credentials() || m.usedAccount !== m.account(m))) m.restart();
-      else if (m.state.settling && m.child && m.usedAccount !== 'key' && m.usedAccount !== 'none' && m.usedAccount === m.account(m)) this._settleIn(m);
+      else if (m.state.settling && m.child && !m.needsLogin && this._loggedIn(m)) { m.save({ settling: false }); m.deliver(SETTLE); }
     }
   }
 
@@ -79,7 +100,12 @@ class Team extends EventEmitter {
         const other = [...this.members.values()].find((x) => x.id === to || (pid && x.child && x.child.pid === pid));
         return other ? other.config().name : to;
       };
-      m.on('loggedout', () => { if (this.login) this.login.out(); });
+      m.on('answered', (used) => { if (this.login) this.login.ok(used); });
+      m.on('loggedout', (used) => {
+        if (this.login) this.login.out(used);
+        // Settling in has to wait for the login: it is not for the operator's key.
+        if (['key', 'none'].includes(m.account(m)) && m.state.pending.some((p) => p.text === SETTLE)) m.save({ settling: true, pending: m.state.pending.filter((p) => p.text !== SETTLE) });
+      });
       m.on('spent', (usd) => { this.addSpend(usd); this.scan(); });
       this.members.set(id, m);
       this.emit('change', id);
@@ -114,7 +140,8 @@ class Team extends EventEmitter {
   // (starting over). Everyone else is brought in by them.
   ensure() {
     const dir = path.join(this.home, 'lead');
-    if (this.lead() || fs.existsSync(dir)) return;
+    const charter = path.join(dir, 'CLAUDE.md');
+    if (this.lead() || fs.existsSync(charter)) return;
     const { name = 'Lead', about = '' } = this.newcomer();
     const templates = path.join(__dirname, 'templates');
     const text = fs.readFileSync(path.join(templates, 'lead.md'), 'utf8')
@@ -122,15 +149,16 @@ class Team extends EventEmitter {
       .replace('{{about}}', () => String(about).trim() || '(nothing yet: write here what you learn)');
     fs.mkdirSync(dir, { recursive: true });
     writeJson(path.join(dir, 'member.json'), { name, lead: true, repos: [] });
-    fs.writeFileSync(path.join(dir, 'CLAUDE.md'), text);
+    fs.writeFileSync(`${charter}.new`, text); // whole or not at all: it is what makes them exist
+    fs.renameSync(`${charter}.new`, charter);
     this._meet();
     this.get('lead').save({ settling: true });
   }
 
-  // Once, when Claude is logged in: the lead gets the place going.
-  _settleIn(m) {
-    m.save({ settling: false });
-    m.deliver('[ragent] You have just started here, and Claude is logged in. Get settled: read your CLAUDE.md, and if there is no caretaker yet, bring one in now (the operator has agreed to this one: the place needs it). Then finish with [silent], unless there is something the operator must know.');
+  // For certain: the lead's first act costs something.
+  _loggedIn(m) {
+    if (m.usedAccount !== m.account(m)) return false;
+    return m.usedAccount === 'account' || (['login', 'token'].includes(m.usedAccount) && (!this.login || this.login.loggedIn === true));
   }
 
   // ── mail ────────────────────────────────────────────────────────────────

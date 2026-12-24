@@ -37,6 +37,10 @@
 // Sessions: --session-id creates $HOME/stub-sessions/<id>; --resume fails
 // like the real CLI when that file is missing (or, with $HOME/too-long, as
 // a session past the context limit).
+if (process.argv[2] === 'auth') { // `claude auth status`: counted as logged in, whatever a turn says
+  process.stdout.write('{"loggedIn":true}\n');
+  process.exit(0);
+}
 const fs = require('fs');
 const path = require('path');
 const { execFileSync } = require('child_process');

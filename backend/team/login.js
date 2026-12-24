@@ -1,12 +1,17 @@
 // Is Claude Code logged in here, and logging it in from the web page:
 // `claude auth login` gives a link and takes the code the person gets there.
 const { spawn, execFile } = require('child_process');
+const fs = require('fs');
+const path = require('path');
 const { EventEmitter } = require('events');
 
 class Login extends EventEmitter {
-  constructor({ bin, env = () => process.env, checkMs = 30000 }) {
+  // token(): one given at deployment (CLAUDE_CODE_OAUTH_TOKEN), if any.
+  constructor({ bin, env = () => process.env, checkMs = 30000, token = () => '' }) {
     super();
-    Object.assign(this, { bin, env, checkMs });
+    Object.assign(this, { bin, env, checkMs, token });
+    this.tokenGood = true; // until it is refused, or someone logs in on the page
+    this.refused = null;   // the saved login that was refused, though `status` still counts it
     this.loggedIn = null; // not known (yet, or to an older CLI)
     this.url = null;      // where to go, while a login is under way
     this.error = null;
@@ -28,23 +33,59 @@ class Login extends EventEmitter {
     this.cancel();
   }
 
+  usesToken() {
+    return this.tokenGood && !!this.token();
+  }
+
+  _set(loggedIn) {
+    const was = this.loggedIn;
+    this.loggedIn = loggedIn;
+    if (was !== loggedIn) this.emit('change');
+    if (was === false && loggedIn) this.emit('in');
+  }
+
+  _saved() {
+    try { return fs.readFileSync(path.join(this.env().HOME || '', '.claude', '.credentials.json'), 'utf8'); } catch (_) { return ''; }
+  }
+
+  // `status` only looks at what is stored, not whether it still works.
   check() {
+    const token = this.usesToken();
+    const saved = this._saved();
     return new Promise((done) => {
       execFile(this.bin, ['auth', 'status'], { env: this.env(), timeout: 15000 }, (err, out) => {
-        let was = this.loggedIn;
-        try { this.loggedIn = !!JSON.parse(out).loggedIn; } catch (_) { was = this.loggedIn; }
-        if (was !== this.loggedIn) this.emit('change');
-        if (was === false && this.loggedIn) this.emit('in');
+        if (token !== this.usesToken()) { done(this.check()); return; } // that was about the token
+        const refused = !token && this.refused !== null && saved === this.refused;
+        let now = null;
+        try { now = !!JSON.parse(out).loggedIn; } catch (_) { // an older CLI: a new login shows in the file
+          if (this.refused !== null && saved && !refused) now = true;
+        }
+        if (now !== null && !(now && refused)) { this.refused = null; this._set(now); }
         done(this.loggedIn);
       });
     });
   }
 
-  // A colleague was told it is not logged in: that counts, whatever `status` says.
-  out() {
-    if (this.loggedIn === false) return;
-    this.loggedIn = false;
-    this.emit('change');
+  // Someone running on `used` was told it is not logged in: that counts,
+  // whatever `status` says.
+  out(used) {
+    if (used === 'token') {
+      if (!this.tokenGood) return;
+      this.tokenGood = false;
+      this._set(false);
+      this.check(); // there may be a saved login as well
+    } else if (used === 'login' && this.loggedIn !== false) {
+      this.refused = this._saved();
+      this._set(false);
+    }
+  }
+
+  // Someone running on `used` got an answer: it works (again).
+  ok(used) {
+    if (used === 'token' ? !this.tokenGood : !['login', 'none'].includes(used)) return;
+    if (this.loggedIn === false && this.refused === null) return; // logged out since
+    this.refused = null;
+    this._set(true);
   }
 
   // Resolves once there is a link (or it failed).
@@ -67,12 +108,19 @@ class Login extends EventEmitter {
       child.stdout.on('data', heard);
       child.stderr.on('data', (d) => { heard(d); if (this.child === child && d.trim()) { this.error = d.trim().slice(0, 400); this.emit('answer'); } });
       child.stdin.on('error', () => {});
-      const over = async (code) => {
+      const over = (code) => {
         if (this.child !== child) { done(this.state()); return; }
         this.child = null;
         this.url = null;
         clearTimeout(this.limit);
-        if (code === 0) { this.error = null; await this.check(); if (this.loggedIn === null) this.loggedIn = true; } else if (!this.error) this.error = 'It did not work. Try again, or run `claude` in the terminal.';
+        if (code === 0) { // the newest login is the one to use
+          this.error = null;
+          this.refused = null;
+          this.tokenGood = false;
+          const was = this.loggedIn;
+          this._set(true);
+          if (was !== false) this.emit('in');
+        } else if (!this.error) this.error = 'It did not work. Try again, or run `claude` in the terminal.';
         this.emit('change');
         this.emit('answer');
         done(this.state());

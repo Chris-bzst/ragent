@@ -381,15 +381,17 @@ class Member extends EventEmitter {
     else if (failed) {
       const was = this.trouble;
       this.needsLogin = login;
-      this.trouble = login ? 'Claude Code is not logged in' : this.scrub(text || m.subtype || 'error').slice(0, 300);
+      this.trouble = login ? (this.usedAccount === 'account' ? 'The API key was refused' : 'Claude Code is not logged in') : this.scrub(text || m.subtype || 'error').slice(0, 300);
       if (login) {
-        this.emit('loggedout');
+        this.emit('loggedout', this.usedAccount);
+        const now = this.account(this);
         // There is another way in (the lead has the API key): on with that.
-        if (this.account(this) !== this.usedAccount) { this.trouble = null; this.restart(); if (spent) this.emit('spent', spent); return; }
+        if (now !== this.usedAccount && now !== 'none') { this.trouble = null; this.restart(); if (spent) this.emit('spent', spent); return; }
       }
       if (this.trouble !== was) {
-        this.record('notice', login
-          ? 'Claude is not logged in here, so I cannot work yet. Log in at the top of this page. What reached me meanwhile is kept, and I carry on by myself.'
+        this.record('notice', login && this.usedAccount === 'account'
+          ? 'The API key (or endpoint) this place uses for Claude was refused. Correct CLAUDE_API_KEY or CLAUDE_BASE_URL where Ragent is deployed, and restart it. What reached me meanwhile is kept.'
+          : login ? 'Claude is not logged in here, so I cannot work yet. Log in at the top of this page. What reached me meanwhile is kept, and I carry on by myself.'
           : `This turn failed: ${this.trouble}\nIt is tried again by itself.`);
       }
       if (!pending.some((p) => p.failed)) this.errors = 0; // nothing left to wait for
@@ -398,6 +400,7 @@ class Member extends EventEmitter {
       this.trouble = null;
       this.failures = 0;
       this.errors = 0;
+      if (spent) this.emit('answered', this.usedAccount);
       if (text) this.record('said', text.replace(/^\[silent\]\s*/i, ''), /^\[silent\]/i.test(text) ? { silent: true } : {});
       this._retry(); // it works again: what had failed goes in now
     }
@@ -421,4 +424,4 @@ class Member extends EventEmitter {
   }
 }
 
-module.exports = { Member, readJson, writeJson };
+module.exports = { LOGIN, Member, readJson, writeJson };

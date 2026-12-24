@@ -18,6 +18,7 @@ const { peelTrailingBlocks, parseStatus } = require('./conversations/blocks');
 const { Colleague } = require('./conversations/colleague');
 const { Team } = require('./team/team');
 const { Login } = require('./team/login');
+const { LOGIN } = require('./team/member');
 
 // Agent SDK — lazy-loaded since it's an optional ESM module
 let claudeQuery = null;
@@ -1015,16 +1016,23 @@ function claudeBinary() {
 // operator's API key only fills in while there is none, so that it is not
 // spent for nothing. (Claude Code itself prefers a key it is given.)
 //   account  the key is the account (RAGENT_USE_API_KEY=1, or an endpoint of one's own)
-//   login    a subscription, logged in on the page or by CLAUDE_CODE_OAUTH_TOKEN
+//   token    a subscription, by CLAUDE_CODE_OAUTH_TOKEN, unless that was refused
+//   login    a subscription, logged in on the page or in the terminal
 //   key      not logged in: CLAUDE_API_KEY meanwhile
 //   none     not logged in, and no key
 function fallbackKey() {
   const k = process.env.CLAUDE_API_KEY || '';
   return k === 'your_claude_api_key_here' ? '' : k;
 }
+// The entrypoint does this too; here for a server started without it.
+if (fallbackKey() && (process.env.RAGENT_USE_API_KEY === '1' || process.env.CLAUDE_BASE_URL)) {
+  process.env.ANTHROPIC_AUTH_TOKEN = process.env.ANTHROPIC_AUTH_TOKEN || fallbackKey();
+  process.env.ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY || fallbackKey();
+  if (process.env.CLAUDE_BASE_URL) process.env.ANTHROPIC_BASE_URL = process.env.ANTHROPIC_BASE_URL || process.env.CLAUDE_BASE_URL;
+}
 function claudeAccount() {
   if (process.env.ANTHROPIC_AUTH_TOKEN || process.env.ANTHROPIC_API_KEY) return 'account';
-  if (login.loggedIn !== false) return 'login'; // or not known: the CLI will say
+  if (login.loggedIn !== false) return login.usesToken() ? 'token' : 'login'; // or not known: the CLI will say
   return fallbackKey() ? 'key' : 'none';
 }
 // Among the colleagues, only the lead answers on the key.
@@ -1041,6 +1049,7 @@ function agentEnv() {
   };
   for (const k of AGENT_ENV_KEYS) if (process.env[k]) env[k] = process.env[k];
   if (claudeAccount() === 'key') env.ANTHROPIC_API_KEY = fallbackKey();
+  if (!login.usesToken()) delete env.CLAUDE_CODE_OAUTH_TOKEN; // Claude Code would prefer it to a login
   return env;
 }
 
@@ -1052,9 +1061,10 @@ function authUrl(repo) {
   return `https://x-access-token:${ghToken()}@github.com/${repo}.git`;
 }
 function scrubToken(s) {
-  const t = ghToken();
-  if (!t) return String(s || '');
-  return String(s || '').split(t).join('***');
+  const e = process.env;
+  let out = String(s || '');
+  for (const t of [ghToken(), fallbackKey(), e.CLAUDE_CODE_OAUTH_TOKEN, e.ANTHROPIC_API_KEY, e.ANTHROPIC_AUTH_TOKEN]) if (t) out = out.split(t).join('***');
+  return out;
 }
 
 // Run `claude -p` ASYNCHRONOUSLY (spawn, not execSync) so it never blocks the
@@ -1065,6 +1075,7 @@ function scrubToken(s) {
 // flags (--session-id / --resume).
 function runClaudeP(prompt, cwd, extraArgs = [], { onEvent, env } = {}) {
   const claudeBin = claudeBinary();
+  const used = claudeAccount();
   return new Promise((resolve, reject) => {
     // detached: the child leads its own process group, so killTree() below can
     // signal the WHOLE subtree. `claude` spawns its own children (bash tool
@@ -1096,13 +1107,17 @@ function runClaudeP(prompt, cwd, extraArgs = [], { onEvent, env } = {}) {
       killTree(); // sweep anything `claude` left behind in its group
       agentProcessGroups.delete(child.pid);
       parser.end();
-      if (code === 0) return resolve(parser.output());
+      if (code === 0) { login.ok(used); return resolve(parser.output()); }
       const e = new Error(`claude -p exited with code ${code}`);
       e.stdout = parser.raw;
       e.stderr = err;
       // What the CLI itself said (its errors, plain-text lines), as opposed
       // to the stream-json transcript, which holds every tool's output.
       e.cliSaid = `${err}\n${parser.errorResult || ''}\n${parser.raw.split('\n').filter((l) => !l.trim().startsWith('{')).join('\n')}`;
+      if (LOGIN.test(e.cliSaid)) {
+        login.out(used);
+        e.otherWay = !['none', used].includes(claudeAccount()); // the API key, say
+      }
       reject(e);
     });
     child.stdin.on('error', () => {}); // ignore EPIPE if the child exits early
@@ -1894,13 +1909,13 @@ async function runOrchestratorTurn(id) {
     conversations.update(id, { status: 'idle', processedSeq: seqAtStart, turns: conv.turns + 1, lastTurnAt: turnStartedAt, lastError: null, failures: 0 });
   } catch (e) {
     const said = `${e.cliSaid || ''}\n${e.message}`;
-    const notLoggedIn = /not logged in|\/login\b|invalid api key|authenticat|unauthori[sz]ed|\b401\b|oauth token/i.test(said);
+    const notLoggedIn = !e.otherWay && /not logged in|\/login\b|invalid api key|authenticat|unauthori[sz]ed|\b401\b|oauth token/i.test(said);
     // What this turn was given stays unprocessed: the next turn (on the next
     // message, a retry, or a restart) gets it again — workers' results too.
     const latest = conversations.get(id) || conv;
     const retry = !notLoggedIn && (latest.failures || 0) < ORCH_MAX_RETRIES;
     const reason = notLoggedIn
-      ? 'Claude Code is not logged in on this instance. Open the terminal and run `claude` (then `/login`), or set CLAUDE_API_KEY. Then send any message: I pick up everything from where this stopped.'
+      ? 'Claude Code is not logged in on this instance. Log in on the start page, or open the terminal and run `claude` (then `/login`). Then send any message: I pick up everything from where this stopped.'
       : `I could not process that: ${scrubToken(e.message).slice(0, 300)}. ${retry ? 'Trying again shortly.' : 'Send any message to try again.'}`;
     console.error(`[orch] turn failed: ${scrubToken(e.message)}${e.stderr ? ' | stderr: ' + scrubToken(String(e.stderr).slice(-300)) : ''}`);
     // Shown in the chat (not an inbound message: it must not start another
@@ -2294,7 +2309,8 @@ const staticRoot = staticCandidates.find((candidate) => {
 }) || path.join(__dirname, '../frontend');
 
 // The front door is the team, with the lead first; the terminal is a room of its own.
-app.get('/', (req, res) => res.sendFile(path.join(staticRoot, 'team.html')));
+const TEAM_ON = String(process.env.RAGENT_TEAM) !== '0';
+app.get('/', (req, res) => res.sendFile(path.join(staticRoot, TEAM_ON ? 'team.html' : 'index.html')));
 app.get('/terminal', (req, res) => res.sendFile(path.join(staticRoot, 'index.html')));
 app.use(express.static(staticRoot));
 
@@ -2373,7 +2389,7 @@ function memberEnv(m) {
 }
 // Asked without the key, which would count as being logged in.
 const loginEnv = () => { const env = agentEnv(); delete env.ANTHROPIC_API_KEY; delete env.ANTHROPIC_AUTH_TOKEN; return env; };
-const login = new Login({ bin: claudeBinary(), env: loginEnv, checkMs: Number(process.env.RAGENT_LOGIN_CHECK_MS || 30000) });
+const login = new Login({ bin: claudeBinary(), env: loginEnv, token: () => process.env.CLAUDE_CODE_OAUTH_TOKEN || '', checkMs: Number(process.env.RAGENT_LOGIN_CHECK_MS || 30000) });
 const team = new Team({
   login,
   home: path.join(WORKSPACE_DIR, 'team'),
@@ -2393,7 +2409,7 @@ const team = new Team({
   memberOptions: {
     bin: claudeBinary(),
     env: memberEnv, credentials: ghToken, account: memberAccount,
-    scrub: (s) => (fallbackKey() ? scrubToken(s).split(fallbackKey()).join('***') : scrubToken(s)),
+    scrub: scrubToken,
     told: (m) => (memberAccount(m) !== 'key' ? '' : 'Claude is not logged in here yet, so you are running on an API key that belongs to the operator, the person who writes to you here (say "your key" to them). It costs them money and is only there so that you can answer. In your first reply, ask them to log in first: the button "Log in to Claude" at the top of this page. Until then answer briefly; do not start work, sub-agents, reminders or colleagues, unless the operator says to go ahead on the key anyway. Once they have logged in you switch over by yourself.'),
     retryMs: Number(process.env.RAGENT_TEAM_RETRY_MS || 60000),
     backoffMs: Number(process.env.RAGENT_TEAM_BACKOFF_MS || 2000),
@@ -2994,19 +3010,18 @@ app.use('/preview/:port', (req, res, next) => {
 
 // ==================== Server Start ====================
 
+if (TEAM_ON) team.open(); // before the first request: who has which repository
 const server = app.listen(PORT, '0.0.0.0', () => {
   console.log(`Server running on port ${PORT}`);
   console.log(`Frontend: http://localhost:${PORT}`);
   console.log(`Health: http://localhost:${PORT}/health`);
   console.log(`Serving static assets from: ${staticRoot}`);
   try { releaseOrphanDesks(); } catch (e) { console.error(`[conv] freeing orphan desks failed: ${e.message}`); }
-  if (String(process.env.RAGENT_TEAM) === '0') resumePendingConversations();
-  else {
-    login.start().then(() => { // which account to use has to be known first
-      team.start(); // before the rest: what a colleague has is not resumed
-      resumePendingConversations();
-    });
-  }
+  login.start().then(() => { // which account to use has to be known first
+    if (team.closed) return; // going down already
+    if (TEAM_ON) team.start();
+    resumePendingConversations();
+  }).catch((e) => console.error(`[boot] ${e.stack}`));
   setInterval(() => { checkWakes().catch((e) => console.error(`[wake] ${e.message}`)); }, WAKE_POLL_MS);
   setTimeout(() => {
     reconcileSweep().catch((e) => console.error('[reconcile] sweep failed:', scrubToken(e.message)));
@@ -3066,6 +3081,7 @@ async function handleChatMessage(ws, clientId, msg) {
       ...(isRoot ? {} : { permissionMode: 'bypassPermissions' }),
       allowedTools: ['Read', 'Write', 'Edit', 'Bash', 'Glob', 'Grep', 'Agent', 'TodoRead', 'TodoWrite', 'WebFetch', 'WebSearch', 'NotebookEdit'],
       maxTurns: 30,
+      ...(claudeAccount() === 'key' ? { env: { ...process.env, ANTHROPIC_API_KEY: fallbackKey() } } : {}),
     };
 
     // Resume existing session using the SDK's session ID
@@ -3215,11 +3231,9 @@ wss.on('connection', (ws, req) => {
         TERM: 'xterm-256color',
         LANG: process.env.LANG || 'C.UTF-8',
         LC_ALL: process.env.LC_ALL || 'C.UTF-8',
-        ...(TMUX_SESSION ? {} : {
-          ...(process.env.CLAUDE_API_KEY || process.env.ANTHROPIC_AUTH_TOKEN ? { ANTHROPIC_AUTH_TOKEN: process.env.CLAUDE_API_KEY || process.env.ANTHROPIC_AUTH_TOKEN } : {}),
-          ...(process.env.CLAUDE_API_KEY || process.env.ANTHROPIC_API_KEY ? { ANTHROPIC_API_KEY: process.env.CLAUDE_API_KEY || process.env.ANTHROPIC_API_KEY } : {}),
-          ...(process.env.CLAUDE_BASE_URL || process.env.ANTHROPIC_BASE_URL ? { ANTHROPIC_BASE_URL: process.env.CLAUDE_BASE_URL || process.env.ANTHROPIC_BASE_URL } : {}),
-        }),
+        // No API key here unless it is the account (then it is in process.env):
+        // `claude` would use it even when logged in.
+        ...(!TMUX_SESSION && process.env.CLAUDE_BASE_URL ? { ANTHROPIC_BASE_URL: process.env.CLAUDE_BASE_URL } : {}),
         PATH: [
           `${WORKSPACE_DIR}/.local/bin`,
           `${process.env.HOME || ''}/.local/bin`,

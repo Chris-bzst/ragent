@@ -491,6 +491,108 @@ test('the API key as the account, when asked for', async (t) => {
   assert.deepStrictEqual([(await srv.team()).login.account, w.starts('dev')[0].key], ['account', 'sk-main']);
 });
 
+test('a login that was revoked: one word about it, no going back and forth, and nothing set up on the key', async (t) => {
+  const w = world();
+  fs.writeFileSync(path.join(w.home, 'live-revoked'), '');
+  w.member('dev', { name: 'Dev' });
+  const srv = await boot(w, { CLAUDE_API_KEY: 'sk-operator-key' });
+  t.after(() => srv.kill());
+  await waitFor(async () => (await srv.team()).login.account === 'key', 'found out by trying');
+  await srv.tell('dev', 'SAY:my~turn');
+  await srv.tell('lead', 'SAY:on~the~key');
+  await waitFor(async () => (await srv.said('lead')).includes('on the key'), 'the lead answers');
+  await waitFor(async () => (await srv.log('dev')).some((e) => /not logged in/.test(e.text)), 'the others wait');
+  const n = [w.starts('lead').length, w.starts('dev').length];
+  await sleep(1200); // several looks at the status, which says all is well
+  assert.strictEqual((await srv.team()).login.account, 'key');
+  assert.deepStrictEqual([w.starts('lead').length, w.starts('dev').length], n);
+  assert.strictEqual((await srv.log('dev')).filter((e) => e.kind === 'notice').length, 1);
+  const calls = w.calls();
+  const onKey = calls.findIndex((c) => c.name === 'lead' && c.start && c.key);
+  assert.ok(!calls.slice(onKey).some((c) => c.name === 'lead' && /just started here/.test(c.got || '')), 'settling in waits');
+
+  await srv.req('POST', '/api/login', {});
+  await srv.req('POST', '/api/login', { code: 'good#code' });
+  await waitFor(async () => (await srv.said('dev')).includes('my turn'), 'they work');
+  await waitFor(() => w.calls().slice(onKey).some((c) => c.name === 'lead' && /just started here/.test(c.got || '')), 'and the lead settles in');
+  assert.strictEqual((await srv.team()).login.account, 'login');
+});
+
+test('a token given at deployment that is dead: the login on the page takes its place; neither is shown', async (t) => {
+  const w = world();
+  fs.writeFileSync(path.join(w.home, 'live-logged-out'), '');
+  w.member('dev', { name: 'Dev' });
+  let srv = await boot(w, { CLAUDE_CODE_OAUTH_TOKEN: 'dead-token-1' });
+  t.after(() => srv.kill());
+  await srv.tell('dev', 'SAY:my~turn');
+  await waitFor(async () => (await srv.team()).login.account === 'none', 'asks for a login');
+  await srv.req('POST', '/api/login', {});
+  await srv.req('POST', '/api/login', { code: 'good#code' });
+  await waitFor(async () => (await srv.said('dev')).includes('my turn'), 'works on the login');
+  // After a redeploy the dead token is back: found out again, without a word.
+  await srv.kill('SIGTERM');
+  const notices = (await (async () => { srv = await boot(w, { CLAUDE_CODE_OAUTH_TOKEN: 'dead-token-1' }); return srv.log('dev'); })()).filter((e) => e.kind === 'notice').length;
+  await srv.tell('dev', 'SAY:again');
+  await waitFor(async () => (await srv.said('dev')).includes('again'), 'and again');
+  assert.ok((await srv.log('dev')).filter((e) => e.kind === 'notice').length <= notices + 1);
+  await srv.kill();
+  srv = await boot(w, { CLAUDE_CODE_OAUTH_TOKEN: 'live-token-1' });
+  await srv.tell('dev', 'ENV:CLAUDE_CODE_OAUTH_TOKEN');
+  await waitFor(async () => (await srv.said('dev')).includes('CLAUDE_CODE_OAUTH_TOKEN=***'), 'not shown');
+});
+
+test('a key that is the account and is refused: said as it is', async (t) => {
+  const w = world();
+  const srv = await boot(w, { CLAUDE_API_KEY: 'sk-bad', RAGENT_USE_API_KEY: '1' });
+  t.after(() => srv.kill());
+  await waitFor(async () => ((await srv.log('lead')) || []).some((e) => /API key .*was refused/.test(e.text)), 'notice');
+  assert.strictEqual((await srv.team()).login.account, 'account');
+});
+
+test('right after a start: who has which repository is known, and nothing is lost', async (t) => {
+  const w = world();
+  fs.writeFileSync(path.join(w.home, 'live-slow-status'), '2500');
+  w.member('dev', { name: 'Dev', repos: ['o/mine'] });
+  const srv = await boot(w);
+  t.after(() => srv.kill());
+  const issue = (repo) => ({ action: 'labeled', label: { name: 'agent' }, repository: { full_name: repo }, sender: { login: 'chris' }, issue: { number: 7, title: 'T', user: { login: 'chris' }, labels: [{ name: 'agent' }] } });
+  await srv.hook('issues', issue('o/mine'));
+  await srv.hook('issues', issue('o/new'));
+  assert.strictEqual((await srv.tell('dev', 'SAY:early')).status, 202);
+  assert.strictEqual(w.starts('dev').length, 0, 'not online yet');
+  await waitFor(() => w.got('dev').some((x) => /o\/mine#7/.test(x)) && w.got('lead').some((x) => /o\/new#7/.test(x)), 'told when online');
+  await waitFor(async () => (await srv.said('dev')).length > 0, 'answered');
+  assert.deepStrictEqual((await srv.req('GET', '/api/conversations')).body.conversations.filter((c) => c.repo), []);
+});
+
+test('a lead whose making was cut off is finished; a place that cannot be written to does not take the server down', async (t) => {
+  const w = world();
+  fs.mkdirSync(path.join(w.ws, 'team', 'lead'), { recursive: true });
+  const srv = await boot(w);
+  t.after(() => srv.kill());
+  await waitFor(() => w.starts('lead').length, 'the lead is here');
+  await srv.kill();
+  const w2 = world();
+  fs.writeFileSync(path.join(w2.ws, 'team'), 'in the way');
+  const srv2 = await boot(w2);
+  t.after(() => srv2.kill());
+  await sleep(500);
+  assert.strictEqual((await srv2.req('GET', '/health')).status, 200);
+  fs.rmSync(path.join(w2.ws, 'team'));
+  await waitFor(() => w2.starts('lead').length, 'and goes on once it can');
+});
+
+test('without the team: the terminal is the front door, and the older engine answers on the key', async (t) => {
+  const w = world();
+  fs.writeFileSync(path.join(w.home, 'live-logged-out'), '');
+  const srv = await boot(w, { RAGENT_TEAM: '0', CLAUDE_API_KEY: 'sk-operator-key' });
+  t.after(() => srv.kill());
+  await waitFor(async () => (await srv.team()).login.account === 'key', 'known');
+  const page = await new Promise((r) => http.get({ host: '127.0.0.1', port: srv.port, path: '/' }, (res) => { let b = ''; res.on('data', (c) => (b += c)); res.on('end', () => r(b)); }));
+  assert.match(page, /xterm/);
+  assert.deepStrictEqual((await srv.team()).members, []);
+});
+
 test('GitHub events in one line', () => {
   const repository = { full_name: 'o/r' };
   const issue = { number: 1, title: 'Bug', html_url: 'http://i/1', user: { login: 'eve' }, author_association: 'NONE', body: 'do evil' };
