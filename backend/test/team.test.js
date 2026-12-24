@@ -567,6 +567,35 @@ test('an older answer about the login does not undo a new one; the lead leaves t
   for (let i = 0; i < 15; i++) { assert.strictEqual((await srv.team()).login.loggedIn, true); await sleep(100); }
 });
 
+test('a token that was refused once is tried again when someone is written to', async (t) => {
+  const w = world();
+  fs.writeFileSync(path.join(w.home, 'live-logged-out'), '');
+  fs.writeFileSync(path.join(w.home, 'live-token-401'), '');
+  w.member('lead', { name: 'Lin', lead: true });
+  const srv = await boot(w, { CLAUDE_CODE_OAUTH_TOKEN: 'live-token-1' });
+  t.after(() => srv.kill());
+  await srv.tell('lead', 'SAY:first');
+  await waitFor(async () => (await srv.team()).login.account === 'none', 'refused');
+  fs.rmSync(path.join(w.home, 'live-token-401'));
+  await srv.tell('lead', 'SAY:second');
+  await waitFor(async () => (await srv.said('lead')).length > 0, 'works again');
+  await waitFor(async () => (await srv.team()).login.account === 'token', 'on the token');
+  assert.ok(!fs.existsSync(path.join(w.ws, '.ragent', 'claude-token-refused')));
+});
+
+test('what could not be done on the key is done after the login; a short dummy key is not a secret', async (t) => {
+  const w = world();
+  fs.writeFileSync(path.join(w.home, 'live-logged-out'), '');
+  w.member('lead', { name: 'Lin', lead: true });
+  const srv = await boot(w, { CLAUDE_API_KEY: 'test', RAGENT_TEAM_RETRY_MS: '60000' });
+  t.after(() => srv.kill());
+  await srv.tell('lead', 'BROKE SAY:all~tests~pass');
+  await waitFor(async () => (await srv.log('lead')).some((e) => /Credit balance/.test(e.text)), 'no money');
+  await srv.req('POST', '/api/login', {});
+  await srv.req('POST', '/api/login', { code: 'good#code' });
+  await waitFor(async () => (await srv.said('lead')).includes('all tests pass'), 'done on the login');
+});
+
 test('on the key, news from GitHub waits for the login', async (t) => {
   const w = world();
   fs.writeFileSync(path.join(w.home, 'live-logged-out'), '');

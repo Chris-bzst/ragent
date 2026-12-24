@@ -18,7 +18,7 @@ const { peelTrailingBlocks, parseStatus } = require('./conversations/blocks');
 const { Colleague } = require('./conversations/colleague');
 const { Team } = require('./team/team');
 const { Login } = require('./team/login');
-const { LOGIN } = require('./team/member');
+const { LOGIN, LOGIN_ONLY } = require('./team/member');
 
 // Agent SDK — lazy-loaded since it's an optional ESM module
 let claudeQuery = null;
@@ -1056,7 +1056,8 @@ function agentEnv() {
   };
   for (const k of AGENT_ENV_KEYS) if (process.env[k]) env[k] = process.env[k];
   if (claudeAccount() === 'key') env.ANTHROPIC_API_KEY = fallbackKey();
-  if (!login.usesToken()) delete env.CLAUDE_CODE_OAUTH_TOKEN; // Claude Code would prefer it to a login
+  // Claude Code would prefer it to a login. Without any, it is worth another try.
+  if (!login.usesToken() && !(login.loggedIn === false && login.hasToken())) delete env.CLAUDE_CODE_OAUTH_TOKEN;
   return env;
 }
 
@@ -1070,7 +1071,9 @@ function authUrl(repo) {
 function scrubToken(s) {
   const e = process.env;
   let out = String(s || '');
-  for (const t of [ghToken(), fallbackKey(), e.CLAUDE_CODE_OAUTH_TOKEN, e.ANTHROPIC_API_KEY, e.ANTHROPIC_AUTH_TOKEN]) if (t) out = out.split(t).join('***');
+  // A short key is a dummy for an endpoint of one's own (`test`), and a word.
+  const keys = [fallbackKey(), e.CLAUDE_CODE_OAUTH_TOKEN, e.ANTHROPIC_API_KEY, e.ANTHROPIC_AUTH_TOKEN].filter((k) => k && k.length >= 12);
+  for (const t of [ghToken(), ...keys]) if (t) out = out.split(t).join('***');
   return out;
 }
 
@@ -1115,13 +1118,15 @@ function runClaudeP(prompt, cwd, extraArgs = [], { onEvent, env } = {}) {
       killTree(); // sweep anything `claude` left behind in its group
       agentProcessGroups.delete(child.pid);
       parser.end();
-      if (code === 0) { login.ok(used); return resolve(parser.output()); }
-      const e = new Error(`claude -p exited with code ${code}`);
+      const said = code === 0 ? parser.output() : '';
+      const refused = LOGIN_ONLY.test(said.trim()); // some versions say so without failing
+      if (code === 0 && !refused) { login.ok(used); return resolve(said); }
+      const e = new Error(refused ? said.trim() : `claude -p exited with code ${code}`);
       e.stdout = parser.raw;
       e.stderr = err;
       // What the CLI itself said (its errors, plain-text lines), as opposed
       // to the stream-json transcript, which holds every tool's output.
-      e.cliSaid = `${err}\n${parser.errorResult || ''}\n${parser.raw.split('\n').filter((l) => !l.trim().startsWith('{')).join('\n')}`;
+      e.cliSaid = `${said}\n${err}\n${parser.errorResult || ''}\n${parser.raw.split('\n').filter((l) => !l.trim().startsWith('{')).join('\n')}`;
       if (!LOGIN.test(e.cliSaid)) return reject(e);
       return login.out(used, start).then(() => {
         const now = claudeAccount();
@@ -2402,7 +2407,7 @@ function memberEnv(m) {
   return env;
 }
 // Asked without the key, which would count as being logged in.
-const loginEnv = () => { const env = agentEnv(); delete env.ANTHROPIC_API_KEY; delete env.ANTHROPIC_AUTH_TOKEN; return env; };
+const loginEnv = () => { const env = agentEnv(); delete env.ANTHROPIC_API_KEY; delete env.ANTHROPIC_AUTH_TOKEN; if (!login.usesToken()) delete env.CLAUDE_CODE_OAUTH_TOKEN; return env; };
 const login = new Login({ bin: claudeBinary(), env: loginEnv, token: () => process.env.CLAUDE_CODE_OAUTH_TOKEN || '', memo: path.join(RAGENT_STATE_DIR, 'claude-token-refused'), checkMs: Number(process.env.RAGENT_LOGIN_CHECK_MS || 30000) });
 const team = new Team({
   login,
@@ -3126,7 +3131,8 @@ async function handleChatMessage(ws, clientId, msg) {
       if (ws.readyState !== WebSocket.OPEN) break;
 
       if (event.type === 'result') {
-        if (event.is_error && LOGIN.test(String(event.result || ''))) login.out(used, start);
+        const text = String(event.result || '').trim();
+        if (event.is_error ? LOGIN.test(text) : LOGIN_ONLY.test(text)) login.out(used, start);
         else if (!event.is_error) login.ok(used);
       }
 

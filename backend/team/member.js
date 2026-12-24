@@ -426,4 +426,4 @@ class Member extends EventEmitter {
   }
 }
 
-module.exports = { LOGIN, Member, readJson, writeJson };
+module.exports = { LOGIN, LOGIN_ONLY, Member, readJson, writeJson };

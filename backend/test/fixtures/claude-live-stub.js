@@ -98,9 +98,10 @@ async function pump() {
   if ((m = text.match(/ENV:(\w+)/))) result = `${m[1]}=${process.env[m[1]] || ''}`;
   const token = process.env.CLAUDE_CODE_OAUTH_TOKEN;
   const badKey = process.env.ANTHROPIC_API_KEY === 'sk-bad';
-  const loggedOut = badKey || (!process.env.ANTHROPIC_API_KEY && (token ? token.startsWith('dead') : fs.existsSync(path.join(home, 'live-logged-out')) || fs.existsSync(path.join(home, 'live-revoked'))));
+  const loggedOut = badKey || (!process.env.ANTHROPIC_API_KEY && (token ? token.startsWith('dead') || fs.existsSync(path.join(home, 'live-token-401')) : fs.existsSync(path.join(home, 'live-logged-out')) || fs.existsSync(path.join(home, 'live-revoked'))));
   if (loggedOut) result = 'Not logged in · Please run /login';
-  if (failing) out({ type: 'result', subtype: 'success', is_error: true, result: /\bBAD\b/.test(text) ? 'API Error: 400 invalid request' : 'API Error: 529 overloaded', total_cost_usd: total });
+  if (/\bBROKE\b/.test(text) && process.env.ANTHROPIC_API_KEY) out({ type: 'result', subtype: 'success', is_error: true, result: 'Credit balance is too low', total_cost_usd: total });
+  else if (failing) out({ type: 'result', subtype: 'success', is_error: true, result: /\bBAD\b/.test(text) ? 'API Error: 400 invalid request' : 'API Error: 529 overloaded', total_cost_usd: total });
   else if (current.stop) out({ type: 'result', subtype: 'error_during_execution', is_error: true, total_cost_usd: total });
   else {
     const line = Buffer.from(JSON.stringify({ type: 'result', subtype: 'success', is_error: loggedOut, result, total_cost_usd: total }) + '\n');

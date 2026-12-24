@@ -8,13 +8,14 @@ const { EventEmitter } = require('events');
 
 class Login extends EventEmitter {
   // token(): one given at deployment (CLAUDE_CODE_OAUTH_TOKEN), if any.
-  // memo: a file to remember in which token was refused or replaced.
+  // memo: a file to remember in which token a login on the page replaced.
   constructor({ bin, env = () => process.env, checkMs = 30000, token = () => '', memo = null }) {
     super();
     Object.assign(this, { bin, env, checkMs, token, memo });
     this.news = 0;         // what was learned otherwise: an answer of `status` from before it is old
     this.since = 0;        // when the newest login was made: a refusal of a process older than that is not about it
-    this.badToken = null;  // the one that was refused, or replaced by a login on the page
+    this.tokenRefused = false; // tried again after a restart, or when someone is written to: a 401 may pass
+    this.badToken = null;  // replaced by a login on the page, for good
     try { if (memo) this.badToken = fs.readFileSync(memo, 'utf8').trim(); } catch (_) { /* none */ }
     this.refused = null;   // the saved login that was refused, though `status` still counts it
     this.loggedIn = null; // not known (yet, or to an older CLI)
@@ -26,9 +27,9 @@ class Login extends EventEmitter {
     return { loggedIn: this.loggedIn, url: this.url, error: this.error };
   }
 
-  // Look now, and again while logged out (it may be done in the terminal).
+  // Look now, and again while not known to be logged in (it may be done in the terminal).
   start() {
-    this.timer = setInterval(() => { if (this.loggedIn === false) this.check(); }, this.checkMs);
+    this.timer = setInterval(() => { if (this.loggedIn !== true) this.check(); }, this.checkMs);
     this.timer.unref();
     return this.check();
   }
@@ -39,6 +40,10 @@ class Login extends EventEmitter {
   }
 
   usesToken() {
+    return !this.tokenRefused && this.hasToken();
+  }
+
+  hasToken() {
     return !!this.token() && this._hash() !== this.badToken;
   }
 
@@ -47,7 +52,7 @@ class Login extends EventEmitter {
   }
 
   _dropToken() {
-    if (!this.usesToken()) return;
+    if (!this.hasToken()) return;
     this.badToken = this._hash();
     try { if (this.memo) { fs.mkdirSync(path.dirname(this.memo), { recursive: true }); fs.writeFileSync(this.memo, `${this.badToken}\n`); } } catch (e) { console.error(`[login] ${e.message}`); }
   }
@@ -88,7 +93,7 @@ class Login extends EventEmitter {
     if (used === 'token') {
       if (!this.usesToken()) return;
       this.news++;
-      this._dropToken();
+      this.tokenRefused = true;
       this._set(false);
       await this.check(); // there may be a saved login as well
     } else if (used === 'login' && this.loggedIn !== false && start >= this.since) {
@@ -101,8 +106,9 @@ class Login extends EventEmitter {
   // Someone running on `used` got an answer: it works (again).
   ok(used) {
     if (used === 'token' ? !this.usesToken() : !['login', 'none'].includes(used)) return;
-    if (this.loggedIn === false && this.refused === null) return; // logged out since
+    if (this.loggedIn === false && this.refused === null && !(this.tokenRefused && this.hasToken())) return; // logged out since
     if (this.loggedIn !== true) this.news++;
+    if (this.loggedIn === false) this.tokenRefused = false; // it was the token that worked
     this.refused = null;
     this._set(true);
   }

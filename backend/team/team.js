@@ -76,8 +76,10 @@ class Team extends EventEmitter {
       else if (!m.wanted) { m.trouble = null; m.start(); }
       // A new GitHub token, or a login instead of the API key, reaches it with
       // its next start: when it has nothing to lose.
-      // The operator's key is left alone at once, whatever runs in the background.
-      else if ((m.status() === 'idle' || (m.status() === 'background' && m.usedAccount === 'key' && m.account(m) !== 'key')) && !m.state.pending.length && (m.usedCredentials !== m.credentials() || m.usedAccount !== m.account(m))) m.restart();
+      // The operator's key is left alone at once: whatever runs in the
+      // background, and whatever could not be done on it.
+      else if (m.child && !m.state.working && m.usedAccount === 'key' && m.account(m) !== 'key') m.restart();
+      else if (m.status() === 'idle' && !m.state.pending.length && (m.usedCredentials !== m.credentials() || m.usedAccount !== m.account(m))) m.restart();
       else if (m.state.settling && m.child && !m.needsLogin && this._loggedIn(m)) { const kind = m.state.settling; m.save({ settling: false }); m.deliver(SETTLE[kind] || SETTLE.new); }
       if (m.state.held && m.state.held.length && m.account(m) !== 'key') { const { held } = m.state; m.save({ held: [] }); m.deliver(held.join('\n\n')); }
     }
@@ -218,7 +220,7 @@ class Team extends EventEmitter {
     m.record('github', lines.join('\n\n'));
     const text = `[github]\n${lines.join('\n\n')}`;
     // The operator's key is for answering them: this waits for the login.
-    if (m.account(m) === 'key') m.save({ held: [...(m.state.held || []), text].slice(-50) });
+    if (m.account(m) === 'key') m.save({ held: [...(m.state.held || []), text] });
     else m.deliver(text);
   }
 }
