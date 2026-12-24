@@ -58,7 +58,10 @@ class Member extends EventEmitter {
     this.errors = 0;      // failed turns in a row
     this.wanted = false;  // should it be online?
     this.trouble = null;  // why it is not, for the web view
-    this.seq = this.log().reduce((n, e) => Math.max(n, e.seq), 0);
+    const log = this.log();
+    this.seq = log.reduce((n, e) => Math.max(n, e.seq), 0);
+    this.latest = null;   // the last thing said here, for the web view
+    for (const e of log) this._heard(e);
   }
 
   // The mark in its home says whose state this is: a new directory under the
@@ -106,7 +109,7 @@ class Member extends EventEmitter {
     const c = this.config();
     return {
       id: this.id, mark: this.mark, ...c, status: this.status(), trouble: this.trouble || this.badConfig, waiting: this.state.pending.length,
-      background: this.tasks, spentToday: Math.round(this.spentToday() * 100) / 100, seq: this.seq,
+      background: this.tasks, latest: this.latest, doing: this.state.working ? this.activity[this.activity.length - 1] || null : null, spentToday: Math.round(this.spentToday() * 100) / 100, seq: this.seq,
     };
   }
 
@@ -117,6 +120,13 @@ class Member extends EventEmitter {
     return raw.split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l); } catch (_) { return null; } }).filter(Boolean);
   }
 
+  _heard({ seq, ts, kind, text, silent }) {
+    if (silent || !['said', 'notice', 'operator'].includes(kind)) return;
+    // A question with its answers to choose from (see `told` in server.js) stays open until the operator says something.
+    const asks = kind !== 'operator' && ((kind === 'said' && /^\[options\]/im.test(text)) || !!(this.latest && this.latest.asks));
+    this.latest = { seq, ts, kind, text: text.slice(0, 200), asks };
+  }
+
   // What the page shows: the last `max` entries that are meant to be seen.
   shown(max = 200) {
     return this.log().filter((e) => !e.silent).slice(-max);
@@ -125,6 +135,7 @@ class Member extends EventEmitter {
   record(kind, text, extra = {}) {
     const e = { seq: ++this.seq, ts: new Date().toISOString(), kind, text: this.scrub(text).slice(0, 20000), ...extra };
     if (this.gone) return e; // what is there now is someone else's
+    this._heard(e);
     // A full disk must not take the server (and the terminal to fix it) down.
     try {
       fs.mkdirSync(this.stateDir, { recursive: true });
@@ -190,8 +201,8 @@ class Member extends EventEmitter {
     this.usedAccount = this.account(this);
     const told = this.told(this);
     const args = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--replay-user-messages',
-      '--dangerously-skip-permissions', '--name', this.id, this.state.started ? '--resume' : '--session-id', this.state.session,
-      ...(told ? ['--append-system-prompt', told] : [])];
+      '--dangerously-skip-permissions', '--name', this.id, ...(told ? ['--append-system-prompt', told] : []),
+      this.state.started ? '--resume' : '--session-id', this.state.session];
     const nonce = crypto.randomUUID();
     const child = spawn(this.bin, args, { cwd: this.home, env: { ...this.envOf(this), RAGENT_MEMBER: nonce }, detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
     this.child = child;
@@ -261,6 +272,7 @@ class Member extends EventEmitter {
     // It crashed: perhaps over what it was given.
     if (this.wanted && !this.stopping) this.save({ pending: this._tried(this.state.pending) });
     if (!this.wanted) { this.emit('change'); return; }
+    if (this.stopping) { this.trouble = null; this._spawn(); return; } // a restart that was asked for: no trouble, no waiting
     const said = err.trim();
     // The session it was to resume is gone, or was created just before a crash.
     if (/no conversation found/i.test(said)) {
@@ -335,7 +347,7 @@ class Member extends EventEmitter {
       if (part.type === 'tool_use') {
         const i = part.input || {};
         if (part.name === 'SendMessage' && !m.parent_tool_use_id) this.record('peer', i.message || i.summary || '', { to: this.nameOf ? this.nameOf(String(i.to || '')) : String(i.to || '') });
-        this._act({ kind: 'tool', tool: part.name, detail: this.scrub(summarizeTool(part.name, i)), sub: !!m.parent_tool_use_id });
+        this._act({ kind: 'tool', tool: part.name, detail: this.scrub(part.name === 'Bash' && i.description ? String(i.description).slice(0, 160) : summarizeTool(part.name, i)), sub: !!m.parent_tool_use_id });
       } else if (part.type === 'text' && part.text.trim()) {
         this._act({ kind: 'say', text: this.scrub(part.text.trim().slice(0, 300)), sub: !!m.parent_tool_use_id });
       }

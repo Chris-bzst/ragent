@@ -234,6 +234,7 @@ test('a colleague joins, talks, and stays the same one across crashes and restar
     await waitFor(() => w.got('lead').length > n && !w.state('lead').working, 'told, but not heard');
     await srv.tell('lead', '/workspace/app crashes SAY:looked');
     await waitFor(() => w.state('lead').pending.some((p) => p.failed && /crashes/.test(p.text)), 'not heard either');
+    await sleep(900); // `auth status` was asked meanwhile, and said so too
     n = w.got('lead').length;
     fs.rmSync(path.join(w.home, 'live-logged-out')); // in the terminal: noticed by itself
     await waitFor(async () => (await srv.said('lead')).includes('looked'), 'the message with a path');
@@ -476,7 +477,7 @@ test('a login comes first; the API key only lets the lead answer until then', as
   await waitFor(() => w.got('lead').some((x) => /just started/.test(x)), 'and the lead sets up');
   const last = w.starts('lead').pop();
   assert.strictEqual(last.key, null, 'off the key');
-  assert.ok(!last.start.includes('--append-system-prompt'));
+  assert.ok(!/not logged in here yet/.test(last.start.join(' ')));
   assert.strictEqual((await srv.team()).login.account, 'login');
 
   // The login expires in the middle: the lead goes on, on the key, without losing a word.
@@ -735,6 +736,28 @@ test('without the team: the terminal is the front door, and the older engine ans
   const page = await new Promise((r) => http.get({ host: '127.0.0.1', port: srv.port, path: '/' }, (res) => { let b = ''; res.on('data', (c) => (b += c)); res.on('end', () => r(b)); }));
   assert.match(page, /xterm/);
   assert.deepStrictEqual((await srv.team()).members, []);
+});
+
+test('the page can tell who is waiting for an answer, and what each is doing', async (t) => {
+  const w = world();
+  w.member('lead', { name: 'Lin', lead: true });
+  let srv = await boot(w);
+  t.after(() => srv.kill());
+  const lead = async () => (await srv.team()).members[0];
+  await srv.tell('lead', 'SLEEP:600 SAY:Merge~#12?\\n[options]~Merge~#12~|~Not~yet');
+  await waitFor(async () => { const m = await lead(); return m.doing && m.doing.tool === 'Bash'; }, 'doing');
+  await waitFor(async () => (await lead()).latest.asks, 'asks');
+  assert.strictEqual((await lead()).doing, null);
+  assert.match(w.starts('lead')[0].start.join(' '), /\[options\] first answer/, 'told that it can');
+  await srv.kill('SIGTERM');
+  srv = await boot(w);
+  assert.strictEqual((await lead()).latest.asks, true, 'still, after a restart');
+  const n = (await srv.said('lead')).length;
+  await srv.hook('issues', { action: 'labeled', label: { name: 'agent' }, repository: { full_name: 'o/new' }, sender: { login: 'chris' }, issue: { number: 7, title: 'T', user: { login: 'chris' }, labels: [{ name: 'agent' }] } });
+  await waitFor(async () => (await srv.said('lead')).length > n, 'something else was said');
+  assert.strictEqual((await lead()).latest.asks, true, 'the question is still open');
+  await srv.tell('lead', 'SLEEP:500 Merge #12');
+  assert.strictEqual((await lead()).latest.asks, false, 'answered');
 });
 
 test('GitHub events in one line', () => {

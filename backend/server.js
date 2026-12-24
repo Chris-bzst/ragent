@@ -2409,6 +2409,9 @@ function memberEnv(m) {
 // Asked without the key, which would count as being logged in.
 const loginEnv = () => { const env = agentEnv(); delete env.ANTHROPIC_API_KEY; delete env.ANTHROPIC_AUTH_TOKEN; if (!login.usesToken()) delete env.CLAUDE_CODE_OAUTH_TOKEN; return env; };
 const login = new Login({ bin: claudeBinary(), env: loginEnv, token: () => process.env.CLAUDE_CODE_OAUTH_TOKEN || '', memo: path.join(RAGENT_STATE_DIR, 'claude-token-refused'), checkMs: Number(process.env.RAGENT_LOGIN_CHECK_MS || 30000) });
+// What someone running here is told about the place, besides their CLAUDE.md.
+const THE_PAGE = 'The operator reads your final messages on a web page that renders Markdown: headings, lists, tables, code, links. When you need them to choose or approve something, end the message with one line of its own, `[options] first answer | second answer`, in their language and at most four. They become buttons, and pressing one sends you that text as the operator\'s own words, so write each as something they would say and that is clear by itself, such as "Merge #12". Only for a decision you are really waiting for.';
+const ON_THE_KEY = 'Claude is not logged in here yet, so you are running on an API key that belongs to the operator, the person who writes to you here (say "your key" to them). It costs them money and is only there so that you can answer. In your first reply, ask them to log in first: the button "Log in to Claude" at the top of this page. Until then answer briefly; do not start work, sub-agents, reminders or colleagues, unless the operator says to go ahead on the key anyway (news from GitHub is kept for you until the login). Once they have logged in you switch over by yourself.';
 const team = new Team({
   login,
   home: path.join(WORKSPACE_DIR, 'team'),
@@ -2430,7 +2433,7 @@ const team = new Team({
     env: memberEnv, credentials: ghToken, account: memberAccount,
     stale: (m) => m.usedAccount === 'login' && login.loggedIn === true && m.upSince < login.since, // there is a newer login
     scrub: scrubToken,
-    told: (m) => (memberAccount(m) !== 'key' ? '' : 'Claude is not logged in here yet, so you are running on an API key that belongs to the operator, the person who writes to you here (say "your key" to them). It costs them money and is only there so that you can answer. In your first reply, ask them to log in first: the button "Log in to Claude" at the top of this page. Until then answer briefly; do not start work, sub-agents, reminders or colleagues, unless the operator says to go ahead on the key anyway (news from GitHub is kept for you until the login). Once they have logged in you switch over by yourself.'),
+    told: (m) => (memberAccount(m) !== 'key' ? '' : `${ON_THE_KEY}\n\n`) + THE_PAGE,
     retryMs: Number(process.env.RAGENT_TEAM_RETRY_MS || 60000),
     backoffMs: Number(process.env.RAGENT_TEAM_BACKOFF_MS || 2000),
     // They act for themselves, never as the operator: like every agent they
