@@ -31,12 +31,12 @@ function world() {
   w.got = (id) => w.calls().filter((c) => c.name === id && c.got).map((c) => c.got);
   w.starts = (id) => w.calls().filter((c) => c.name === id && c.start);
   w.state = (id) => JSON.parse(fs.readFileSync(path.join(w.ws, '.ragent', 'team', id, 'state.json'), 'utf8'));
-  w.member = (id, cfg = {}) => {
+  w.member = (id, cfg = {}, fresh = false) => {
     const d = path.join(w.ws, 'team', id);
     fs.mkdirSync(d, { recursive: true });
     fs.writeFileSync(path.join(d, 'member.json'), JSON.stringify(cfg));
     fs.writeFileSync(path.join(d, 'CLAUDE.md'), `# ${id}`);
-    if (!cfg.lead || w.fromBefore) return;
+    if (w.fromBefore || fresh) return;
     // Someone who has settled in already.
     const st = path.join(w.ws, '.ragent', 'team', id);
     fs.mkdirSync(st, { recursive: true });
@@ -89,7 +89,7 @@ test('a colleague joins, talks, and stays the same one across crashes and restar
     assert.match(md, /^# You are Lead\n/);
     assert.ok(!md.includes('{{'));
     assert.strictEqual(w.starts('lead')[0].cwd, path.join(w.ws, 'team', 'lead'));
-    const charter = md.match(/copy `(\S+caretaker\.md)`/)[1];
+    const charter = w.got('lead')[0].match(/from (\S+caretaker\.md)/)[1];
     assert.ok(fs.readFileSync(charter, 'utf8').includes('{{workspace}}'), 'the ready charter is where it says');
     const page = (url) => new Promise((r) => http.get({ host: '127.0.0.1', port: srv.port, path: url }, (res) => { let b = ''; res.on('data', (c) => (b += c)); res.on('end', () => r(b)); }));
     assert.match(await page('/'), /team\.js/);
@@ -320,8 +320,8 @@ test('the team: joining by directory, talking, mail, budget', async (t) => {
     await waitFor(async () => (await srv.log('dev')).some((e) => e.kind === 'peer' && e.to === 'Lin' && e.text === 'hello'), 'their talk is visible');
     await srv.tell('dev', `PEER:uds:/tmp/cc-socks/${w.starts('lead').pop().pid}.sock:by-socket`);
     await waitFor(async () => (await srv.log('dev')).some((e) => e.kind === 'peer' && e.to === 'Lin' && e.text === 'by-socket'), 'by name, not by socket');
-    w.member('temp');
-    await waitFor(() => w.starts('temp').length, 'temp online');
+    w.member('temp', {}, true);
+    await waitFor(() => /^\[ragent\] You have just started here\. Read your CLAUDE\.md and begin\.$/.test(w.got('temp')[0]), 'temp begins by themselves');
     const { pid } = w.starts('temp')[0];
     await srv.tell('temp', 'COST:1 SAY:hi');
     await waitFor(async () => (await srv.said('temp')).includes('hi'), 'said hi');
@@ -330,9 +330,10 @@ test('the team: joining by directory, talking, mail, budget', async (t) => {
     await waitFor(() => { try { process.kill(pid, 0); return false; } catch (_) { return true; } }, 'temp gone');
     assert.deepStrictEqual((await srv.team()).members.map((m) => m.id), ['lead', 'dev']);
     assert.strictEqual((await srv.team()).spentToday, spent, 'what they spent stays spent');
-    w.member('temp');
-    await waitFor(async () => (await srv.team()).members.some((m) => m.id === 'temp'), 'someone new');
-    assert.deepStrictEqual(await srv.log('temp'), [], 'who starts afresh');
+    w.member('temp', {}, true);
+    await waitFor(() => w.got('temp').filter((x) => /just started here/.test(x)).length === 2, 'someone new');
+    assert.ok(!(await srv.said('temp')).includes('hi'), 'who starts afresh');
+    assert.ok(!w.got('dev').some((x) => /just started here/.test(x)), 'who was here already is left alone');
     // Away for a moment is not gone: the same one comes back.
     const md = path.join(w.ws, 'team', 'dev', 'CLAUDE.md');
     const { session } = w.state('dev');
@@ -739,6 +740,29 @@ test('without the team: the terminal is the front door, and the older engine ans
   assert.deepStrictEqual((await srv.team()).members, []);
 });
 
+test('someone brought in before, who was never written to, begins after all', async (t) => {
+  const w = world();
+  w.member('lead', { name: 'Lin', lead: true });
+  for (const [id, started] of [['idle', false], ['busy', true]]) {
+    w.member(id);
+    fs.writeFileSync(path.join(w.ws, '.ragent', 'team', id, 'state.json'), JSON.stringify({ mark: `mark-${id}`, session: require('crypto').randomUUID(), started }));
+  }
+  const srv = await boot(w);
+  t.after(() => srv.kill());
+  await waitFor(() => w.got('idle').some((x) => /just started here/.test(x)) && w.starts('busy').length, 'begins');
+  await sleep(500);
+  await waitFor(() => w.got('busy').length, 'who had begun hears that the rules have moved');
+  assert.match(w.got('busy').join(), /^\[ragent\] How this place works has changed\./);
+  assert.ok(!w.got('idle').some((x) => /has changed/.test(x)));
+  await srv.kill();
+  const again = await boot(w);
+  t.after(() => again.kill());
+  await waitFor(() => w.starts('busy').length > 1 && w.starts('idle').length > 1, 'back');
+  await sleep(700);
+  assert.strictEqual(w.got('busy').filter((x) => /has changed/.test(x)).length, 1, 'once');
+  assert.strictEqual(w.got('idle').filter((x) => /just started/.test(x)).length, 1);
+});
+
 test('the operator talks with the lead alone, and everyone knows it', async (t) => {
   const w = world();
   w.member('lead', { name: 'Lin', lead: true });
@@ -747,8 +771,13 @@ test('the operator talks with the lead alone, and everyone knows it', async (t) 
   t.after(() => srv.kill());
   const told = (id) => w.starts(id)[0].start.join(' ');
   await waitFor(() => w.starts('lead').length && w.starts('chen').length, 'both online');
-  assert.match(told('lead'), /The operator talks only with you\./);
+  assert.match(told('lead'), /They talk only with you/);
   assert.match(told('chen'), /The operator talks only with the lead, Lin \(id `lead`\)/);
+  // How the place works does not depend on what whoever wrote their charter remembered.
+  for (const id of ['lead', 'chen']) assert.match(told(id), /Never wait in the foreground[\s\S]*Reminders can be lost/);
+  assert.match(told('lead'), /a merge for example, you decide\.[\s\S]*Do not ask them to approve or confirm/);
+  assert.match(told('chen'), /a merge for example, the lead decides: ask them, not the operator[\s\S]*`— 🤖 Chen`/);
+  assert.match(require('../team/place').place({ name: 'X', isLead: false, lead: null }), /talks only with the lead\. /, 'nobody takes themselves for the lead');
   assert.match((await srv.req('GET', '/api/push')).body.key, /^[\w-]{80,}$/);
   assert.strictEqual((await srv.req('POST', '/api/push', { endpoint: 'http://127.0.0.1:1/x', keys: { p256dh: 'a', auth: 'b' } })).status, 400);
   assert.strictEqual((await srv.req('POST', '/api/push', { endpoint: 'https://127.0.0.1:9/x', keys: { p256dh: 'a', auth: 'b' } })).status, 201);
@@ -792,7 +821,7 @@ test('a login that is lost while the lead is idle: the operator is told, once', 
   fs.writeFileSync(path.join(w.ws, 'team', 'max', 'member.json'), JSON.stringify({ lead: true }));
   await waitFor(async () => (await srv.team()).members.filter((m) => m.lead).map((m) => m.id).join() === 'max', 'one lead');
   fs.rmSync(path.join(w.home, 'live-logged-out'));
-  await waitFor(() => /talks only with you\./.test(w.starts('max').pop().start.join(' ')) && /talks only with the lead, max/.test(w.starts('lead').pop().start.join(' ')), 'and everyone is told');
+  await waitFor(() => /talk only with you/.test(w.starts('max').pop().start.join(' ')) && /talks only with the lead, max/.test(w.starts('lead').pop().start.join(' ')), 'and everyone is told');
 });
 
 test('push: plain words, to every browser that asked; one that switched it off is forgotten', async () => {

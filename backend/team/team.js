@@ -10,10 +10,14 @@ const { describe } = require('./github');
 const today = () => new Date().toISOString().slice(0, 10);
 const ID = /^[a-z0-9][a-z0-9-]{0,30}$/;
 
-// Once, when Claude is logged in: the lead gets the place going.
-const settle = (start) => `[ragent] ${start} Get settled: read your CLAUDE.md, and if there is no caretaker yet (id caretaker, who looks after this place: disk, versions, logins, webhooks, Ragent itself), bring one in now; the operator has agreed to this one. Their charter is ready: copy ${path.join(__dirname, 'templates', 'caretaker.md')} and fill in what is in double braces (name: pick one, in the operator's language if you know it; workspace: the full path of the directory two levels above yours). Then finish with [silent], unless there is something the operator must know.`;
-const SETTLE = { new: settle('You have just started here, and Claude is logged in.'), old: settle('Something new: this place should have a caretaker, and you bring them in.') };
-const isSettle = (p) => Object.values(SETTLE).includes(p.text);
+// Once, when Claude is logged in: the lead gets the place going, and whoever
+// is brought in begins.
+const settle = (start) => `[ragent] ${start} Get settled: read your CLAUDE.md, and if there is no caretaker yet (id caretaker, who looks after this place: disk, versions, logins, webhooks, Ragent itself), bring one in now. Their charter is ready: make their CLAUDE.md from ${path.join(__dirname, 'templates', 'caretaker.md')}, in one command, with what is in double braces already filled in (name: pick one, in the operator's language if you know it; workspace: the full path of the directory two levels above yours). They begin by themselves as soon as it is there. Then finish with [silent], unless there is something the operator must know.`;
+const SETTLE = { new: settle('You have just started here, and Claude is logged in.'), old: settle('Something new: this place should have a caretaker, and you bring them in.'),
+  hello: '[ragent] You have just started here. Read your CLAUDE.md and begin.',
+  // Their CLAUDE.md is from when it also said how the place works.
+  place: '[ragent] How this place works has changed. You are now told it each time you start ("The place you work in"), and that holds over your CLAUDE.md and over what you said before. So take out of your CLAUDE.md, and your memory, the rules it covers or contradicts; keep who you are, what you are responsible for and what you have learned. Then finish with [silent].' };
+const settling = (p) => Object.keys(SETTLE).find((k) => SETTLE[k] === p.text);
 
 class Team extends EventEmitter {
   // budget(): dollars the whole team may spend a day (0: no limit).
@@ -120,10 +124,14 @@ class Team extends EventEmitter {
       m.on('loggedout', (used) => {
         if (this.login) this.login.out(used, m.upSince);
         // Settling in has to wait for the login: it is not for the operator's key.
-        if (['key', 'none'].includes(m.account(m)) && m.state.pending.some(isSettle)) m.save({ settling: m.state.pending.some((p) => p.text === SETTLE.old) ? 'old' : 'new', pending: m.state.pending.filter((p) => !isSettle(p)) });
+        if (['key', 'none'].includes(m.account(m)) && m.state.pending.some(settling)) m.save({ settling: settling(m.state.pending.find(settling)), pending: m.state.pending.filter((p) => !settling(p)) });
       });
       m.on('spent', (usd) => { this.addSpend(usd); this.scan(); });
       this.members.set(id, m);
+      // (A lead from before settling in was a thing: ensure() comes first.)
+      const { settling: due, started, place } = m.state;
+      if (due === undefined && !started && !m.config().lead) m.save({ settling: 'hello', place: true });
+      else if (!place && !due && !(m.config().lead && due === undefined && started)) m.save({ place: true, ...(started ? { settling: 'place' } : {}) });
       this.emit('change', id);
     }
   }
@@ -183,9 +191,8 @@ class Team extends EventEmitter {
     const making = `${charter}.new`; // left behind if this is cut off
     const known = fs.existsSync(file) && !fs.existsSync(making);
     const { name = 'Lead', about = '' } = { ...this.newcomer(), ...(known ? { name: String((readJson(file, null) || {}).name || 'Lead') } : {}) };
-    const templates = path.join(__dirname, 'templates');
-    const text = fs.readFileSync(path.join(templates, 'lead.md'), 'utf8')
-      .replace(/\{\{name\}\}/g, () => name).replace('{{templates}}', () => templates)
+    const text = fs.readFileSync(path.join(__dirname, 'templates', 'lead.md'), 'utf8')
+      .replace(/\{\{name\}\}/g, () => name)
       .replace('{{about}}', () => String(about).trim() || '(nothing yet: write here what you learn)');
     fs.mkdirSync(dir, { recursive: true });
     const draft = known ? `${charter}.again` : making; // whole or not at all: the charter is what makes them exist
