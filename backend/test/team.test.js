@@ -89,7 +89,7 @@ test('a colleague joins, talks, and stays the same one across crashes and restar
     assert.match(md, /^# You are Lead\n/);
     assert.ok(!md.includes('{{'));
     assert.strictEqual(w.starts('lead')[0].cwd, path.join(w.ws, 'team', 'lead'));
-    const charter = w.got('lead')[0].match(/copy (\S+caretaker\.md)/)[1];
+    const charter = w.got('lead')[0].match(/from (\S+caretaker\.md)/)[1];
     assert.ok(fs.readFileSync(charter, 'utf8').includes('{{workspace}}'), 'the ready charter is where it says');
     const page = (url) => new Promise((r) => http.get({ host: '127.0.0.1', port: srv.port, path: url }, (res) => { let b = ''; res.on('data', (c) => (b += c)); res.on('end', () => r(b)); }));
     assert.match(await page('/'), /team\.js/);
