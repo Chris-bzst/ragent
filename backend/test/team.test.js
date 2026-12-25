@@ -8,6 +8,7 @@ const net = require('net');
 const os = require('os');
 const path = require('path');
 const { describe: describeEvent } = require('../team/github');
+const { Push } = require('../team/push');
 
 const STUB = path.join(__dirname, 'fixtures', 'claude-live-stub.js');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -738,26 +739,44 @@ test('without the team: the terminal is the front door, and the older engine ans
   assert.deepStrictEqual((await srv.team()).members, []);
 });
 
-test('the page can tell who is waiting for an answer, and what each is doing', async (t) => {
+test('the operator talks with the lead alone, and everyone knows it', async (t) => {
   const w = world();
   w.member('lead', { name: 'Lin', lead: true });
-  let srv = await boot(w);
+  w.member('chen', { name: 'Chen' });
+  const srv = await boot(w);
   t.after(() => srv.kill());
-  const lead = async () => (await srv.team()).members[0];
-  await srv.tell('lead', 'SLEEP:600 SAY:Merge~#12?\\n[options]~Merge~#12~|~Not~yet');
-  await waitFor(async () => { const m = await lead(); return m.doing && m.doing.tool === 'Bash'; }, 'doing');
-  await waitFor(async () => (await lead()).latest.asks, 'asks');
-  assert.strictEqual((await lead()).doing, null);
-  assert.match(w.starts('lead')[0].start.join(' '), /\[options\] first answer/, 'told that it can');
-  await srv.kill('SIGTERM');
-  srv = await boot(w);
-  assert.strictEqual((await lead()).latest.asks, true, 'still, after a restart');
-  const n = (await srv.said('lead')).length;
-  await srv.hook('issues', { action: 'labeled', label: { name: 'agent' }, repository: { full_name: 'o/new' }, sender: { login: 'chris' }, issue: { number: 7, title: 'T', user: { login: 'chris' }, labels: [{ name: 'agent' }] } });
-  await waitFor(async () => (await srv.said('lead')).length > n, 'something else was said');
-  assert.strictEqual((await lead()).latest.asks, true, 'the question is still open');
-  await srv.tell('lead', 'SLEEP:500 Merge #12');
-  assert.strictEqual((await lead()).latest.asks, false, 'answered');
+  const told = (id) => w.starts(id)[0].start.join(' ');
+  await waitFor(() => w.starts('lead').length && w.starts('chen').length, 'both online');
+  assert.match(told('lead'), /The operator talks only with you\./);
+  assert.match(told('chen'), /The operator talks only with the lead, Lin \(id `lead`\)/);
+  assert.match((await srv.req('GET', '/api/push')).body.key, /^[\w-]{80,}$/);
+  assert.strictEqual((await srv.req('POST', '/api/push', { endpoint: 'http://127.0.0.1:1/x', keys: { p256dh: 'a', auth: 'b' } })).status, 400);
+  assert.strictEqual((await srv.req('POST', '/api/push', { endpoint: 'https://127.0.0.1:9/x', keys: { p256dh: 'a', auth: 'b' } })).status, 201);
+  await srv.tell('chen', 'SAY:not~for~the~operator');
+  await waitFor(async () => (await srv.said('chen')).length, 'chen said it');
+  await srv.tell('lead', 'SAY:[silent]~nothing');
+  await waitFor(() => w.state('lead').pending.length === 0 && !w.state('lead').working, 'dealt with');
+  assert.ok(!/\[push\]/.test(srv.err()), 'neither is sent');
+  await srv.tell('lead', 'SAY:done');
+  await waitFor(() => /\[push\] 127\.0\.0\.1:9/.test(srv.err()), 'this one is, and that it did not arrive harms nothing');
+  assert.ok((await srv.said('lead')).includes('done'));
+});
+
+test('push: plain words, to every browser that asked; one that switched it off is forgotten', async () => {
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ragent-push-')), 'push.json');
+  const sent = [];
+  const push = new Push({ file, send: async (b, body, o) => { sent.push([b.endpoint, JSON.parse(body), o.vapidDetails.subject]); if (/gone/.test(b.endpoint)) throw Object.assign(new Error('x'), { statusCode: 410 }); } });
+  const sub = (n) => ({ endpoint: `https://push.example/${n}`, keys: { p256dh: 'a', auth: 'b' } });
+  const key = push.key();
+  assert.ok(push.add(sub('a'), 'https://ragent.example'));
+  assert.ok(push.add(sub('a'), 'https://ragent.example'), 'again: still one');
+  assert.ok(push.add(sub('gone'), 'http://localhost'));
+  await push.say('Lin', '## Done\n\n- **Merged** [#12](https://x/12), `total()` is 3 * faster\n');
+  assert.deepStrictEqual(sent, [['https://push.example/a', { title: 'Lin', body: 'Done Merged #12, total() is 3 faster' }, 'https://ragent.example'],
+    ['https://push.example/gone', sent[0][1], 'https://localhost']]);
+  await push.say('Lin', 'x');
+  assert.strictEqual(sent.length, 3);
+  assert.strictEqual(new Push({ file }).key(), key, 'the same key after a restart');
 });
 
 test('GitHub events in one line', () => {

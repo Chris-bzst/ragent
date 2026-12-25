@@ -5,40 +5,39 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content">
 <meta name="theme-color" content="#2b44ff">
 <title>Ragent</title>
+<link rel="manifest" href="/manifest.json" crossorigin="use-credentials">
+<link rel="icon" href="/icon.png">
+<link rel="apple-touch-icon" href="/icon.png">
 <link rel="stylesheet" href="/team.css">
 </head>
 <body>
 <div class="app" id="app">
-  <aside id="stage">
-    <header>
-      <span class="brand">Ragent</span>
-      <span id="spend"></span>
-      <details id="menu"><summary aria-label="Menu"><i></i><i></i></summary><div class="sheet"></div></details>
-    </header>
-    <div id="figure"></div>
+  <header>
+    <span class="brand">Ragent</span>
+    <button type="button" id="bell" hidden></button>
+    <a href="/terminal" id="terminal"></a>
+  </header>
+  <section id="stage">
+    <button type="button" id="figure"></button>
     <div class="who">
       <h1 id="name"></h1>
       <p id="state" role="status"></p>
-      <ol id="trace" aria-hidden="true"></ol>
+      <p id="mine"></p>
     </div>
-    <nav id="people"></nav>
-  </aside>
-  <main id="talk">
-    <div id="scroll">
-      <section id="login" hidden></section>
-      <div id="log" aria-live="polite"></div>
-    </div>
-    <form class="compose" autocomplete="off">
-      <p id="oops" role="alert" hidden></p>
-      <div id="mention" hidden></div>
-      <div class="line">
-        <textarea id="say" rows="1" enterkeyhint="send"></textarea>
-        <button type="button" id="stop" hidden></button>
-        <button type="submit" id="send"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20V5M5 12l7-7 7 7"/></svg></button>
-      </div>
-      <p class="hint" id="hint"></p>
-    </form>
+  </section>
+  <main id="paper">
+    <section id="login" hidden></section>
+    <div id="before"></div>
+    <div id="log" aria-live="polite"></div>
   </main>
+  <form class="compose" autocomplete="off">
+    <p id="oops" role="alert" hidden></p>
+    <div class="line">
+      <textarea id="say" rows="1" enterkeyhint="send"></textarea>
+      <button type="button" id="stop" hidden></button>
+      <button type="submit" id="send"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20V5M5 12l7-7 7 7"/></svg></button>
+    </div>
+  </form>
 </div>
 <script src="/team-text.js"></script>
 <script src="/team-form.js"></script>

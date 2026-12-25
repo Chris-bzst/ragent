@@ -1,4 +1,4 @@
-// What colleagues write, as page elements: a small Markdown. Everything is put
+// What the lead writes, as page elements: a small Markdown. Everything is put
 // in as text, never as HTML.
 (function () {
   function el(tag, attrs, ...kids) {
@@ -92,12 +92,5 @@
     return out;
   }
 
-  // The answers offered on the `[options] a | b` line, and the text without it.
-  function options(text) {
-    const m = [...String(text).matchAll(/^\[options\][ \t]*(.*)$/gim)].pop();
-    if (!m) return { text, choices: [] };
-    return { text: (text.slice(0, m.index) + text.slice(m.index + m[0].length)).trim(), choices: m[1].split('|').map((c) => c.trim()).filter(Boolean).slice(0, 4) };
-  }
-
-  window.Text = { el, inline, markdown, options };
+  window.Text = { el, inline, markdown };
 }());

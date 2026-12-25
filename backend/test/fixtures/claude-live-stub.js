@@ -94,7 +94,7 @@ async function pump() {
   while (Date.now() < until && !current.stop) await new Promise((r) => setTimeout(r, 20));
   total += Number((text.match(/COST:([\d.]+)/) || [0, 0.01])[1]);
   let result = 'ok';
-  if ((m = text.match(/SAY:(\S+)/))) result = m[1].replace(/~/g, ' ').replace(/\\n/g, '\n');
+  if ((m = text.match(/SAY:(\S+)/))) result = m[1].replace(/~/g, ' ');
   if ((m = text.match(/ENV:(\w+)/))) result = `${m[1]}=${process.env[m[1]] || ''}`;
   const token = process.env.CLAUDE_CODE_OAUTH_TOKEN;
   const badKey = process.env.ANTHROPIC_API_KEY === 'sk-bad';

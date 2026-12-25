@@ -103,6 +103,7 @@ class Team extends EventEmitter {
       const m = new Member({ id, home: path.join(this.home, id), stateDir: path.join(this.stateDir, id), ...this.memberOptions });
       m.on('change', () => this.emit('change', id));
       m.on('activity', (ev) => this.emit('activity', id, ev));
+      m.on('word', (e) => this.emit('word', m, e));
       m.nameOf = (to) => {
         const pid = Number((String(to).match(/^uds:.*\/(\d+)\.sock$/) || [])[1]);
         const other = [...this.members.values()].find((x) => x.id === to || (pid && x.child && x.child.pid === pid));
