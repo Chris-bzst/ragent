@@ -740,6 +740,20 @@ test('without the team: the terminal is the front door, and the older engine ans
   assert.deepStrictEqual((await srv.team()).members, []);
 });
 
+test('someone brought in before, who was never written to, begins after all', async (t) => {
+  const w = world();
+  w.member('lead', { name: 'Lin', lead: true });
+  for (const [id, started] of [['idle', false], ['busy', true]]) {
+    w.member(id);
+    fs.writeFileSync(path.join(w.ws, '.ragent', 'team', id, 'state.json'), JSON.stringify({ mark: `mark-${id}`, session: require('crypto').randomUUID(), started }));
+  }
+  const srv = await boot(w);
+  t.after(() => srv.kill());
+  await waitFor(() => w.got('idle').some((x) => /just started here/.test(x)) && w.starts('busy').length, 'begins');
+  await sleep(500);
+  assert.deepStrictEqual(w.got('busy'), [], 'who had begun is left alone');
+});
+
 test('the operator talks with the lead alone, and everyone knows it', async (t) => {
   const w = world();
   w.member('lead', { name: 'Lin', lead: true });

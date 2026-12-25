@@ -126,7 +126,7 @@ class Team extends EventEmitter {
       });
       m.on('spent', (usd) => { this.addSpend(usd); this.scan(); });
       this.members.set(id, m);
-      if (m.state.settling === undefined && !m.state.session && !m.config().lead) m.save({ settling: 'hello' });
+      if (m.state.settling === undefined && !m.state.started && !m.config().lead) m.save({ settling: 'hello' });
       this.emit('change', id);
     }
   }
