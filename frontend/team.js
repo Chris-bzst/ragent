@@ -81,7 +81,7 @@
     // What reached here only after you had written is still new to you.
     const from = st.sent && st.sent.seq === mine ? Math.min(mine, st.sent.upto + 1) : mine;
     const now = st.words.filter((e) => e.seq >= Math.max(from, (read[st.lead.mark] || 0) + 1));
-    return now.some((e) => e.kind !== 'operator') ? now : [];
+    return loggedOut() || now.some((e) => e.kind !== 'operator') ? now : [];
   }
   function state(m) {
     if (loggedOut() && st.team.login.account === 'none') return t('Waiting for you to log in', '等你登录');
@@ -153,12 +153,13 @@
       const { member } = await api('POST', `/api/team/${st.lead.id}/messages`, { text });
       st.sent = { seq: member.seq, upto };
       st.back = false;
-      await refresh();
     } catch (e) {
       say.value = [text, say.value].filter(Boolean).join('\n'); // with what was typed since
       grow();
       oops(e);
+      return;
     }
+    await refresh().catch(soon);
   }
   $('.compose').addEventListener('submit', (e) => { e.preventDefault(); send(); });
   say.addEventListener('input', () => { grow(); look(0, 0.9); });

@@ -193,6 +193,7 @@ class Member extends EventEmitter {
     this.usedCredentials = this.credentials();
     this.usedAccount = this.account(this);
     const told = this.told(this);
+    this.usedTold = told;
     const args = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--replay-user-messages',
       '--dangerously-skip-permissions', '--name', this.id, ...(told ? ['--append-system-prompt', told] : []),
       this.state.started ? '--resume' : '--session-id', this.state.session];

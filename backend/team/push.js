@@ -35,6 +35,7 @@ class Push {
     const s = this._state();
     const body = JSON.stringify({ title, body: [...plain(text)].slice(0, 240).join('') });
     const gone = [];
+    this.last = body;
     await Promise.all(s.browsers.map(async (b) => {
       for (let n = 0; ; n++) {
         try {
@@ -46,6 +47,7 @@ class Push {
           const passing = !e.statusCode || e.statusCode === 429 || e.statusCode >= 500;
           if (!passing || n >= this.retryMs.length) return;
           await new Promise((r) => { setTimeout(r, this.retryMs[n]); });
+          if (this.last !== body) return; // there is newer to say, and only the newest is shown
         }
       }
     }));

@@ -786,10 +786,13 @@ test('a login that is lost while the lead is idle: the operator is told, once', 
   await sleep(500);
   assert.strictEqual((srv.err().match(/\[push\]/g) || []).length, 1);
   assert.strictEqual((await srv.log('chen')).filter((e) => e.kind === 'notice').length, 1);
+  assert.strictEqual((await srv.log('lead')).filter((e) => /not logged in/.test(e.text)).length, 1, 'on the page, too');
   // Whoever says to be the lead is the lead.
   fs.writeFileSync(path.join(w.ws, 'team', 'lead', 'member.json'), JSON.stringify({ name: 'Lin' }));
   fs.writeFileSync(path.join(w.ws, 'team', 'max', 'member.json'), JSON.stringify({ lead: true }));
   await waitFor(async () => (await srv.team()).members.filter((m) => m.lead).map((m) => m.id).join() === 'max', 'one lead');
+  fs.rmSync(path.join(w.home, 'live-logged-out'));
+  await waitFor(() => /talks only with you\./.test(w.starts('max').pop().start.join(' ')) && /talks only with the lead, max/.test(w.starts('lead').pop().start.join(' ')), 'and everyone is told');
 });
 
 test('push: plain words, to every browser that asked; one that switched it off is forgotten', async () => {
@@ -811,6 +814,10 @@ test('push: plain words, to every browser that asked; one that switched it off i
   const shaky = new Push({ file, retryMs: [1, 1, 1], send: async () => { tries++; if (tries < 3) throw Object.assign(new Error('x'), { statusCode: 503 }); } });
   await shaky.say('Lin', 'x');
   assert.strictEqual(tries, 3, 'tried again until it went out');
+  const out = [];
+  const slow = new Push({ file, retryMs: [50], send: async (b, body) => { const x = JSON.parse(body).body; out.push(x); if (x === 'old') throw new Error('x'); } });
+  await Promise.all([slow.say('Lin', 'old'), slow.say('Lin', 'new')]);
+  assert.deepStrictEqual(out, ['old', 'new'], 'the old one does not come after the new one');
 });
 
 test('GitHub events in one line', () => {
