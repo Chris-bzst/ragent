@@ -12,9 +12,11 @@ const ID = /^[a-z0-9][a-z0-9-]{0,30}$/;
 
 // Once, when Claude is logged in: the lead gets the place going, and whoever
 // is brought in begins.
-const settle = (start) => `[ragent] ${start} Get settled: read your CLAUDE.md, and if there is no caretaker yet (id caretaker, who looks after this place: disk, versions, logins, webhooks, Ragent itself), bring one in now; the operator has agreed to this one. Their charter is ready: copy ${path.join(__dirname, 'templates', 'caretaker.md')} and fill in what is in double braces (name: pick one, in the operator's language if you know it; workspace: the full path of the directory two levels above yours). They begin by themselves. Then finish with [silent], unless there is something the operator must know.`;
+const settle = (start) => `[ragent] ${start} Get settled: read your CLAUDE.md, and if there is no caretaker yet (id caretaker, who looks after this place: disk, versions, logins, webhooks, Ragent itself), bring one in now. Their charter is ready: copy ${path.join(__dirname, 'templates', 'caretaker.md')} and fill in what is in double braces (name: pick one, in the operator's language if you know it; workspace: the full path of the directory two levels above yours). They begin by themselves. Then finish with [silent], unless there is something the operator must know.`;
 const SETTLE = { new: settle('You have just started here, and Claude is logged in.'), old: settle('Something new: this place should have a caretaker, and you bring them in.'),
-  hello: '[ragent] You have just started here. Read your CLAUDE.md and begin.' };
+  hello: '[ragent] You have just started here. Read your CLAUDE.md and begin.',
+  // Their CLAUDE.md is from when it also said how the place works.
+  place: '[ragent] How this place works has changed. You are now told it each time you start ("The place you work in"), and that holds over your CLAUDE.md and over what you said before. So take out of your CLAUDE.md, and your memory, the rules it covers or contradicts; keep who you are, what you are responsible for and what you have learned. Then finish with [silent].' };
 const settling = (p) => Object.keys(SETTLE).find((k) => SETTLE[k] === p.text);
 
 class Team extends EventEmitter {
@@ -126,7 +128,10 @@ class Team extends EventEmitter {
       });
       m.on('spent', (usd) => { this.addSpend(usd); this.scan(); });
       this.members.set(id, m);
-      if (m.state.settling === undefined && !m.state.started && !m.config().lead) m.save({ settling: 'hello' });
+      // (A lead from before settling in was a thing: ensure() comes first.)
+      const { settling: due, started, place } = m.state;
+      if (due === undefined && !started && !m.config().lead) m.save({ settling: 'hello', place: true });
+      else if (!place && !due && !(m.config().lead && due === undefined && started)) m.save({ place: true, ...(started ? { settling: 'place' } : {}) });
       this.emit('change', id);
     }
   }

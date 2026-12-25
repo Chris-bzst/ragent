@@ -751,7 +751,16 @@ test('someone brought in before, who was never written to, begins after all', as
   t.after(() => srv.kill());
   await waitFor(() => w.got('idle').some((x) => /just started here/.test(x)) && w.starts('busy').length, 'begins');
   await sleep(500);
-  assert.deepStrictEqual(w.got('busy'), [], 'who had begun is left alone');
+  await waitFor(() => w.got('busy').length, 'who had begun hears that the rules have moved');
+  assert.match(w.got('busy').join(), /^\[ragent\] How this place works has changed\./);
+  assert.ok(!w.got('idle').some((x) => /has changed/.test(x)));
+  await srv.kill();
+  const again = await boot(w);
+  t.after(() => again.kill());
+  await waitFor(() => w.starts('busy').length > 1 && w.starts('idle').length > 1, 'back');
+  await sleep(700);
+  assert.strictEqual(w.got('busy').filter((x) => /has changed/.test(x)).length, 1, 'once');
+  assert.strictEqual(w.got('idle').filter((x) => /just started/.test(x)).length, 1);
 });
 
 test('the operator talks with the lead alone, and everyone knows it', async (t) => {
@@ -766,8 +775,8 @@ test('the operator talks with the lead alone, and everyone knows it', async (t) 
   assert.match(told('chen'), /The operator talks only with the lead, Lin \(id `lead`\)/);
   // How the place works does not depend on what whoever wrote their charter remembered.
   for (const id of ['lead', 'chen']) assert.match(told(id), /Never wait in the foreground[\s\S]*Reminders can be lost/);
-  assert.match(told('lead'), /Merge only when the operator agreed to that merge, in their own words to you\./);
-  assert.match(told('chen'), /Merge only when the lead tells you that the operator agreed[\s\S]*`— 🤖 Chen`/);
+  assert.match(told('lead'), /a merge for example, you decide\.[\s\S]*Do not ask them to approve or confirm/);
+  assert.match(told('chen'), /a merge for example, the lead decides: ask them, not the operator[\s\S]*`— 🤖 Chen`/);
   assert.match(require('../team/place').place({ name: 'X', isLead: false, lead: null }), /talks only with the lead\. /, 'nobody takes themselves for the lead');
   assert.match((await srv.req('GET', '/api/push')).body.key, /^[\w-]{80,}$/);
   assert.strictEqual((await srv.req('POST', '/api/push', { endpoint: 'http://127.0.0.1:1/x', keys: { p256dh: 'a', auth: 'b' } })).status, 400);
