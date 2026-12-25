@@ -8,6 +8,7 @@ const net = require('net');
 const os = require('os');
 const path = require('path');
 const { describe: describeEvent } = require('../team/github');
+const { Push } = require('../team/push');
 
 const STUB = path.join(__dirname, 'fixtures', 'claude-live-stub.js');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -234,6 +235,7 @@ test('a colleague joins, talks, and stays the same one across crashes and restar
     await waitFor(() => w.got('lead').length > n && !w.state('lead').working, 'told, but not heard');
     await srv.tell('lead', '/workspace/app crashes SAY:looked');
     await waitFor(() => w.state('lead').pending.some((p) => p.failed && /crashes/.test(p.text)), 'not heard either');
+    await sleep(900); // `auth status` was asked meanwhile, and said so too
     n = w.got('lead').length;
     fs.rmSync(path.join(w.home, 'live-logged-out')); // in the terminal: noticed by itself
     await waitFor(async () => (await srv.said('lead')).includes('looked'), 'the message with a path');
@@ -476,7 +478,7 @@ test('a login comes first; the API key only lets the lead answer until then', as
   await waitFor(() => w.got('lead').some((x) => /just started/.test(x)), 'and the lead sets up');
   const last = w.starts('lead').pop();
   assert.strictEqual(last.key, null, 'off the key');
-  assert.ok(!last.start.includes('--append-system-prompt'));
+  assert.ok(!/not logged in here yet/.test(last.start.join(' ')));
   assert.strictEqual((await srv.team()).login.account, 'login');
 
   // The login expires in the middle: the lead goes on, on the key, without losing a word.
@@ -735,6 +737,87 @@ test('without the team: the terminal is the front door, and the older engine ans
   const page = await new Promise((r) => http.get({ host: '127.0.0.1', port: srv.port, path: '/' }, (res) => { let b = ''; res.on('data', (c) => (b += c)); res.on('end', () => r(b)); }));
   assert.match(page, /xterm/);
   assert.deepStrictEqual((await srv.team()).members, []);
+});
+
+test('the operator talks with the lead alone, and everyone knows it', async (t) => {
+  const w = world();
+  w.member('lead', { name: 'Lin', lead: true });
+  w.member('chen', { name: 'Chen' });
+  const srv = await boot(w);
+  t.after(() => srv.kill());
+  const told = (id) => w.starts(id)[0].start.join(' ');
+  await waitFor(() => w.starts('lead').length && w.starts('chen').length, 'both online');
+  assert.match(told('lead'), /The operator talks only with you\./);
+  assert.match(told('chen'), /The operator talks only with the lead, Lin \(id `lead`\)/);
+  assert.match((await srv.req('GET', '/api/push')).body.key, /^[\w-]{80,}$/);
+  assert.strictEqual((await srv.req('POST', '/api/push', { endpoint: 'http://127.0.0.1:1/x', keys: { p256dh: 'a', auth: 'b' } })).status, 400);
+  assert.strictEqual((await srv.req('POST', '/api/push', { endpoint: 'https://127.0.0.1:9/x', keys: { p256dh: 'a', auth: 'b' } })).status, 201);
+  await srv.tell('chen', 'SAY:not~for~the~operator');
+  await waitFor(async () => (await srv.said('chen')).length, 'chen said it');
+  await srv.tell('lead', 'SAY:[silent]~nothing');
+  await waitFor(() => w.state('lead').pending.length === 0 && !w.state('lead').working, 'dealt with');
+  assert.ok(!/\[push\]/.test(srv.err()), 'neither is sent');
+  // A colleague who cannot go on: the lead hears of it, not the operator.
+  await srv.tell('chen', 'DIE');
+  await waitFor(() => w.got('lead').some((x) => /^\[ragent\] About Chen \(id chen\): Given up after 5 tries: DIE/.test(x)), 'the lead is told', 20000);
+  await waitFor(() => w.state('lead').pending.length === 0 && !w.state('lead').working, 'heard');
+  fs.writeFileSync(path.join(w.ws, 'team', 'lead', 'member.json'), JSON.stringify({ name: 'Lin' }));
+  await waitFor(async () => (await srv.team()).members.some((m) => m.id === 'lead' && m.lead), 'still the lead without saying so');
+  await srv.tell('lead', 'SAY:done');
+  await waitFor(() => /\[push\] 127\.0\.0\.1:9/.test(srv.err()), 'this one is, and that it did not arrive harms nothing');
+  await waitFor(async () => (await srv.said('lead')).includes('done'), 'said here, too');
+});
+
+test('a login that is lost while the lead is idle: the operator is told, once', async (t) => {
+  const w = world();
+  w.member('lead', { name: 'Lin', lead: true });
+  w.member('chen', { name: 'Chen' });
+  w.member('max', {});
+  const srv = await boot(w);
+  t.after(() => srv.kill());
+  await waitFor(() => w.starts('lead').length && w.starts('chen').length, 'both online');
+  await srv.req('POST', '/api/push', { endpoint: 'https://127.0.0.1:9/x', keys: { p256dh: 'a', auth: 'b' } });
+  fs.writeFileSync(path.join(w.home, 'live-logged-out'), '');
+  for (let i = 0; i < 3; i++) {
+    await srv.tell('chen', `hello ${i}`);
+    await waitFor(() => w.got('chen').some((x) => x.includes(`hello ${i}`)) && !w.state('chen').working, 'tried');
+  }
+  await waitFor(() => /\[push\]/.test(srv.err()), 'told');
+  await sleep(500);
+  assert.strictEqual((srv.err().match(/\[push\]/g) || []).length, 1);
+  assert.strictEqual((await srv.log('chen')).filter((e) => e.kind === 'notice').length, 1);
+  assert.strictEqual((await srv.log('lead')).filter((e) => /not logged in/.test(e.text)).length, 1, 'on the page, too');
+  // Whoever says to be the lead is the lead.
+  fs.writeFileSync(path.join(w.ws, 'team', 'lead', 'member.json'), JSON.stringify({ name: 'Lin' }));
+  fs.writeFileSync(path.join(w.ws, 'team', 'max', 'member.json'), JSON.stringify({ lead: true }));
+  await waitFor(async () => (await srv.team()).members.filter((m) => m.lead).map((m) => m.id).join() === 'max', 'one lead');
+  fs.rmSync(path.join(w.home, 'live-logged-out'));
+  await waitFor(() => /talks only with you\./.test(w.starts('max').pop().start.join(' ')) && /talks only with the lead, max/.test(w.starts('lead').pop().start.join(' ')), 'and everyone is told');
+});
+
+test('push: plain words, to every browser that asked; one that switched it off is forgotten', async () => {
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ragent-push-')), 'push.json');
+  const sent = [];
+  const push = new Push({ file, send: async (b, body, o) => { sent.push([b.endpoint, JSON.parse(body), o.vapidDetails.subject]); if (/gone/.test(b.endpoint)) throw Object.assign(new Error('x'), { statusCode: 410 }); } });
+  const sub = (n) => ({ endpoint: `https://push.example/${n}`, keys: { p256dh: 'a', auth: 'b' } });
+  const key = push.key();
+  assert.ok(push.add(sub('a'), 'https://ragent.example'));
+  assert.ok(push.add(sub('a'), 'https://ragent.example'), 'again: still one');
+  assert.ok(push.add(sub('gone'), 'http://localhost'));
+  await push.say('Lin', '## Done\n\n- **Merged** [#12](https://x/12), `total()` is 3 * faster\n');
+  assert.deepStrictEqual(sent, [['https://push.example/a', { title: 'Lin', body: 'Done Merged #12, total() is 3 faster' }, 'https://ragent.example'],
+    ['https://push.example/gone', sent[0][1], 'https://localhost']]);
+  await push.say('Lin', 'x');
+  assert.strictEqual(sent.length, 3);
+  assert.strictEqual(new Push({ file }).key(), key, 'the same key after a restart');
+  let tries = 0;
+  const shaky = new Push({ file, retryMs: [1, 1, 1], send: async () => { tries++; if (tries < 3) throw Object.assign(new Error('x'), { statusCode: 503 }); } });
+  await shaky.say('Lin', 'x');
+  assert.strictEqual(tries, 3, 'tried again until it went out');
+  const out = [];
+  const slow = new Push({ file, retryMs: [50], send: async (b, body) => { const x = JSON.parse(body).body; out.push(x); if (x === 'old') throw new Error('x'); } });
+  await Promise.all([slow.say('Lin', 'old'), slow.say('Lin', 'new')]);
+  assert.deepStrictEqual(out, ['old', 'new'], 'the old one does not come after the new one');
 });
 
 test('GitHub events in one line', () => {

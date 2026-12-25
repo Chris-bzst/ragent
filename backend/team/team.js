@@ -72,14 +72,14 @@ class Team extends EventEmitter {
     for (const m of this.members.values()) {
       const why = over ? `Today's budget of $${this.budget()} is used up; the team goes on tomorrow (UTC), or when RAGENT_DAILY_BUDGET_USD is raised.`
         : m.config().paused ? 'Paused (member.json).' : null;
-      if (why && m.wanted) { m.stop(why); if (over) m.record('notice', why); } else if (why) m.trouble = why;
+      if (why && m.wanted) { m.stop(why); if (over) m.record('notice', why, m.config().lead ? { alarm: 'place' } : {}); } else if (why) m.trouble = why;
       else if (!m.wanted) { m.trouble = null; m.start(); }
-      // A new GitHub token, or a login instead of the API key, reaches it with
-      // its next start: when it has nothing to lose.
+      // A new GitHub token, a login instead of the API key, or someone else as
+      // the lead reaches it with its next start: when it has nothing to lose.
       // The operator's key is left alone at once: whatever runs in the
       // background, and whatever could not be done on it.
       else if (m.child && !m.state.working && m.usedAccount === 'key' && m.account(m) !== 'key') m.restart();
-      else if (m.status() === 'idle' && !m.state.pending.length && (m.usedCredentials !== m.credentials() || m.usedAccount !== m.account(m))) m.restart();
+      else if (m.status() === 'idle' && !m.state.pending.length && (m.usedCredentials !== m.credentials() || m.usedAccount !== m.account(m) || m.usedTold !== m.told(m))) m.restart();
       else if (m.state.settling && m.child && !m.needsLogin && this._loggedIn(m)) { const kind = m.state.settling; m.save({ settling: false }); m.deliver(SETTLE[kind] || SETTLE.new); }
       if (m.state.held && m.state.held.length && m.account(m) !== 'key') { const { held } = m.state; m.save({ held: [] }); m.deliver(held.join('\n\n')); }
     }
@@ -103,12 +103,20 @@ class Team extends EventEmitter {
       const m = new Member({ id, home: path.join(this.home, id), stateDir: path.join(this.stateDir, id), ...this.memberOptions });
       m.on('change', () => this.emit('change', id));
       m.on('activity', (ev) => this.emit('activity', id, ev));
+      m.otherLead = () => [...this.members.values()].some((x) => x !== m && x.state.config && x.state.config.lead === true);
+      m.on('word', (e) => {
+        const c = m.config();
+        const lead = this.lead();
+        if (e.alarm === 'place') this._raise(m, e);
+        else if (c.lead) this.emit('word', m, e); // to the operator
+        else if (e.alarm === 'stuck' && lead) this.give(lead, `[ragent] About ${c.name} (id ${id}): ${e.text}`);
+      });
       m.nameOf = (to) => {
         const pid = Number((String(to).match(/^uds:.*\/(\d+)\.sock$/) || [])[1]);
         const other = [...this.members.values()].find((x) => x.id === to || (pid && x.child && x.child.pid === pid));
         return other ? other.config().name : to;
       };
-      m.on('answered', (used) => { if (this.login) this.login.ok(used); });
+      m.on('answered', (used) => { if (used !== 'key') this.raised = null; if (this.login) this.login.ok(used); });
       m.on('loggedout', (used) => {
         if (this.login) this.login.out(used, m.upSince);
         // Settling in has to wait for the login: it is not for the operator's key.
@@ -118,6 +126,20 @@ class Team extends EventEmitter {
       this.members.set(id, m);
       this.emit('change', id);
     }
+  }
+
+  // Trouble of the whole place: once to the operator, whoever ran into it
+  // first (the lead may be idle), until things work again. After a moment: a
+  // refused token may turn out to have a login behind it.
+  _raise(m, e) {
+    if (this.raised === e.text) return;
+    this.raised = e.text;
+    setTimeout(() => {
+      if (m.wanted && ['login', 'token'].includes(m.account(m))) { this.raised = null; return; }
+      const lead = this.lead() || m;
+      if (lead !== m && !lead.toldLogin) { lead.toldLogin = true; lead.record('notice', e.text); } // the page shows what the lead says
+      this.emit('word', lead, e);
+    }, 3000).unref();
   }
 
   addSpend(usd) {
@@ -218,8 +240,11 @@ class Team extends EventEmitter {
     const m = this.get(id);
     if (!m || !lines || !lines.length) return;
     m.record('github', lines.join('\n\n'));
-    const text = `[github]\n${lines.join('\n\n')}`;
-    // The operator's key is for answering them: this waits for the login.
+    this.give(m, `[github]\n${lines.join('\n\n')}`);
+  }
+
+  // The operator's key is for answering them: anything else waits for the login.
+  give(m, text) {
     if (m.account(m) === 'key') m.save({ held: [...(m.state.held || []), text] });
     else m.deliver(text);
   }

@@ -1,0 +1,94 @@
+@font-face { font-family: "Instrument Sans"; src: url("/fonts/instrument-sans.woff2") format("woff2"); font-weight: 400 700; font-display: swap; }
+:root {
+  color-scheme: light dark;
+  --paper: light-dark(#ffffff, #121110); --ink: light-dark(#14110f, #f4f1ec); --soft: light-dark(#6a645e, #a39c94);
+  --line: light-dark(#e4e0db, #2e2b28); --wash: light-dark(#f4f2ef, #1d1b19); --alarm: light-dark(#c22d10, #ff8a6b);
+  --field: #2b44ff; --on: #ffffff;
+}
+* { box-sizing: border-box; min-width: 0; }
+[hidden] { display: none !important; }
+html, body { margin: 0; height: 100%; }
+body { background: var(--field); color: var(--ink); font: 400 18px/1.6 "Instrument Sans", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", system-ui, sans-serif; -webkit-font-smoothing: antialiased; }
+button, textarea, input { font: inherit; color: inherit; }
+button { cursor: pointer; border: 0; background: none; padding: 0; }
+button:disabled { opacity: .45; cursor: default; }
+a { color: inherit; text-decoration-thickness: 1px; text-underline-offset: 3px; }
+:focus-visible { outline: 2px solid currentColor; outline-offset: 3px; border-radius: 4px; }
+::selection { background: var(--field); color: var(--on); }
+
+/* Nothing to say: only them. Something to say: their words come in beside them. */
+.app { height: 100dvh; display: grid; grid-template-columns: 1fr; grid-template-rows: minmax(0, 1fr) auto; grid-template-areas: "stage" "say"; color: var(--on); position: relative; overflow: hidden; }
+.app.open { grid-template-columns: minmax(300px, 36fr) 64fr; grid-template-areas: "stage paper" "stage say"; }
+.app:not(.open) #paper { display: none; }
+
+header { position: absolute; z-index: 2; inset: 0 0 auto 0; display: flex; align-items: center; gap: 22px; font-size: 16px; padding: calc(18px + env(safe-area-inset-top)) 28px 0 calc(28px + env(safe-area-inset-left)); }
+.open header { right: 64%; }
+.brand { font-weight: 650; flex: 1; }
+header a, header button { padding: 8px 0; text-decoration: none; font-weight: 500; white-space: nowrap; }
+header a:hover, header button:hover { text-decoration: underline; }
+
+#stage { grid-area: stage; background: var(--field); display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; gap: min(4vh, 36px); padding: 76px 28px 20px; }
+#figure { width: min(44vh, 62vw); aspect-ratio: 1; flex: 0 1 auto; border-radius: 50%; view-transition-name: figure; }
+#figure:disabled { opacity: 1; }
+#figure svg { display: block; width: 100%; height: 100%; overflow: visible; }
+.who { view-transition-name: who; max-width: 640px; }
+.who h1 { margin: 0; font-weight: 600; font-size: clamp(46px, 6vw, 88px); line-height: 1; letter-spacing: -.035em; overflow-wrap: anywhere; text-wrap: balance; }
+.who h1.long { font-size: clamp(34px, 3.6vw, 54px); }
+#state { margin: 14px 0 0; font-size: 20px; line-height: 1.4; font-weight: 500; }
+#state .trouble { display: block; font-size: 16px; font-weight: 400; }
+#mine { margin: 18px 0 0; font-size: 18px; line-height: 1.5; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; overflow-wrap: anywhere; } #mine:empty { display: none; }
+.open #figure { width: min(38vh, 24vw); }
+.open .who h1 { font-size: clamp(40px, 4.6vw, 72px); } .open .who h1.long { font-size: clamp(30px, 2.8vw, 42px); }
+
+#paper { grid-area: paper; background: var(--paper); color: var(--ink); overflow-y: auto; padding: 0 clamp(22px, 6vw, 92px); overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
+#log, #before, #login { max-width: 720px; }
+/* What is said now fills the paper; what was said before is above it. */
+#log { min-height: 100%; padding: 60px 0 36px; display: flex; flex-direction: column; } #log:empty { display: none; }
+#before { padding-top: 60px; } #before:empty { display: none; }
+#login { padding-top: 60px; } #login:not([hidden]) ~ #log { min-height: 0; }
+.msg { overflow-wrap: anywhere; font-size: 19px; line-height: 1.62; }
+.msg + .msg { margin-top: 30px; }
+.msg.operator { color: var(--soft); font-size: 17px; line-height: 1.5; white-space: pre-wrap; }
+.msg > :first-child, .msg blockquote > :first-child { margin-top: 0; }
+.msg p { margin: 13px 0 0; white-space: pre-line; }
+.msg h3, .msg h4 { margin: 26px 0 0; font-size: 21px; line-height: 1.35; font-weight: 650; } .msg h4 { font-size: 19px; }
+.msg ul, .msg ol { margin: 11px 0 0; padding-left: 1.35em; white-space: pre-line; } .msg li { margin-top: 6px; } .msg li::marker { color: var(--soft); }
+.msg strong { font-weight: 650; }
+.msg code { font: .87em/1.5 ui-monospace, "SF Mono", Menlo, Consolas, monospace; background: var(--wash); border-radius: 5px; padding: 2px 5px; }
+.msg pre { margin: 14px 0 0; background: var(--wash); border-radius: 12px; padding: 14px 16px; overflow-x: auto; } .msg pre code { background: none; padding: 0; }
+.msg blockquote { margin: 14px 0 0; padding-left: 18px; color: var(--soft); border-left: 1px solid var(--soft); }
+.msg hr { border: 0; border-top: 1px solid var(--line); margin: 24px 0; }
+.wide { margin-top: 14px; overflow-x: auto; } .msg table { border-collapse: collapse; font-size: 16px; line-height: 1.45; }
+.msg th { text-align: left; font-weight: 600; } .msg th, .msg td { padding: 9px 22px 9px 0; border-bottom: 1px solid var(--line); vertical-align: top; overflow-wrap: normal; min-width: 4.5em; }
+.msg.notice { color: var(--alarm); font-size: 17px; }
+.when { color: var(--soft); font-size: 14px; line-height: 1.4; margin-top: 8px; font-variant-numeric: tabular-nums; }
+#away { align-self: flex-start; margin-top: 30px; min-height: 44px; padding: 0 20px; border-radius: 22px; box-shadow: inset 0 0 0 1.5px var(--line); font-weight: 600; font-size: 16px; } #away:hover { box-shadow: inset 0 0 0 1.5px var(--ink); }
+
+#login h2 { margin: 0; font-size: 32px; line-height: 1.2; font-weight: 600; letter-spacing: -.02em; text-wrap: balance; }
+#login p { margin: 12px 0 22px; color: var(--soft); }
+#login form { display: flex; flex-wrap: wrap; gap: 10px; } #login input { flex: 1 1 240px; min-height: 48px; padding: 0 18px; border: 1.5px solid var(--ink); border-radius: 24px; background: none; }
+#login .trouble { color: var(--alarm); margin: 14px 0 0; }
+.solid { min-height: 48px; padding: 10px 22px; border-radius: 24px; font-weight: 600; background: var(--field); color: var(--on); } .solid:hover:enabled { filter: brightness(1.08); }
+#login a.solid { display: inline-flex; align-items: center; text-decoration: none; margin-bottom: 14px; }
+
+.compose { grid-area: say; width: 100%; padding: 0 28px calc(26px + env(safe-area-inset-bottom)); view-transition-name: say; }
+.compose > * { max-width: 720px; margin-inline: auto; }
+.open .compose { background: var(--paper); color: var(--ink); padding-inline: clamp(22px, 6vw, 92px); } .open .compose > * { margin-inline: 0; }
+.line { display: flex; align-items: flex-end; gap: 12px; border-top: 2px solid currentColor; padding-top: 14px; }
+#say { flex: 1; resize: none; border: 0; background: none; outline: none; padding: 7px 0; font-size: 22px; line-height: 1.45; max-height: 38vh; min-height: 46px; }
+#say::placeholder { color: var(--on); opacity: .8; } .open #say::placeholder { color: var(--soft); opacity: 1; }
+#send { flex: none; width: 48px; height: 48px; border-radius: 50%; background: var(--on); color: var(--field); transition: transform .2s; } .open #send { background: var(--field); color: var(--on); }
+#send:hover:enabled { transform: scale(1.06); } #send svg { width: 24px; height: 24px; margin: 12px; fill: none; stroke: currentColor; stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; display: block; }
+#stop { flex: none; min-height: 48px; padding: 0 18px; border-radius: 24px; box-shadow: inset 0 0 0 1.5px currentColor; font-weight: 600; font-size: 16px; }
+#oops { margin-bottom: 12px; font-size: 16px; } .open #oops { color: var(--alarm); }
+
+::view-transition-group(*) { animation-duration: .45s; animation-timing-function: cubic-bezier(.2, .8, .2, 1); }
+
+@media (max-width: 860px) {
+  .app.open { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr) auto; grid-template-areas: "stage" "paper" "say"; }
+  header { padding-inline: 20px; } .open header { right: 0; }
+  .open #stage { flex-direction: row; justify-content: flex-start; text-align: left; gap: 16px; padding: calc(62px + env(safe-area-inset-top)) 20px 14px; }
+  .open #figure { width: 72px; flex: none; } .open .who h1, .open .who h1.long { font-size: 30px; } .open #state { font-size: 16px; margin-top: 4px; }
+  .compose { padding-inline: 20px; } #log, #before, #login { padding-top: 28px; } #say { font-size: 19px; } .msg { font-size: 18px; } #login h2 { font-size: 27px; }
+}
+@media (prefers-reduced-motion: reduce) { *, ::before, ::after, ::view-transition-group(*), ::view-transition-old(*), ::view-transition-new(*) { animation: none !important; transition: none !important; } }

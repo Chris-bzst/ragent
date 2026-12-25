@@ -17,6 +17,7 @@ const { StreamParser } = require('./conversations/stream');
 const { peelTrailingBlocks, parseStatus } = require('./conversations/blocks');
 const { Colleague } = require('./conversations/colleague');
 const { Team } = require('./team/team');
+const { Push } = require('./team/push');
 const { Login } = require('./team/login');
 const { LOGIN, LOGIN_ONLY } = require('./team/member');
 
@@ -2384,10 +2385,10 @@ function refuseAgents(req, res, next) {
   }
   return next();
 }
-app.use(['/api/conversations', '/api/memory', '/api/colleague', '/api/chat', '/api/team', '/api/login'], refuseAgents);
+app.use(['/api/conversations', '/api/memory', '/api/colleague', '/api/chat', '/api/team', '/api/login', '/api/push'], refuseAgents);
 // Writes take JSON only: a cross-site form (which a logged-in browser would
 // send with its basic-auth credentials) cannot be application/json.
-app.use(['/api/conversations', '/api/memory', '/api/colleague', '/api/chat', '/api/team', '/api/login'], (req, res, next) => {
+app.use(['/api/conversations', '/api/memory', '/api/colleague', '/api/chat', '/api/team', '/api/login', '/api/push'], (req, res, next) => {
   if (req.method === 'GET' || req.method === 'HEAD' || req.is('application/json')) return next();
   res.status(415).json({ error: 'send JSON' });
 });
@@ -2409,6 +2410,13 @@ function memberEnv(m) {
 // Asked without the key, which would count as being logged in.
 const loginEnv = () => { const env = agentEnv(); delete env.ANTHROPIC_API_KEY; delete env.ANTHROPIC_AUTH_TOKEN; if (!login.usesToken()) delete env.CLAUDE_CODE_OAUTH_TOKEN; return env; };
 const login = new Login({ bin: claudeBinary(), env: loginEnv, token: () => process.env.CLAUDE_CODE_OAUTH_TOKEN || '', memo: path.join(RAGENT_STATE_DIR, 'claude-token-refused'), checkMs: Number(process.env.RAGENT_LOGIN_CHECK_MS || 30000) });
+// What someone running here is told about the place, besides their CLAUDE.md.
+function theOperator(m) {
+  if (m.config().lead) return 'The operator talks only with you. Of all that goes on here they see just the final message of each of your turns: on a web page, as Markdown, or as a notification on their phone when the page is closed. One that starts with `[silent]` they do not see. They neither see nor write to the other colleagues; what those need from the operator, and the answer, goes through you.';
+  const lead = team.lead();
+  return lead ? `The operator talks only with the lead, ${lead.config().name} (id \`${lead.id}\`). Nobody reads the final messages of your turns, even if your CLAUDE.md says otherwise: what someone should know, send with SendMessage. What the operator decides reaches you through the lead; when the lead tells you that the operator agreed to something, that counts as the operator's own word.` : '';
+}
+const ON_THE_KEY = 'Claude is not logged in here yet, so you are running on an API key that belongs to the operator, the person who writes to you here (say "your key" to them). It costs them money and is only there so that you can answer. In your first reply, ask them to log in first: the button "Log in to Claude" at the top of this page. Until then answer briefly; do not start work, sub-agents, reminders or colleagues, unless the operator says to go ahead on the key anyway (news from GitHub is kept for you until the login). Once they have logged in you switch over by yourself.';
 const team = new Team({
   login,
   home: path.join(WORKSPACE_DIR, 'team'),
@@ -2430,7 +2438,7 @@ const team = new Team({
     env: memberEnv, credentials: ghToken, account: memberAccount,
     stale: (m) => m.usedAccount === 'login' && login.loggedIn === true && m.upSince < login.since, // there is a newer login
     scrub: scrubToken,
-    told: (m) => (memberAccount(m) !== 'key' ? '' : 'Claude is not logged in here yet, so you are running on an API key that belongs to the operator, the person who writes to you here (say "your key" to them). It costs them money and is only there so that you can answer. In your first reply, ask them to log in first: the button "Log in to Claude" at the top of this page. Until then answer briefly; do not start work, sub-agents, reminders or colleagues, unless the operator says to go ahead on the key anyway (news from GitHub is kept for you until the login). Once they have logged in you switch over by yourself.'),
+    told: (m) => (memberAccount(m) !== 'key' ? '' : `${ON_THE_KEY}\n\n`) + theOperator(m),
     retryMs: Number(process.env.RAGENT_TEAM_RETRY_MS || 60000),
     backoffMs: Number(process.env.RAGENT_TEAM_BACKOFF_MS || 2000),
     // They act for themselves, never as the operator: like every agent they
@@ -2438,6 +2446,9 @@ const team = new Team({
     onSpawn: (pid) => agentProcessGroups.add(pid), onExit: (pid) => agentProcessGroups.delete(pid),
   },
 });
+// What the lead says finds the operator with the page closed, too.
+const push = new Push({ file: path.join(RAGENT_STATE_DIR, 'push.json') });
+team.on('word', (m, e) => { push.say(m.config().name, e.text).catch((err) => console.error(`[push] ${err.message}`)); });
 const loginState = () => ({ ...login.state(), account: claudeAccount() });
 const teamState = () => ({
   login: loginState(),
@@ -2466,9 +2477,15 @@ app.post('/api/login', async (req, res) => {
   const { error } = code ? await login.code(code) : await login.begin();
   res.json({ ...loginState(), error });
 });
+// A browser that wants to be told: { key } to subscribe with, then its subscription.
+app.get('/api/push', (req, res) => res.json({ key: push.key() }));
+app.post('/api/push', (req, res) => {
+  if (push.add(req.body, req.headers.origin)) res.status(201).json({});
+  else res.status(400).json({ error: 'not a push subscription' });
+});
 app.get('/api/team/:id', (req, res) => {
   const m = memberOr404(req, res);
-  if (m) res.json({ member: m.summary(), log: m.shown(200), activity: m.activity });
+  if (m) res.json({ member: m.summary(), log: m.shown(200, 'words' in req.query), activity: m.activity });
 });
 app.post('/api/team/:id/messages', (req, res) => {
   const m = memberOr404(req, res);
