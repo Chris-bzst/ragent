@@ -12,7 +12,7 @@
   const cn = (name) => (/^[\x20-\x7e]+$/.test(name) ? ` ${name} ` : name);
   const touch = matchMedia('(pointer: coarse)');
 
-  const st = { team: null, lead: null, words: [], back: false, turn: 0, stopped: 0 }; // back: you asked to see the last words again
+  const st = { team: null, lead: null, words: [], back: false, turn: 0, stopped: null, waiting: 0, sent: null }; // back: you asked to see the last words again
   // Up to where you have put away what was said, on this device.
   const read = (() => { try { return JSON.parse(localStorage.getItem('ragent.read')) || {}; } catch (_) { return {}; } })();
   const putAway = () => {
@@ -78,7 +78,9 @@
   // Their words since you last spoke or put them away, and yours they answer.
   function current() {
     const mine = st.words.reduce((n, e) => (e.kind === 'operator' ? e.seq : n), 0);
-    const now = st.words.filter((e) => e.seq >= Math.max(mine, (read[st.lead.mark] || 0) + 1));
+    // What reached here only after you had written is still new to you.
+    const from = st.sent && st.sent.seq === mine ? Math.min(mine, st.sent.upto + 1) : mine;
+    const now = st.words.filter((e) => e.seq >= Math.max(from, (read[st.lead.mark] || 0) + 1));
     return now.some((e) => e.kind !== 'operator') ? now : [];
   }
   function state(m) {
@@ -102,8 +104,11 @@
     $('#name').classList.toggle('long', [...m.name].reduce((n, ch) => n + (ch > '\u2e80' ? 2 : 1), 0) > 9);
     put($('#state'), [state(m), m.trouble], () => [state(m), m.trouble ? el('span', { class: 'trouble' }, m.trouble) : '']);
     $('#mine').textContent = !open && last && last.kind === 'operator' ? t(`“${last.text}”`, `“${last.text}”`) : '';
-    if (m.status !== 'working') st.stopped = 0;
-    $('#stop').hidden = m.status !== 'working';
+    const heard = st.words.reduce((n, e) => (e.kind === 'operator' ? n : e.seq), 0);
+    if (st.stopped && (m.status !== 'working' || heard > st.stopped.seq)) st.stopped = null; // it did stop
+    if (!['idle', 'background'].includes(m.status) || !m.waiting || m.trouble || login) st.waiting = 0;
+    else if (!st.waiting) { st.waiting = Date.now(); setTimeout(render, 15100); }
+    $('#stop').hidden = m.status !== 'working' && !stuck();
     $('#stop').textContent = stuck() ? t('Restart', '重新上线') : t('Stop', '停一下');
     $('#say').placeholder = t(`Tell ${m.name}…`, `对${cn(m.name)}说…`).trim();
     $('#say').setAttribute('aria-label', $('#say').placeholder);
@@ -144,7 +149,9 @@
     if (!text || !st.lead) return;
     say.value = ''; grow();
     try {
-      await api('POST', `/api/team/${st.lead.id}/messages`, { text });
+      const upto = st.words.length ? st.words[st.words.length - 1].seq : 0;
+      const { member } = await api('POST', `/api/team/${st.lead.id}/messages`, { text });
+      st.sent = { seq: member.seq, upto };
       st.back = false;
       await refresh();
     } catch (e) {
@@ -159,12 +166,12 @@
     if (e.isComposing || e.keyCode === 229) return; // choosing a word in an input method
     if (e.key === 'Enter' && !e.shiftKey && !touch.matches) { e.preventDefault(); send(); }
   });
-  // Asked to stop and still at it: the way out is a restart.
-  const stuck = () => st.stopped && Date.now() - st.stopped > 6000;
+  // Asked to stop and still at it, does not take what it is given, or cannot
+  // come back: the way out is a restart.
+  const stuck = () => (st.stopped && Date.now() - st.stopped.at > 6000) || (st.waiting && Date.now() - st.waiting > 15000) || (st.lead.status === 'restarting' && !!st.lead.trouble);
   $('#stop').addEventListener('click', async () => {
     const what = stuck() ? 'restart' : 'interrupt';
-    st.stopped = Date.now();
-    setTimeout(render, 6100);
+    if (what === 'interrupt') { st.stopped = { at: Date.now(), seq: st.words.length ? st.words[st.words.length - 1].seq : 0 }; setTimeout(render, 6100); } else { st.stopped = null; st.waiting = 0; }
     try { await api('POST', `/api/team/${st.lead.id}/${what}`, {}); } catch (e) { oops(e); }
   });
   $('#send').setAttribute('aria-label', t('Send', '发送'));
@@ -208,7 +215,7 @@
     const n = ++asked;
     const team = await api('GET', '/api/team');
     const lead = team.members.find((m) => m.lead) || null;
-    const d = lead && await api('GET', `/api/team/${lead.id}`);
+    const d = lead && await api('GET', `/api/team/${lead.id}?words`);
     if (n < shown) return; // a newer answer was faster
     shown = n;
     st.team = team;

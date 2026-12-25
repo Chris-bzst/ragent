@@ -89,7 +89,7 @@ class Member extends EventEmitter {
     }
     // Kept with its state: it must hold over a restart too.
     if (!this.badConfig && JSON.stringify(c) !== JSON.stringify(this.state.config || {})) this.save({ config: c });
-    return { name: String(c.name || this.id), lead: c.lead === undefined ? this.id === 'lead' : !!c.lead, paused: !!c.paused, repos: (Array.isArray(c.repos) ? c.repos : []).map(String) };
+    return { name: String(c.name || this.id), lead: c.lead === undefined ? this.id === 'lead' && !(this.otherLead && this.otherLead()) : !!c.lead, paused: !!c.paused, repos: (Array.isArray(c.repos) ? c.repos : []).map(String) };
   }
 
   spentToday() {
@@ -117,12 +117,10 @@ class Member extends EventEmitter {
     return raw.split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l); } catch (_) { return null; } }).filter(Boolean);
   }
 
-  // What is meant to be seen, back to the last `max` things said; what went on
-  // in between (GitHub, colleagues) does not count.
-  shown(max = 200) {
-    const all = this.log().filter((e) => !e.silent);
-    const words = all.filter((e) => !['github', 'peer'].includes(e.kind));
-    return words.length > max ? all.filter((e) => e.seq >= words[words.length - max].seq) : all;
+  // What is meant to be seen, the last `max` of it. `words`: only what was said
+  // to and by the operator, not what came from GitHub or went to colleagues.
+  shown(max = 200, words = false) {
+    return this.log().filter((e) => !e.silent && !(words && ['github', 'peer'].includes(e.kind))).slice(-max);
   }
 
   record(kind, text, extra = {}) {
@@ -397,7 +395,8 @@ class Member extends EventEmitter {
         // There is another way in (the lead has the API key): on with that.
         if ((now !== this.usedAccount && now !== 'none') || this.stale(this)) { this.trouble = null; this.restart(); if (spent) this.emit('spent', spent); return; }
       }
-      if (this.trouble !== was) {
+      if (login ? !this.toldLogin : this.trouble !== was) {
+        this.toldLogin = login; // once, until it works again
         this.record('notice', login && this.usedAccount === 'account'
           ? 'The API key (or endpoint) this place uses for Claude was refused. Correct CLAUDE_API_KEY or CLAUDE_BASE_URL where Ragent is deployed, and restart it. What reached me meanwhile is kept.'
           : login ? 'Claude is not logged in here, so I cannot work yet. Log in at the top of this page. What reached me meanwhile is kept, and I carry on by myself.'
@@ -407,6 +406,7 @@ class Member extends EventEmitter {
       else if (!login) this._retryLater();
     } else {
       this.trouble = null;
+      this.toldLogin = false;
       this.failures = 0;
       this.errors = 0;
       if (spent) this.emit('answered', this.usedAccount);

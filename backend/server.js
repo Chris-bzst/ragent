@@ -2485,7 +2485,7 @@ app.post('/api/push', (req, res) => {
 });
 app.get('/api/team/:id', (req, res) => {
   const m = memberOr404(req, res);
-  if (m) res.json({ member: m.summary(), log: m.shown(200), activity: m.activity });
+  if (m) res.json({ member: m.summary(), log: m.shown(200, 'words' in req.query), activity: m.activity });
 });
 app.post('/api/team/:id/messages', (req, res) => {
   const m = memberOr404(req, res);

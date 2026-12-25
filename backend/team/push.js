@@ -7,8 +7,8 @@ const { readJson, writeJson } = require('./member');
 const plain = (text) => String(text).replace(/```[\s\S]*?(```|$)/g, ' ').replace(/\[([^\]\n]+)\]\([^)\s]+\)/g, '$1').replace(/^[ \t]*(#{1,6}|[-*+>])[ \t]+/gm, '').replace(/[*`|]/g, '').replace(/\s+/g, ' ').trim();
 
 class Push {
-  constructor({ file, send = webpush.sendNotification }) {
-    Object.assign(this, { file, _send: send });
+  constructor({ file, send = webpush.sendNotification, retryMs = [5000, 30000, 180000] }) {
+    Object.assign(this, { file, _send: send, retryMs });
   }
 
   _state() {
@@ -36,11 +36,17 @@ class Push {
     const body = JSON.stringify({ title, body: [...plain(text)].slice(0, 240).join('') });
     const gone = [];
     await Promise.all(s.browsers.map(async (b) => {
-      try {
-        await this._send(b, body, { vapidDetails: { subject: b.site, publicKey: s.publicKey, privateKey: s.privateKey }, TTL: 24 * 3600, urgency: 'high', timeout: 15000 });
-      } catch (e) {
-        if (e.statusCode === 404 || e.statusCode === 410) gone.push(b.endpoint); // switched off there
-        else console.error(`[push] ${new URL(b.endpoint).host}: ${e.statusCode || e.message}`);
+      for (let n = 0; ; n++) {
+        try {
+          await this._send(b, body, { vapidDetails: { subject: b.site, publicKey: s.publicKey, privateKey: s.privateKey }, TTL: 24 * 3600, urgency: 'high', timeout: 15000 });
+          return;
+        } catch (e) {
+          if (e.statusCode === 404 || e.statusCode === 410) { gone.push(b.endpoint); return; } // switched off there
+          console.error(`[push] ${new URL(b.endpoint).host}: ${e.statusCode || e.message}`);
+          const passing = !e.statusCode || e.statusCode === 429 || e.statusCode >= 500;
+          if (!passing || n >= this.retryMs.length) return;
+          await new Promise((r) => { setTimeout(r, this.retryMs[n]); });
+        }
       }
     }));
     if (gone.length) { const now = this._state(); writeJson(this.file, { ...now, browsers: now.browsers.filter((b) => !gone.includes(b.endpoint)) }); }

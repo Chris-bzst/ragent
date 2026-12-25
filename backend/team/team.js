@@ -103,10 +103,13 @@ class Team extends EventEmitter {
       const m = new Member({ id, home: path.join(this.home, id), stateDir: path.join(this.stateDir, id), ...this.memberOptions });
       m.on('change', () => this.emit('change', id));
       m.on('activity', (ev) => this.emit('activity', id, ev));
+      m.otherLead = () => [...this.members.values()].some((x) => x !== m && x.state.config && x.state.config.lead === true);
       m.on('word', (e) => {
         const c = m.config();
         const lead = this.lead();
-        if (c.lead) this.emit('word', m, e); // to the operator
+        // Trouble of the whole place: once to the operator, whoever ran into it
+        // first (the lead may be idle), until things work again.
+        if (e.alarm === 'place') { if (this.raised !== e.text) { this.raised = e.text; this.emit('word', lead || m, e); } } else if (c.lead) this.emit('word', m, e);
         else if (e.alarm === 'stuck' && lead) this.give(lead, `[ragent] About ${c.name} (id ${id}): ${e.text}`);
       });
       m.nameOf = (to) => {
@@ -114,7 +117,7 @@ class Team extends EventEmitter {
         const other = [...this.members.values()].find((x) => x.id === to || (pid && x.child && x.child.pid === pid));
         return other ? other.config().name : to;
       };
-      m.on('answered', (used) => { if (this.login) this.login.ok(used); });
+      m.on('answered', (used) => { if (used !== 'key') this.raised = null; if (this.login) this.login.ok(used); });
       m.on('loggedout', (used) => {
         if (this.login) this.login.out(used, m.upSince);
         // Settling in has to wait for the login: it is not for the operator's key.

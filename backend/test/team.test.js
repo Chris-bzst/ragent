@@ -768,6 +768,30 @@ test('the operator talks with the lead alone, and everyone knows it', async (t) 
   await waitFor(async () => (await srv.said('lead')).includes('done'), 'said here, too');
 });
 
+test('a login that is lost while the lead is idle: the operator is told, once', async (t) => {
+  const w = world();
+  w.member('lead', { name: 'Lin', lead: true });
+  w.member('chen', { name: 'Chen' });
+  w.member('max', {});
+  const srv = await boot(w);
+  t.after(() => srv.kill());
+  await waitFor(() => w.starts('lead').length && w.starts('chen').length, 'both online');
+  await srv.req('POST', '/api/push', { endpoint: 'https://127.0.0.1:9/x', keys: { p256dh: 'a', auth: 'b' } });
+  fs.writeFileSync(path.join(w.home, 'live-logged-out'), '');
+  for (let i = 0; i < 3; i++) {
+    await srv.tell('chen', `hello ${i}`);
+    await waitFor(() => w.got('chen').some((x) => x.includes(`hello ${i}`)) && !w.state('chen').working, 'tried');
+  }
+  await waitFor(() => /\[push\]/.test(srv.err()), 'told');
+  await sleep(500);
+  assert.strictEqual((srv.err().match(/\[push\]/g) || []).length, 1);
+  assert.strictEqual((await srv.log('chen')).filter((e) => e.kind === 'notice').length, 1);
+  // Whoever says to be the lead is the lead.
+  fs.writeFileSync(path.join(w.ws, 'team', 'lead', 'member.json'), JSON.stringify({ name: 'Lin' }));
+  fs.writeFileSync(path.join(w.ws, 'team', 'max', 'member.json'), JSON.stringify({ lead: true }));
+  await waitFor(async () => (await srv.team()).members.filter((m) => m.lead).map((m) => m.id).join() === 'max', 'one lead');
+});
+
 test('push: plain words, to every browser that asked; one that switched it off is forgotten', async () => {
   const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ragent-push-')), 'push.json');
   const sent = [];
@@ -783,6 +807,10 @@ test('push: plain words, to every browser that asked; one that switched it off i
   await push.say('Lin', 'x');
   assert.strictEqual(sent.length, 3);
   assert.strictEqual(new Push({ file }).key(), key, 'the same key after a restart');
+  let tries = 0;
+  const shaky = new Push({ file, retryMs: [1, 1, 1], send: async () => { tries++; if (tries < 3) throw Object.assign(new Error('x'), { statusCode: 503 }); } });
+  await shaky.say('Lin', 'x');
+  assert.strictEqual(tries, 3, 'tried again until it went out');
 });
 
 test('GitHub events in one line', () => {
