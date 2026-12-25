@@ -12,7 +12,7 @@
   const cn = (name) => (/^[\x20-\x7e]+$/.test(name) ? ` ${name} ` : name);
   const touch = matchMedia('(pointer: coarse)');
 
-  const st = { team: null, lead: null, words: [], back: false }; // back: you asked to see the last words again
+  const st = { team: null, lead: null, words: [], back: false, turn: 0, stopped: 0 }; // back: you asked to see the last words again
   // Up to where you have put away what was said, on this device.
   const read = (() => { try { return JSON.parse(localStorage.getItem('ragent.read')) || {}; } catch (_) { return {}; } })();
   const putAway = () => {
@@ -22,7 +22,7 @@
   };
 
   async function api(method, url, body) {
-    const r = await fetch(url, { method, credentials: 'same-origin', headers: body ? { 'Content-Type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined });
+    const r = await fetch(url, { method, credentials: 'same-origin', cache: 'no-store', headers: body ? { 'Content-Type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined });
     const j = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
     return j;
@@ -102,7 +102,9 @@
     $('#name').classList.toggle('long', [...m.name].reduce((n, ch) => n + (ch > '\u2e80' ? 2 : 1), 0) > 9);
     put($('#state'), [state(m), m.trouble], () => [state(m), m.trouble ? el('span', { class: 'trouble' }, m.trouble) : '']);
     $('#mine').textContent = !open && last && last.kind === 'operator' ? t(`“${last.text}”`, `“${last.text}”`) : '';
+    if (m.status !== 'working') st.stopped = 0;
     $('#stop').hidden = m.status !== 'working';
+    $('#stop').textContent = stuck() ? t('Restart', '重新上线') : t('Stop', '停一下');
     $('#say').placeholder = t(`Tell ${m.name}…`, `对${cn(m.name)}说…`).trim();
     $('#say').setAttribute('aria-label', $('#say').placeholder);
     $('#figure').setAttribute('aria-label', open ? t('Put the words away', '把话收起来') : t('What was said last', '看看最后说了什么'));
@@ -110,19 +112,22 @@
     const says = now.filter((e) => e.kind !== 'operator').pop();
     document.title = says ? `${m.name}${t(': ', '：')}${says.text.replace(/[#*`|>\n]+/g, ' ').trim().slice(0, 60)}` : m.name;
 
+    const asked = login && $('#login').hidden; // only now
     $('#login').hidden = !login;
     if (login) put($('#login'), team.login, () => loginPart(team.login));
     const paper = $('#paper');
     const from = now.length ? now[0].seq : Infinity;
+    const turn = ++st.turn;
     const show = () => {
+      if (turn !== st.turn) return; // it waited, and things have moved on
       const was = $('#log').from;
       const atEnd = paper.scrollHeight - paper.scrollTop - paper.clientHeight < 80;
       $('#app').classList.toggle('open', open);
       if (!open) return;
-      const older = put($('#before'), [m.mark, from, from === Infinity && last && last.seq], () => st.words.filter((e) => e.seq < from).map(word));
+      const older = put($('#before'), [m.mark, from, from === Infinity && last && last.seq, login], () => (login ? [] : st.words.filter((e) => e.seq < from).map(word)));
       const more = put($('#log'), [m.mark, now.map((e) => e.seq), login], () => (now.length ? [...now.map(word), login ? '' : el('button', { type: 'button', id: 'away', onclick: () => { putAway(); render(); } }, t('Got it', '知道了'))] : []));
       $('#log').from = from;
-      if (login) paper.scrollTop = 0;
+      if (asked) paper.scrollTop = 0;
       else if (was !== from || older) paper.scrollTop = now.length ? $('#log').offsetTop - paper.offsetTop : paper.scrollHeight; // what is new starts at the top
       else if (more && atEnd) paper.scrollTop = paper.scrollHeight;
     };
@@ -143,7 +148,8 @@
       st.back = false;
       await refresh();
     } catch (e) {
-      if (!say.value) { say.value = text; grow(); }
+      say.value = [text, say.value].filter(Boolean).join('\n'); // with what was typed since
+      grow();
       oops(e);
     }
   }
@@ -153,8 +159,14 @@
     if (e.isComposing || e.keyCode === 229) return; // choosing a word in an input method
     if (e.key === 'Enter' && !e.shiftKey && !touch.matches) { e.preventDefault(); send(); }
   });
-  $('#stop').textContent = t('Stop', '停一下');
-  $('#stop').addEventListener('click', async () => { try { await api('POST', `/api/team/${st.lead.id}/interrupt`, {}); } catch (e) { oops(e); } });
+  // Asked to stop and still at it: the way out is a restart.
+  const stuck = () => st.stopped && Date.now() - st.stopped > 6000;
+  $('#stop').addEventListener('click', async () => {
+    const what = stuck() ? 'restart' : 'interrupt';
+    st.stopped = Date.now();
+    setTimeout(render, 6100);
+    try { await api('POST', `/api/team/${st.lead.id}/${what}`, {}); } catch (e) { oops(e); }
+  });
   $('#send').setAttribute('aria-label', t('Send', '发送'));
   $('#terminal').textContent = t('Terminal', '终端');
   $('#figure').append(figure);
@@ -174,9 +186,11 @@
     await navigator.serviceWorker.register('/sw.js');
     const { pushManager } = await navigator.serviceWorker.ready;
     const known = await pushManager.getSubscription();
-    if (known) { await api('POST', '/api/push', known); return; }
-    if (Notification.permission === 'denied') return;
     const { key } = await api('GET', '/api/push');
+    const its = known && btoa(String.fromCharCode(...new Uint8Array(known.options.applicationServerKey))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    if (known && its === key) { await api('POST', '/api/push', known); return; }
+    if (known) await known.unsubscribe(); // made for a key that is no more
+    if (Notification.permission === 'denied') return;
     b.hidden = false;
     b.onclick = async () => {
       try {
@@ -188,10 +202,15 @@
   }
 
   // ── keeping up ──────────────────────────────────────────────────────────
+  let asked = 0;
+  let shown = 0;
   async function refresh() {
+    const n = ++asked;
     const team = await api('GET', '/api/team');
     const lead = team.members.find((m) => m.lead) || null;
     const d = lead && await api('GET', `/api/team/${lead.id}`);
+    if (n < shown) return; // a newer answer was faster
+    shown = n;
     st.team = team;
     st.lead = d && d.member;
     st.words = d ? d.log.filter((e) => ['operator', 'said', 'notice'].includes(e.kind)) : [];
@@ -199,9 +218,14 @@
   }
   let timer = null;
   function soon() { if (!timer) timer = setTimeout(() => { timer = null; refresh().catch(() => {}); }, 250); }
-  const es = new EventSource('/api/team/stream');
-  es.addEventListener('change', soon);
-  es.addEventListener('open', soon);
+  (function listen() {
+    const es = new EventSource('/api/team/stream');
+    es.addEventListener('change', soon);
+    es.addEventListener('open', soon);
+    // Refused (a redeploy): it does not try again by itself.
+    es.addEventListener('error', () => { if (es.readyState === EventSource.CLOSED) setTimeout(listen, 3000); });
+  }());
+  if ('serviceWorker' in navigator) navigator.serviceWorker.addEventListener('message', soon);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) soon(); });
   refresh().then(() => { if (!touch.matches) say.focus(); }).catch(oops);
   bell().catch((e) => console.warn('[bell]', e.message));

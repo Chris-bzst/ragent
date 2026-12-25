@@ -757,9 +757,15 @@ test('the operator talks with the lead alone, and everyone knows it', async (t) 
   await srv.tell('lead', 'SAY:[silent]~nothing');
   await waitFor(() => w.state('lead').pending.length === 0 && !w.state('lead').working, 'dealt with');
   assert.ok(!/\[push\]/.test(srv.err()), 'neither is sent');
+  // A colleague who cannot go on: the lead hears of it, not the operator.
+  await srv.tell('chen', 'DIE');
+  await waitFor(() => w.got('lead').some((x) => /^\[ragent\] About Chen \(id chen\): Given up after 5 tries: DIE/.test(x)), 'the lead is told', 20000);
+  await waitFor(() => w.state('lead').pending.length === 0 && !w.state('lead').working, 'heard');
+  fs.writeFileSync(path.join(w.ws, 'team', 'lead', 'member.json'), JSON.stringify({ name: 'Lin' }));
+  await waitFor(async () => (await srv.team()).members.some((m) => m.id === 'lead' && m.lead), 'still the lead without saying so');
   await srv.tell('lead', 'SAY:done');
   await waitFor(() => /\[push\] 127\.0\.0\.1:9/.test(srv.err()), 'this one is, and that it did not arrive harms nothing');
-  assert.ok((await srv.said('lead')).includes('done'));
+  await waitFor(async () => (await srv.said('lead')).includes('done'), 'said here, too');
 });
 
 test('push: plain words, to every browser that asked; one that switched it off is forgotten', async () => {

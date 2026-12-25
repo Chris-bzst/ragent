@@ -34,7 +34,7 @@ async function boot(extraEnv) {
     if (up) break;
     await new Promise((r) => setTimeout(r, 100));
   }
-  return { port, stop: () => { proc.kill('SIGKILL'); fs.rmSync(dir, { recursive: true, force: true }); } };
+  return { port, stop: () => { proc.kill('SIGKILL'); fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); } };
 }
 
 // Resolves 'open' or the HTTP status the handshake was refused with.

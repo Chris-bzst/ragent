@@ -72,7 +72,7 @@ class Team extends EventEmitter {
     for (const m of this.members.values()) {
       const why = over ? `Today's budget of $${this.budget()} is used up; the team goes on tomorrow (UTC), or when RAGENT_DAILY_BUDGET_USD is raised.`
         : m.config().paused ? 'Paused (member.json).' : null;
-      if (why && m.wanted) { m.stop(why); if (over) m.record('notice', why); } else if (why) m.trouble = why;
+      if (why && m.wanted) { m.stop(why); if (over) m.record('notice', why, { alarm: 'place' }); } else if (why) m.trouble = why;
       else if (!m.wanted) { m.trouble = null; m.start(); }
       // A new GitHub token, or a login instead of the API key, reaches it with
       // its next start: when it has nothing to lose.
@@ -103,7 +103,12 @@ class Team extends EventEmitter {
       const m = new Member({ id, home: path.join(this.home, id), stateDir: path.join(this.stateDir, id), ...this.memberOptions });
       m.on('change', () => this.emit('change', id));
       m.on('activity', (ev) => this.emit('activity', id, ev));
-      m.on('word', (e) => this.emit('word', m, e));
+      m.on('word', (e) => {
+        const c = m.config();
+        const lead = this.lead();
+        if (c.lead) this.emit('word', m, e); // to the operator
+        else if (e.alarm === 'stuck' && lead) this.give(lead, `[ragent] About ${c.name} (id ${id}): ${e.text}`);
+      });
       m.nameOf = (to) => {
         const pid = Number((String(to).match(/^uds:.*\/(\d+)\.sock$/) || [])[1]);
         const other = [...this.members.values()].find((x) => x.id === to || (pid && x.child && x.child.pid === pid));
@@ -219,8 +224,11 @@ class Team extends EventEmitter {
     const m = this.get(id);
     if (!m || !lines || !lines.length) return;
     m.record('github', lines.join('\n\n'));
-    const text = `[github]\n${lines.join('\n\n')}`;
-    // The operator's key is for answering them: this waits for the login.
+    this.give(m, `[github]\n${lines.join('\n\n')}`);
+  }
+
+  // The operator's key is for answering them: anything else waits for the login.
+  give(m, text) {
     if (m.account(m) === 'key') m.save({ held: [...(m.state.held || []), text] });
     else m.deliver(text);
   }

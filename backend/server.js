@@ -2448,7 +2448,7 @@ const team = new Team({
 });
 // What the lead says finds the operator with the page closed, too.
 const push = new Push({ file: path.join(RAGENT_STATE_DIR, 'push.json') });
-team.on('word', (m, e) => { const c = m.config(); if (c.lead) push.say(c.name, e.text).catch((err) => console.error(`[push] ${err.message}`)); });
+team.on('word', (m, e) => { push.say(m.config().name, e.text).catch((err) => console.error(`[push] ${err.message}`)); });
 const loginState = () => ({ ...login.state(), account: claudeAccount() });
 const teamState = () => ({
   login: loginState(),

@@ -89,7 +89,7 @@ class Member extends EventEmitter {
     }
     // Kept with its state: it must hold over a restart too.
     if (!this.badConfig && JSON.stringify(c) !== JSON.stringify(this.state.config || {})) this.save({ config: c });
-    return { name: String(c.name || this.id), lead: !!c.lead, paused: !!c.paused, repos: (Array.isArray(c.repos) ? c.repos : []).map(String) };
+    return { name: String(c.name || this.id), lead: c.lead === undefined ? this.id === 'lead' : !!c.lead, paused: !!c.paused, repos: (Array.isArray(c.repos) ? c.repos : []).map(String) };
   }
 
   spentToday() {
@@ -117,15 +117,20 @@ class Member extends EventEmitter {
     return raw.split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l); } catch (_) { return null; } }).filter(Boolean);
   }
 
-  // What the page shows: the last `max` entries that are meant to be seen.
+  // What is meant to be seen, back to the last `max` things said; what went on
+  // in between (GitHub, colleagues) does not count.
   shown(max = 200) {
-    return this.log().filter((e) => !e.silent).slice(-max);
+    const all = this.log().filter((e) => !e.silent);
+    const words = all.filter((e) => !['github', 'peer'].includes(e.kind));
+    return words.length > max ? all.filter((e) => e.seq >= words[words.length - max].seq) : all;
   }
 
   record(kind, text, extra = {}) {
     const e = { seq: ++this.seq, ts: new Date().toISOString(), kind, text: this.scrub(text).slice(0, 20000), ...extra };
     if (this.gone) return e; // what is there now is someone else's
-    if (['said', 'notice'].includes(kind) && !e.silent) this.emit('word', e); // for the operator
+    // Worth reaching for someone: what it says, and trouble that does not pass by
+    // itself (alarm: 'stuck' is about this one alone, 'place' about everyone).
+    if ((kind === 'said' && !e.silent) || e.alarm) this.emit('word', e);
     // A full disk must not take the server (and the terminal to fix it) down.
     try {
       fs.mkdirSync(this.stateDir, { recursive: true });
@@ -252,7 +257,7 @@ class Member extends EventEmitter {
   // no more after TRIES.
   _tried(pending) {
     const all = pending.map((p) => (p.taken ? { ...p, tries: (p.tries || 0) + 1 } : p));
-    for (const p of all) if (p.tries >= TRIES) this.record('notice', `Given up after ${TRIES} tries: ${p.text.slice(0, 200)}`);
+    for (const p of all) if (p.tries >= TRIES) this.record('notice', `Given up after ${TRIES} tries: ${p.text.slice(0, 200)}`, { alarm: 'stuck' });
     return all.filter((p) => !(p.tries >= TRIES));
   }
 
@@ -272,7 +277,7 @@ class Member extends EventEmitter {
     if (Date.now() - this.upSince > 10 * 60000) this.failures = 0;
     this.failures++;
     this.trouble = this.scrub(said.split('\n').pop() || `exited with code ${code}`).slice(0, 300);
-    if (this.failures === 3) this.record('notice', `It cannot stay online: ${this.trouble}\nRagent keeps trying.${/unknown option/i.test(said) ? ' Claude Code is probably too old: run `claude update` in the terminal.' : ''}`);
+    if (this.failures === 3) this.record('notice', `It cannot stay online: ${this.trouble}\nRagent keeps trying.${/unknown option/i.test(said) ? ' Claude Code is probably too old: run `claude update` in the terminal.' : ''}`, { alarm: 'stuck' });
     this.restartTimer = setTimeout(() => this._spawn(), Math.min(this.backoffMs * 2 ** (this.failures - 1), 5 * 60000));
     this.emit('change');
   }
@@ -396,7 +401,7 @@ class Member extends EventEmitter {
         this.record('notice', login && this.usedAccount === 'account'
           ? 'The API key (or endpoint) this place uses for Claude was refused. Correct CLAUDE_API_KEY or CLAUDE_BASE_URL where Ragent is deployed, and restart it. What reached me meanwhile is kept.'
           : login ? 'Claude is not logged in here, so I cannot work yet. Log in at the top of this page. What reached me meanwhile is kept, and I carry on by myself.'
-          : `This turn failed: ${this.trouble}\nIt is tried again by itself.`);
+          : `This turn failed: ${this.trouble}\nIt is tried again by itself.`, login ? { alarm: 'place' } : {});
       }
       if (!pending.some((p) => p.failed)) this.errors = 0; // nothing left to wait for
       else if (!login) this._retryLater();

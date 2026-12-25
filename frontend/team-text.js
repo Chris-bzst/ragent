@@ -18,13 +18,13 @@
     const s = String(text);
     const out = document.createDocumentFragment();
     let last = 0;
-    for (const m of s.matchAll(/`([^`\n]+)`|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|(https?:\/\/[^\s<>()"'`*，。；）]+)|\*\*(?=\S)([^\n]+?)\*\*|~~(?=\S)([^\n]+?)~~/g)) {
+    for (const m of s.matchAll(/(?<!`)(`+)(?!`)([^\n]*?[^`\n])\1(?!`)|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|(https?:\/\/[^\s<>()"'`*，。；）]+)|\*\*(?=\S)([^\n]+?)\*\*|~~(?=\S)([^\n]+?)~~/g)) {
       out.append(s.slice(last, m.index));
-      if (m[1]) out.append(el('code', {}, m[1]));
-      else if (m[2]) out.append(link(m[3], inline(m[2])));
-      else if (m[4]) out.append(link(m[4], m[4].replace(/^https?:\/\/(www\.)?/, '')));
-      else if (m[5]) out.append(el('strong', {}, inline(m[5])));
-      else out.append(el('s', {}, inline(m[6])));
+      if (m[1]) out.append(el('code', {}, m[1].length > 1 ? m[2].trim() : m[2]));
+      else if (m[3]) out.append(link(m[4], inline(m[3])));
+      else if (m[5]) out.append(link(m[5], m[5].replace(/^https?:\/\/(www\.)?/, '')));
+      else if (m[6]) out.append(el('strong', {}, inline(m[6])));
+      else out.append(el('s', {}, inline(m[7])));
       last = m.index + m[0].length;
     }
     out.append(s.slice(last));
@@ -32,6 +32,15 @@
   }
 
   const ITEM = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/;
+  const FENCE = /^(\s*)(```+|~~~+)[^`]*$/;
+  // The block of code that opens at `at`, without the indent of its fence.
+  function code(lines, at) {
+    const [, pad, mark] = lines[at].match(FENCE);
+    const out = [];
+    let i = at + 1;
+    for (; i < lines.length && !lines[i].trim().startsWith(mark); i++) out.push(lines[i].startsWith(pad) ? lines[i].slice(pad.length) : lines[i].trimStart());
+    return [el('pre', {}, el('code', {}, out.join('\n'))), i + 1];
+  }
   const cells = (l) => l.trim().replace(/^\||\|$/g, '').split(/(?<!\\)\|/).map((c) => c.trim().replace(/\\\|/g, '|'));
 
   function list(lines, at) {
@@ -44,6 +53,9 @@
       if (m && m[1].length > pad.length + 1 && box.lastChild) { const [sub, next] = list(lines, i); box.lastChild.append(sub); i = next; continue; }
       if (m && (m[1].length < pad.length || /\d/.test(m[2]) !== ordered)) break;
       if (m) { box.append(el('li', {}, inline(m[3].replace(/^\[( |x)\]\s/i, (x) => (/x/i.test(x) ? '☑ ' : '☐ '))))); i++; continue; }
+      const inside = (l) => /^\s{2,}/.test(l || '') && FENCE.test(l);
+      if (inside(lines[i]) && box.lastChild) { const [pre, next] = code(lines, i); box.lastChild.append(pre); i = next; continue; }
+      if (!lines[i].trim() && inside(lines[i + 1])) { i++; continue; }
       if (lines[i].trim() && /^\s{2,}/.test(lines[i]) && box.lastChild) { box.lastChild.append('\n', inline(lines[i].trim())); i++; continue; }
       if (!lines[i].trim() && ITEM.test(lines[i + 1] || '') && lines[i + 1].match(ITEM)[1].length >= pad.length) { i++; continue; }
       break;
@@ -58,13 +70,10 @@
     const flush = () => { if (para.length) out.append(el('p', {}, inline(para.join('\n')))); para = []; };
     for (let i = 0; i < lines.length;) {
       const l = lines[i];
-      const fence = l.match(/^\s*(```+|~~~+)/);
-      if (fence) {
+      if (FENCE.test(l)) {
         flush();
-        const code = [];
-        for (i++; i < lines.length && !lines[i].trim().startsWith(fence[1]); i++) code.push(lines[i]);
-        i++;
-        out.append(el('pre', {}, el('code', {}, code.join('\n'))));
+        const [pre, next] = code(lines, i);
+        out.append(pre); i = next;
       } else if (/^#{1,6}\s/.test(l)) {
         flush();
         out.append(el(/^##?\s/.test(l) ? 'h3' : 'h4', {}, inline(l.replace(/^#+\s+/, '')))); i++;
