@@ -774,7 +774,7 @@ test('the operator talks with the lead alone, and everyone knows it', async (t) 
   assert.match(told('lead'), /They talk only with you/);
   assert.match(told('chen'), /The operator talks only with the lead, Lin \(id `lead`\)/);
   // How the place works does not depend on what whoever wrote their charter remembered.
-  for (const id of ['lead', 'chen']) assert.match(told(id), /Never wait in the foreground[\s\S]*Reminders can be lost/);
+  for (const id of ['lead', 'chen']) assert.match(told(id), /Your work is looked at by others[\s\S]*Never wait in the foreground[\s\S]*Reminders can be lost/);
   assert.match(told('lead'), /a merge for example, you decide\.[\s\S]*Do not ask them to approve or confirm/);
   assert.match(told('chen'), /a merge for example, the lead decides: ask them, not the operator[\s\S]*`— 🤖 Chen`/);
   assert.match(require('../team/place').place({ name: 'X', isLead: false, lead: null }), /talks only with the lead\. /, 'nobody takes themselves for the lead');
