@@ -12,19 +12,24 @@ const ID = /^[a-z0-9][a-z0-9-]{0,30}$/;
 
 // Once, when Claude is logged in: the lead gets the place going, and whoever
 // is brought in begins.
-const settle = (start) => `[ragent] ${start} Get settled: read your CLAUDE.md, and if there is no caretaker yet (id caretaker, who looks after this place: disk, versions, logins, webhooks, Ragent itself), bring one in now. Their charter is ready: make their CLAUDE.md from ${path.join(__dirname, 'templates', 'caretaker.md')}, in one command, with what is in double braces already filled in (name: pick one, in the operator's language if you know it; workspace: the full path of the directory two levels above yours). They begin by themselves as soon as it is there. Then finish with [silent], unless there is something the operator must know.`;
-const SETTLE = { new: settle('You have just started here, and Claude is logged in.'), old: settle('Something new: this place should have a caretaker, and you bring them in.'),
+const CARETAKER = `if there is no caretaker yet (id caretaker, who looks after this place: disk, versions, logins, webhooks, Ragent itself), bring one in now. Their charter is ready: make their CLAUDE.md from ${path.join(__dirname, 'templates', 'caretaker.md')}, in one command, with what is in double braces already filled in (name: pick one, in the operator's language if you know it; workspace: the full path of the directory two levels above yours). They begin by themselves as soon as it is there.`;
+const SETTLE = {
+  new: `[ragent] You have just started here, and Claude is logged in. Read your CLAUDE.md, and ${CARETAKER} Then, unless the operator has already asked for something, look at what they have and come to them: they do not know you yet.`,
+  old: `[ragent] Something new: this place should have a caretaker, and you bring them in: ${CARETAKER} Then finish with [silent], unless there is something the operator must know.`,
   hello: '[ragent] You have just started here. Read your CLAUDE.md and begin.',
-  // Their CLAUDE.md is from when it also said how the place works.
-  place: '[ragent] How this place works has changed. You are now told it each time you start ("The place you work in"), and that holds over your CLAUDE.md and over what you said before. So take out of your CLAUDE.md, and your memory, the rules it covers or contradicts; keep who you are, what you are responsible for and what you have learned. Then finish with [silent].' };
-const settling = (p) => Object.keys(SETTLE).find((k) => SETTLE[k] === p.text);
+  place: '[ragent] How this place works has changed. You are told it each time you start ("The place you work in" and what follows it), and it holds over your CLAUDE.md and over what you said before. Go through it again and act on what is new to you. Take out of your CLAUDE.md, and your memory, what it covers or contradicts; keep who you are, what you are responsible for and what you have learned. Then finish with [silent], unless there is something the operator should hear.',
+};
+const settling = (p) => Object.keys(SETTLE).find((k) => p.text.startsWith(SETTLE[k]));
+// Raised when place.js changes in a way those already here should act on.
+const PLACE = 2;
 
 class Team extends EventEmitter {
   // budget(): dollars the whole team may spend a day (0: no limit).
   // newcomer(): { name, about } for a lead who is just starting.
-  constructor({ home, stateDir, budget = () => 0, memberOptions = {}, scanMs = 5000, mailMs = 3000, github = () => ({}), newcomer = () => ({}), login = null }) {
+  // language(): that of the operator's browser, if one was here.
+  constructor({ home, stateDir, budget = () => 0, memberOptions = {}, scanMs = 5000, mailMs = 3000, github = () => ({}), newcomer = () => ({}), language = () => '', login = null }) {
     super();
-    Object.assign(this, { home, stateDir, budget, memberOptions, scanMs, mailMs, github, newcomer, login });
+    Object.assign(this, { home, stateDir, budget, memberOptions, scanMs, mailMs, github, newcomer, language, login });
     // Logged in: everyone who had to wait carries on.
     if (login) login.on('in', () => { if (!this.timer) return; for (const m of this.members.values()) if (m.needsLogin && m.wanted) m.restart(); this.scan(); });
     this.members = new Map();
@@ -84,7 +89,7 @@ class Team extends EventEmitter {
       // background, and whatever could not be done on it.
       else if (m.child && !m.state.working && m.usedAccount === 'key' && m.account(m) !== 'key') m.restart();
       else if (m.status() === 'idle' && !m.state.pending.length && (m.usedCredentials !== m.credentials() || m.usedAccount !== m.account(m) || m.usedTold !== m.told(m))) m.restart();
-      else if (m.state.settling && m.child && !m.needsLogin && this._loggedIn(m)) { const kind = m.state.settling; m.save({ settling: false }); m.deliver(SETTLE[kind] || SETTLE.new); }
+      else if (m.state.settling && m.child && !m.needsLogin && this._loggedIn(m)) { const kind = m.state.settling; m.save({ settling: false }); m.deliver((SETTLE[kind] || SETTLE.new) + (m.config().lead && this.language() ? ` (The operator's browser is set to ${this.language()}.)` : '')); }
       if (m.state.held && m.state.held.length && m.account(m) !== 'key') { const { held } = m.state; m.save({ held: [] }); m.deliver(held.join('\n\n')); }
     }
   }
@@ -130,8 +135,8 @@ class Team extends EventEmitter {
       this.members.set(id, m);
       // (A lead from before settling in was a thing: ensure() comes first.)
       const { settling: due, started, place } = m.state;
-      if (due === undefined && !started && !m.config().lead) m.save({ settling: 'hello', place: true });
-      else if (!place && !due && !(m.config().lead && due === undefined && started)) m.save({ place: true, ...(started ? { settling: 'place' } : {}) });
+      if (due === undefined && !started && !m.config().lead) m.save({ settling: 'hello', place: PLACE });
+      else if (place !== PLACE && !due && !(m.config().lead && due === undefined && started)) m.save({ place: PLACE, ...(started ? { settling: 'place' } : {}) });
       this.emit('change', id);
     }
   }

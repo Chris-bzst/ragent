@@ -74,7 +74,9 @@
   }
 
   // ── now ─────────────────────────────────────────────────────────────────
-  const word = (e) => el('div', { class: `msg ${e.kind}` }, e.kind === 'said' ? markdown(e.text) : inline(e.text), el('div', { class: 'when' }, clock(e.ts)));
+  // What you sent along, by its own name.
+  const plain = (text) => text.replace(/^inbox\/[\d-]{10}-[0-9a-f]{6}-/gm, '');
+  const word = (e) => el('div', { class: `msg ${e.kind}` }, e.kind === 'said' ? markdown(e.text) : inline(plain(e.text)), el('div', { class: 'when' }, clock(e.ts)));
   // Their words since you last spoke or put them away, and yours they answer.
   function current() {
     const mine = st.words.reduce((n, e) => (e.kind === 'operator' ? e.seq : n), 0);
@@ -85,8 +87,7 @@
   }
   function state(m) {
     if (loggedOut() && st.team.login.account === 'none') return t('Waiting for you to log in', '等你登录');
-    return { offline: t('Away', '不在'), restarting: t('On the way back', '正在回来'), working: t('Working', '正在忙'), background: t('Here, with work going on', '在，手上有活在做') }[m.status]
-      || (st.words.length ? t('Here', '在') : t('Say what you want done', '想做什么，直接说'));
+    return { offline: t('Away', '不在'), restarting: t('On the way back', '正在回来'), working: t('Working', '正在忙'), background: t('Here, with work going on', '在，手上有活在做') }[m.status] || t('Here', '在');
   }
 
   function render() {
@@ -103,7 +104,7 @@
     $('#name').textContent = m.name;
     $('#name').classList.toggle('long', [...m.name].reduce((n, ch) => n + (ch > '\u2e80' ? 2 : 1), 0) > 9);
     put($('#state'), [state(m), m.trouble], () => [state(m), m.trouble ? el('span', { class: 'trouble' }, m.trouble) : '']);
-    $('#mine').textContent = !open && last && last.kind === 'operator' ? t(`“${last.text}”`, `“${last.text}”`) : '';
+    $('#mine').textContent = !open && last && last.kind === 'operator' ? `“${plain(last.text)}”` : '';
     const heard = st.words.reduce((n, e) => (e.kind === 'operator' ? n : e.seq), 0);
     if (st.stopped && (m.status !== 'working' || heard > st.stopped.seq)) st.stopped = null; // it did stop
     if (!['idle', 'background'].includes(m.status) || !m.waiting || m.trouble || login) st.waiting = 0;
@@ -144,24 +145,81 @@
   // ── saying something ────────────────────────────────────────────────────
   const say = $('#say');
   const grow = () => { say.style.height = 'auto'; say.style.height = `${say.scrollHeight}px`; };
+  // Files to go with it. A picture only this browser can read (a phone's HEIC)
+  // goes as a JPEG.
+  let along = [];
+  let sending = false;
+  async function readable(file) {
+    if (!/^image\//.test(file.type) || /png|jpeg|gif|webp|svg/.test(file.type)) return file;
+    try {
+      const picture = await createImageBitmap(file);
+      const c = el('canvas', { width: picture.width, height: picture.height });
+      c.getContext('2d').drawImage(picture, 0, 0);
+      const blob = await new Promise((r) => { c.toBlob(r, 'image/jpeg', 0.9); });
+      return blob ? new File([blob], file.name.replace(/\.\w+$/, '') + '.jpg', { type: 'image/jpeg' }) : file;
+    } catch (_) { return file; }
+  }
+  function attach(files) {
+    for (const file of files) {
+      if (file.size > 25 * 1024 * 1024) tell(t(`${file.name} is larger than 25 MB.`, `${file.name} 超过了 25 MB。`));
+      else if (file.size) along.push({ file, url: /^image\/(?!svg)/.test(file.type) ? URL.createObjectURL(file) : '' });
+    }
+    showAlong();
+  }
+  function showAlong() {
+    $('#along').replaceChildren(...along.map((a) => el('li', {}, el('button', { type: 'button', disabled: sending, 'aria-label': t(`Take away ${a.file.name}`, `去掉 ${a.file.name}`), onclick: () => { along = along.filter((x) => x !== a); showAlong(); say.focus(); } },
+      a.url ? el('img', { src: a.url, alt: '' }) : '', el('span', {}, a.file.name), '×'))));
+    $('#send').disabled = sending;
+  }
+  async function upload(a) {
+    const file = await readable(a.file);
+    const r = await fetch(`/api/team/${st.lead.id}/files?name=${encodeURIComponent(file.name)}`, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/octet-stream' }, body: file });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
+    a.sent = j.file;
+  }
   async function send() {
-    const text = say.value.trim();
-    if (!text || !st.lead) return;
+    let text = say.value.trim();
+    if ((!text && !along.length) || !st.lead || sending) return;
+    const upto = st.words.length ? st.words[st.words.length - 1].seq : 0; // what you could have seen
+    if (along.length) {
+      sending = true; showAlong();
+      try { for (const a of along) if (!a.sent) await upload(a); } catch (e) { oops(e); return; } finally { sending = false; showAlong(); }
+      text = say.value.trim(); // with what was typed meanwhile
+    }
+    const files = along;
+    along = []; showAlong();
     say.value = ''; grow();
     try {
-      const upto = st.words.length ? st.words[st.words.length - 1].seq : 0;
-      const { member } = await api('POST', `/api/team/${st.lead.id}/messages`, { text });
+      const { member } = await api('POST', `/api/team/${st.lead.id}/messages`, { text: [text, files.map((a) => a.sent).join('\n')].filter(Boolean).join('\n\n') });
+      for (const a of files) if (a.url) URL.revokeObjectURL(a.url);
       st.sent = { seq: member.seq, upto };
       st.back = false;
     } catch (e) {
       say.value = [text, say.value].filter(Boolean).join('\n'); // with what was typed since
       grow();
+      along = [...files, ...along]; showAlong();
       oops(e);
       return;
     }
     await refresh().catch(soon);
   }
   $('.compose').addEventListener('submit', (e) => { e.preventDefault(); send(); });
+  $('#add').setAttribute('aria-label', t('Add a picture or a file', '加图片或文件'));
+  $('#add').addEventListener('click', () => $('#pick').click());
+  $('#pick').addEventListener('change', (e) => { attach([...e.target.files]); e.target.value = ''; say.focus(); });
+  // (Text copied from a document brings a picture of itself: the text is meant.
+  // A file copied on a Mac brings its name as text: the file is.)
+  document.addEventListener('paste', (e) => {
+    const files = [...e.clipboardData.files];
+    const text = e.clipboardData.getData('text/plain').trim();
+    if (!files.length || (text && !text.split(/[\r\n]+/).every((l) => files.some((f) => l.endsWith(f.name))))) return;
+    e.preventDefault(); attach(files);
+  });
+  const dragged = (e) => [...e.dataTransfer.types].includes('Files');
+  addEventListener('dragover', (e) => { if (dragged(e)) { e.preventDefault(); $('#app').classList.add('drop'); } });
+  addEventListener('dragleave', (e) => { if (!e.relatedTarget) $('#app').classList.remove('drop'); });
+  addEventListener('drop', (e) => { $('#app').classList.remove('drop'); if (dragged(e)) { e.preventDefault(); attach([...e.dataTransfer.files]); } });
   say.addEventListener('input', () => { grow(); look(0, 0.9); });
   say.addEventListener('keydown', (e) => {
     if (e.isComposing || e.keyCode === 229) return; // choosing a word in an input method

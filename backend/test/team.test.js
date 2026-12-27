@@ -373,6 +373,19 @@ test('the team: joining by directory, talking, mail, budget', async (t) => {
     assert.strictEqual((await srv.team()).members.find((m) => m.id === 'dev').trouble, null);
   });
 
+  await t.test('a file sent along lands in their inbox, under a name that is safe', async () => {
+    const send = (name, body, type = 'application/octet-stream', id = 'lead') => fetch(`http://127.0.0.1:${srv.port}/api/team/${id}/files?name=${encodeURIComponent(name)}`, { method: 'POST', headers: { 'content-type': type }, body });
+    const r = await send('../../etc/结账 $(x).png', Buffer.from([1, 2, 0, 255]));
+    assert.strictEqual(r.status, 201);
+    const { file } = await r.json();
+    assert.match(file, /^inbox\/\d{4}-\d\d-\d\d-[0-9a-f]{6}-结账-x-\.png$/);
+    assert.deepStrictEqual([...fs.readFileSync(path.join(w.ws, 'team', 'lead', file))], [1, 2, 0, 255]);
+    assert.strictEqual((await send('x', 'x', 'text/plain')).status, 415, 'not from a form on another site');
+    assert.strictEqual((await send('x', '')).status, 400);
+    assert.strictEqual((await send('x', Buffer.alloc(26 * 1024 * 1024))).status, 413);
+    assert.strictEqual((await send('x', 'x', undefined, 'nobody')).status, 404);
+  });
+
   await t.test('writes need JSON; unknown colleagues are 404', async () => {
     assert.strictEqual((await srv.req('POST', '/api/team/lead/messages', null)).status, 415);
     assert.strictEqual((await srv.tell('nobody', 'x')).status, 404);
@@ -743,9 +756,9 @@ test('without the team: the terminal is the front door, and the older engine ans
 test('someone brought in before, who was never written to, begins after all', async (t) => {
   const w = world();
   w.member('lead', { name: 'Lin', lead: true });
-  for (const [id, started] of [['idle', false], ['busy', true]]) {
+  for (const [id, started, more] of [['idle', false], ['busy', true], ['told', true, { settling: false, place: true }]]) { // told: of an earlier change
     w.member(id);
-    fs.writeFileSync(path.join(w.ws, '.ragent', 'team', id, 'state.json'), JSON.stringify({ mark: `mark-${id}`, session: require('crypto').randomUUID(), started }));
+    fs.writeFileSync(path.join(w.ws, '.ragent', 'team', id, 'state.json'), JSON.stringify({ mark: `mark-${id}`, session: require('crypto').randomUUID(), started, ...more }));
   }
   const srv = await boot(w);
   t.after(() => srv.kill());
@@ -754,6 +767,7 @@ test('someone brought in before, who was never written to, begins after all', as
   await waitFor(() => w.got('busy').length, 'who had begun hears that the rules have moved');
   assert.match(w.got('busy').join(), /^\[ragent\] How this place works has changed\./);
   assert.ok(!w.got('idle').some((x) => /has changed/.test(x)));
+  await waitFor(() => w.got('told').some((x) => /has changed/.test(x)), 'and of the next change');
   await srv.kill();
   const again = await boot(w);
   t.after(() => again.kill());
@@ -772,6 +786,7 @@ test('the operator talks with the lead alone, and everyone knows it', async (t) 
   const told = (id) => w.starts(id)[0].start.join(' ');
   await waitFor(() => w.starts('lead').length && w.starts('chen').length, 'both online');
   assert.match(told('lead'), /They talk only with you/);
+  assert.match(told('lead'), /Do not wait to be told\.[\s\S]*`inbox\/`/);
   assert.match(told('chen'), /The operator talks only with the lead, Lin \(id `lead`\)/);
   // How the place works does not depend on what whoever wrote their charter remembered.
   for (const id of ['lead', 'chen']) assert.match(told(id), /Your work is looked at by others[\s\S]*Never wait in the foreground[\s\S]*Reminders can be lost/);

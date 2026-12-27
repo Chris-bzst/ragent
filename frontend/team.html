@@ -32,7 +32,10 @@
   </main>
   <form class="compose" autocomplete="off">
     <p id="oops" role="alert" hidden></p>
+    <ul id="along"></ul>
     <div class="line">
+      <button type="button" id="add"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>
+      <input type="file" id="pick" multiple hidden>
       <textarea id="say" rows="1" enterkeyhint="send"></textarea>
       <button type="button" id="stop" hidden></button>
       <button type="submit" id="send"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20V5M5 12l7-7 7 7"/></svg></button>

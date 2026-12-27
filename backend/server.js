@@ -2387,10 +2387,10 @@ function refuseAgents(req, res, next) {
   return next();
 }
 app.use(['/api/conversations', '/api/memory', '/api/colleague', '/api/chat', '/api/team', '/api/login', '/api/push'], refuseAgents);
-// Writes take JSON only: a cross-site form (which a logged-in browser would
-// send with its basic-auth credentials) cannot be application/json.
+// Writes take JSON only (or a file): a cross-site form (which a logged-in
+// browser would send with its basic-auth credentials) can be neither.
 app.use(['/api/conversations', '/api/memory', '/api/colleague', '/api/chat', '/api/team', '/api/login', '/api/push'], (req, res, next) => {
-  if (req.method === 'GET' || req.method === 'HEAD' || req.is('application/json')) return next();
+  if (req.method === 'GET' || req.method === 'HEAD' || req.is(['application/json', 'application/octet-stream'])) return next();
   res.status(415).json({ error: 'send JSON' });
 });
 
@@ -2416,6 +2416,7 @@ const team = new Team({
   login,
   home: path.join(WORKSPACE_DIR, 'team'),
   stateDir: path.join(RAGENT_STATE_DIR, 'team'),
+  language: () => browserLanguage,
   newcomer: () => { // what the operator had already said to the colleague of the older chat goes along
     const { name } = colleague.identity();
     return { name: name && name !== 'Ragent' ? name : 'Lead', about: colleague.memory() };
@@ -2445,6 +2446,7 @@ const team = new Team({
 const push = new Push({ file: path.join(RAGENT_STATE_DIR, 'push.json') });
 team.on('word', (m, e) => { push.say(m.config().name, e.text).catch((err) => console.error(`[push] ${err.message}`)); });
 const loginState = () => ({ ...login.state(), account: claudeAccount() });
+let browserLanguage = '';
 const teamState = () => ({
   login: loginState(),
   members: team.list(), spentToday: Math.round(team.spentToday() * 100) / 100, budget: Number(team.budget()) || 0,
@@ -2454,7 +2456,10 @@ const memberOr404 = (req, res) => {
   if (!m) res.status(404).json({ error: 'no such colleague' });
   return m;
 };
-app.get('/api/team', (req, res) => res.json(teamState()));
+app.get('/api/team', (req, res) => {
+  [browserLanguage] = String(req.headers['accept-language'] || '').match(/^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*/) || [browserLanguage];
+  res.json(teamState());
+});
 app.get('/api/team/stream', (req, res) => {
   res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
   res.write(': connected\n\n');
@@ -2489,6 +2494,19 @@ app.post('/api/team/:id/messages', (req, res) => {
   if (!text) { res.status(400).json({ error: 'empty message' }); return; }
   team.say(m.id, text);
   res.status(202).json({ member: m.summary() });
+});
+// Something to look at: it goes into their home, and the message says where.
+app.post('/api/team/:id/files', express.raw({ type: 'application/octet-stream', limit: '25mb' }), (req, res) => {
+  const m = memberOr404(req, res);
+  if (!m) return;
+  if (!Buffer.isBuffer(req.body) || !req.body.length) { res.status(400).json({ error: 'empty file' }); return; }
+  const name = [...String(req.query.name || '').split(/[\\/]/).pop().replace(/[^\p{L}\p{N}._-]+/gu, '-').replace(/^[.-]+/, '')].slice(-60).join('') || 'file';
+  const file = `inbox/${new Date().toISOString().slice(0, 10)}-${crypto.randomBytes(3).toString('hex')}-${name}`;
+  try {
+    fs.mkdirSync(path.join(m.home, 'inbox'), { recursive: true });
+    fs.writeFileSync(path.join(m.home, file), req.body, { flag: 'wx' });
+  } catch (e) { res.status(500).json({ error: `could not keep it: ${e.message}` }); return; }
+  res.status(201).json({ file });
 });
 app.post('/api/team/:id/interrupt', (req, res) => {
   const m = memberOr404(req, res);
