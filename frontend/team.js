@@ -181,6 +181,7 @@
   async function send() {
     let text = say.value.trim();
     if ((!text && !along.length) || !st.lead || sending) return;
+    const upto = st.words.length ? st.words[st.words.length - 1].seq : 0; // what you could have seen
     if (along.length) {
       sending = true; showAlong();
       try { for (const a of along) if (!a.sent) await upload(a); } catch (e) { oops(e); return; } finally { sending = false; showAlong(); }
@@ -190,7 +191,6 @@
     along = []; showAlong();
     say.value = ''; grow();
     try {
-      const upto = st.words.length ? st.words[st.words.length - 1].seq : 0;
       const { member } = await api('POST', `/api/team/${st.lead.id}/messages`, { text: [text, files.map((a) => a.sent).join('\n')].filter(Boolean).join('\n\n') });
       for (const a of files) if (a.url) URL.revokeObjectURL(a.url);
       st.sent = { seq: member.seq, upto };
@@ -208,10 +208,12 @@
   $('#add').setAttribute('aria-label', t('Add a picture or a file', '加图片或文件'));
   $('#add').addEventListener('click', () => $('#pick').click());
   $('#pick').addEventListener('change', (e) => { attach([...e.target.files]); e.target.value = ''; say.focus(); });
-  // (Text copied from a document brings a picture of itself: the text is meant.)
+  // (Text copied from a document brings a picture of itself: the text is meant.
+  // A file copied on a Mac brings its name as text: the file is.)
   document.addEventListener('paste', (e) => {
     const files = [...e.clipboardData.files];
-    if (!files.length || e.clipboardData.getData('text/plain')) return;
+    const text = e.clipboardData.getData('text/plain').trim();
+    if (!files.length || (text && !text.split(/[\r\n]+/).every((l) => files.some((f) => l.endsWith(f.name))))) return;
     e.preventDefault(); attach(files);
   });
   const dragged = (e) => [...e.dataTransfer.types].includes('Files');

@@ -78,8 +78,8 @@ header a:hover, header button:hover { text-decoration: underline; }
 #say { flex: 1; resize: none; border: 0; background: none; outline: none; padding: 7px 0; font-size: 22px; line-height: 1.45; max-height: 38vh; min-height: 46px; }
 #say::placeholder { color: var(--on); opacity: .8; } .open #say::placeholder { color: var(--soft); opacity: 1; }
 #add { flex: none; width: 48px; height: 48px; margin-left: -12px; } #add svg { width: 24px; height: 24px; margin: 12px; fill: none; stroke: currentColor; stroke-width: 2.2; stroke-linecap: round; display: block; }
-#along { list-style: none; margin-bottom: 14px; padding: 0; display: flex; flex-wrap: wrap; gap: 10px; } #along:empty { display: none; }
-#along button { display: flex; align-items: center; gap: 10px; height: 52px; padding: 0 16px 0 6px; border-radius: 12px; box-shadow: inset 0 0 0 1.5px currentColor; font-size: 16px; } #along img { width: 40px; height: 40px; object-fit: cover; border-radius: 8px; } #along span { max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } #along span:first-child { padding-left: 10px; }
+#along { max-height: 28vh; overflow-y: auto; list-style: none; margin-bottom: 14px; padding: 0; display: flex; flex-wrap: wrap; gap: 10px; } #along:empty { display: none; }
+#along button { display: flex; align-items: center; gap: 10px; height: 52px; padding: 0 16px 0 6px; border: 1.5px solid currentColor; border-radius: 12px; font-size: 16px; } #along img { width: 40px; height: 40px; object-fit: cover; border-radius: 8px; } #along span { max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } #along span:first-child { padding-left: 10px; }
 .drop #send { transform: scale(1.12); }
 #send { flex: none; width: 48px; height: 48px; border-radius: 50%; background: var(--on); color: var(--field); transition: transform .2s; } .open #send { background: var(--field); color: var(--on); }
 #send:hover:enabled { transform: scale(1.06); } #send svg { width: 24px; height: 24px; margin: 12px; fill: none; stroke: currentColor; stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; display: block; }
